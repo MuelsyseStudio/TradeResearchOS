@@ -1,11 +1,12 @@
-# Secondary Research Workbench（二级投研 · 三库本地研究工作台）
+# TradeResearchOS（全球市场本地优先投研系统 · 主观认知 + 量化回测）
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20.11-339933.svg)](https://nodejs.org/)
 [![Python](https://img.shields.io/badge/Python-%3E%3D3.10%20(Optional)-3776AB.svg)](./quant_engine/README.md)
 [![Version](https://img.shields.io/badge/Version-v2.0.0-indigo.svg)](#)
 
-**本地优先（Local-First）、纯文本 Markdown 驱动的二级市场投研知识工程、K 线盯盘、交易复盘与策略回测工作台（Apache-2.0 开源社区版）。**
+**Local-First Discretionary & Quantitative Trading & Research OS for Global Markets**  
+**面向全球市场的本地优先（Local-First）投研系统：将纯文本 Markdown 主观认知工程、交互式 K 线盯盘复盘与 Python + DuckDB 量化策略回测融为一体（Apache-2.0 开源社区版）。**
 
 > **免责声明 / Disclaimer**：本项目仅作为个人投研笔记管理、公开数据整理、交互式图表分析与策略研究框架开源，**不提供证券投资咨询、荐股、目标价预测或自动交易下单服务**。一切数据接入与投资决策均由使用者独立完成并自负盈亏。
 
@@ -47,6 +48,10 @@
 ### 1. 安装依赖并启动
 
 ```bash
+# 0. 克隆仓库并进入目录
+git clone https://github.com/MuelsyseStudio/TradeResearchOS.git
+cd TradeResearchOS
+
 # 1. 安装前端与服务端依赖
 npm install
 

@@ -1,6 +1,6 @@
 # 贡献指南 / Contributing
 
-感谢关注 **Secondary Research Workbench**！欢迎通过 Issue 与 Pull Request 共同完善本地投研知识工程与量化研究工具链。
+感谢关注 **TradeResearchOS**！欢迎通过 Issue 与 Pull Request 共同完善全球市场本地投研知识工程与量化研究工具链。
 
 ## 提交 PR 前的红线要求
 

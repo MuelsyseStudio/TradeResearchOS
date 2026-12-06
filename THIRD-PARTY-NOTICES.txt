@@ -1,5 +1,5 @@
 THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
-Secondary Research Workbench (Open-Source Edition, Apache-2.0)
+TradeResearchOS (Open-Source Edition, Apache-2.0)
 
 This project incorporates or relies on the following open-source packages under permissive licenses:
 

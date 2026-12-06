@@ -1,19 +1,27 @@
 {
-  "name": "secondary-research-workbench",
+  "name": "traderesearch-os",
   "version": "2.0.0",
   "private": false,
   "license": "Apache-2.0",
-  "description": "Local-first Markdown equity research workbench with dual-mode KB v2 (SQLite FTS5), interactive K-line terminal, and Python/DuckDB backtesting studio.",
+  "description": "Local-first global-market trading & research OS uniting discretionary Markdown KB v2 (SQLite FTS5), interactive K-line terminal, and Python/DuckDB quant backtesting.",
+  "homepage": "https://github.com/MuelsyseStudio/TradeResearchOS",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MuelsyseStudio/TradeResearchOS.git"
+  },
   "keywords": [
+    "global-markets",
+    "discretionary-trading",
+    "quantitative-finance",
     "equity-research",
+    "trading-journal",
     "markdown",
     "local-first",
     "kb-v2",
     "sqlite-fts5",
     "klinecharts",
     "duckdb",
-    "backtesting",
-    "quantitative-finance"
+    "backtesting"
   ],
   "engines": {
     "node": ">=20.11.0"

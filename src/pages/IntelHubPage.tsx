@@ -1383,7 +1383,7 @@ export const IntelHubPage: React.FC<IntelHubPageProps> = ({
               <div style={{ padding: 12, borderRadius: 8, background: 'var(--bg-subtle)', fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.55 }}>
                 {overview.wechatBridge.message}
                 <div style={{ marginTop: 6 }}>
-                  开源地址：<code>github.com/MuelsyseStudio/wechat-article-workbench</code>（下载解压后将目录路径贴入上方即可无缝联动，也可在「单篇快采」中直接粘贴公开公众号链接）。
+                  开源地址：<code>github.com/MuelsyseStudio/WeChatSiphon</code>（下载解压后将目录路径贴入上方即可无缝联动，也可在「单篇快采」中直接粘贴公开公众号链接）。
                 </div>
               </div>
             )}

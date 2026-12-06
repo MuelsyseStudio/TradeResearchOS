@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "quant_engine"
 version = "0.1.0"
-description = "Secondary Research Workbench - Original Multi-Market DuckDB & Event-Driven Backtest Engine (MIT/BSD/Apache-2.0 stack)"
+description = "TradeResearchOS - Original Multi-Market DuckDB & Event-Driven Backtest Engine (MIT/BSD/Apache-2.0 stack)"
 requires-python = ">=3.10"
 dependencies = [
     "duckdb>=1.1.0",
