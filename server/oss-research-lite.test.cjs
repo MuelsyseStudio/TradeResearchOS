@@ -63,6 +63,13 @@ test('TradeResearchOS OSS research-lite invariants and live server cold start', 
     assert.equal(fs.existsSync(path.join(APP_ROOT, forbidden)), false, `Forbidden path must not exist: ${forbidden}`);
   }
 
+  const pyProjText = fs.readFileSync(path.join(APP_ROOT, 'quant_engine', 'pyproject.toml'), 'utf8');
+  assert.equal(/\r(?!\n)/.test(pyProjText), false, 'quant_engine/pyproject.toml must not contain bare CR line breaks');
+  assert.match(pyProjText, /"beautifulsoup4>=/, 'quant_engine/pyproject.toml must declare beautifulsoup4');
+  assert.match(pyProjText, /"lxml>=/, 'quant_engine/pyproject.toml must declare lxml');
+  const editionSrc = fs.readFileSync(path.join(APP_ROOT, 'server', 'edition.cjs'), 'utf8');
+  assert.match(editionSrc, /DEFAULT_FALLBACK_EDITION\s*=\s*'open_source'/, 'OSS server/edition.cjs must default safely to open_source');
+
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'traderesearch-oss-smoke-'));
   const dataDir = path.join(tmp, 'data');
   const stateDir = path.join(tmp, 'state');

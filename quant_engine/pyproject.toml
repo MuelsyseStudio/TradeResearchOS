@@ -12,11 +12,16 @@ dependencies = [
     "numpy>=1.26.0",
     "pandas>=2.2.0",
     "requests>=2.31.0",
-    "baostock>=0.8.9",]
+    "baostock>=0.8.9",
+    "beautifulsoup4>=4.12.0",
+    "lxml>=5.0.0",
+]
 
-[project.optional-dependencies]dev = [
+[project.optional-dependencies]
+dev = [
     "pytest>=8.0.0",
-]accel-cpu = [
+]
+accel-cpu = [
     "numba>=0.60.0",
 ]
 accel-gpu = [

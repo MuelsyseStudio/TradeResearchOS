@@ -15,6 +15,10 @@ const { APP_ROOT } = require('./app-paths.cjs');
 
 const RELEASE_CONFIG_PATH = path.join(APP_ROOT, 'release-config.json');
 const isResearchInstaller = typeof __SRW_BAKED_RESEARCH_EDITION__ !== 'undefined' && __SRW_BAKED_RESEARCH_EDITION__ === true;
+const DEFAULT_FALLBACK_EDITION = 'open_source';
+const DEFAULT_FALLBACK_DISTRIBUTION = 'oss_research_lite';
+const DEFAULT_FALLBACK_SHORT_TERM_MODE = false;
+let warnedReleaseConfigState = null;
 
 const DISCLAIMER_TEXT =
   '本软件为本地个人投研笔记、公开数据整理与策略研究工具框架，不提供证券投资咨询、荐股或代客理财服务。内嵌免费公开接口仅作体验演示，商业/高频使用请由用户在遵守当地法律法规前提下自行配置合规数据源或本地导入数据。一切投资决策与风险由用户自行承担。';
@@ -44,15 +48,31 @@ function normalizeEditionId(raw) {
 }
 
 function readReleaseConfigRaw() {
-  try {
-    if (fs.existsSync(RELEASE_CONFIG_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(RELEASE_CONFIG_PATH, 'utf8'));
-      if (parsed && typeof parsed === 'object') return parsed;
+  if (!fs.existsSync(RELEASE_CONFIG_PATH)) {
+    if (DEFAULT_FALLBACK_EDITION !== 'personal' && warnedReleaseConfigState !== 'missing') {
+      warnedReleaseConfigState = 'missing';
+      console.warn(
+        `[SRW edition] 未找到 release-config.json，已安全回退至默认版本 (${DEFAULT_FALLBACK_EDITION}${DEFAULT_FALLBACK_DISTRIBUTION ? ` / ${DEFAULT_FALLBACK_DISTRIBUTION}` : ''})。`
+      );
     }
-  } catch {
-    // ignore malformed release-config.json
+    return null;
   }
-  return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(RELEASE_CONFIG_PATH, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      warnedReleaseConfigState = null;
+      return parsed;
+    }
+    throw new Error('release-config.json 根节点必须为 JSON 对象');
+  } catch (err) {
+    if (warnedReleaseConfigState !== 'invalid') {
+      warnedReleaseConfigState = 'invalid';
+      console.warn(
+        `[SRW edition] release-config.json 损坏或无法解析（${err?.message || 'invalid json'}），已安全回退至默认版本 (${DEFAULT_FALLBACK_EDITION}${DEFAULT_FALLBACK_DISTRIBUTION ? ` / ${DEFAULT_FALLBACK_DISTRIBUTION}` : ''})。`
+      );
+    }
+    return null;
+  }
 }
 
 function defaultBuildDateISO() {
@@ -72,7 +92,7 @@ function getEditionInfo() {
   const relEdition = normalizeEditionId(relCfg?.edition);
   const envEdition = normalizeEditionId(process.env.SRW_EDITION);
   // 商业打包产物以编译期固化常量为最高权威，不受外部 release-config.json 或环境变量降级篡改
-  const edition = bakedEdition || relEdition || envEdition || 'personal';
+  const edition = bakedEdition || relEdition || envEdition || DEFAULT_FALLBACK_EDITION;
 
   const isOpenSource = edition === 'open_source';
   const isCnCommercial = edition === 'cn_commercial';
@@ -114,7 +134,7 @@ function getEditionInfo() {
     shortTermMode:
       typeof featureSrc.shortTermMode === 'boolean'
         ? featureSrc.shortTermMode
-        : true,
+        : DEFAULT_FALLBACK_SHORT_TERM_MODE,
   };
   const researchOnly = features.shortTermMode === false;
 
@@ -142,6 +162,7 @@ function getEditionInfo() {
     features,
     disclaimerText: DISCLAIMER_TEXT,
     executionBoundaryText: EXECUTION_BOUNDARY_TEXT,
+    defaultDistribution: DEFAULT_FALLBACK_DISTRIBUTION,
     releaseConfig: relCfg,
   };
 }

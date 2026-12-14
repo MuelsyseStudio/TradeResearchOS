@@ -22,7 +22,7 @@
     "rss-alerts"
   ],
   "engines": {
-    "node": ">=20.11.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "dev": "vite",
@@ -32,6 +32,7 @@
     "build": "node scripts/build-edition.cjs open_source --research-only",
     "start": "node server/index.cjs",
     "test": "node --test server/oss-research-lite.test.cjs server/bot-news-stream-push.test.cjs",
+    "test:security": "node server/security-cors.test.cjs",
     "test:kb": "node server/kb-v2.test.cjs",
     "test:memory": "node server/agent-memory.test.cjs"
   },

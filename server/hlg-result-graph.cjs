@@ -2,8 +2,16 @@
 
 const path = require('node:path');
 const { existsSync } = require('node:fs');
-const { DatabaseSync } = require('node:sqlite');
 const { HLG_ROOT, resolveHlgDataDir } = require('./hlg-bridge.cjs');
+
+function getDatabaseSync() {
+  try {
+    const mod = require('node:sqlite');
+    return typeof mod?.DatabaseSync === 'function' ? mod.DatabaseSync : null;
+  } catch {
+    return null;
+  }
+}
 
 function resolveHlgWorkspaceDbPath(options = {}) {
   if (typeof options.dbPath === 'string' && options.dbPath.trim()) {
@@ -107,6 +115,10 @@ function readHlgGraph(sourceId, edgeId, options = {}) {
   if (!dbPath || !existsSync(dbPath)) {
     if (!sourceId && !edgeId) return { sources: [] };
     throw missing('未找到这份材料的 HLG 数据库。');
+  }
+  const DatabaseSync = getDatabaseSync();
+  if (!DatabaseSync) {
+    throw Object.assign(new Error('当前 Node.js 版本不支持内置 node:sqlite（需 Node >= 22.13.0），无法读取深度拆解图谱数据库。'), { statusCode: 503 });
   }
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {

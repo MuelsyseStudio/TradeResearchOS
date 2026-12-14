@@ -128,6 +128,7 @@ function loadReleaseConfig() {
     editionLabel: ed.editionLabel,
     buildDate: ed.buildDate,
     features: ed.features,
+    ...(ed.defaultDistribution ? { distribution: ed.defaultDistribution } : {}),
     enforcementMode: BAKED_ENFORCEMENT_MODE || (process.env.SRW_LICENSE_ENFORCE === '1' ? 'enforced' : 'permissive'),
     appVersion: '2.0.0',
     productName: '二级投研 · 三库研究工作台',

@@ -24,7 +24,29 @@ const http = require('node:http');
 const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
-const { DatabaseSync } = require('node:sqlite');
+
+let _cachedDatabaseSync;
+function getDatabaseSync() {
+  if (_cachedDatabaseSync !== undefined) return _cachedDatabaseSync;
+  try {
+    const mod = require('node:sqlite');
+    _cachedDatabaseSync = typeof mod?.DatabaseSync === 'function' ? mod.DatabaseSync : null;
+  } catch {
+    _cachedDatabaseSync = null;
+  }
+  return _cachedDatabaseSync;
+}
+
+const memoryEgressStates = new Map();
+function getMemoryEgressRow(dbPath) {
+  const key = path.resolve(String(dbPath || 'memory'));
+  let row = memoryEgressStates.get(key);
+  if (!row) {
+    row = { next_slot_ms: 0, circuit_until_ms: 0, circuit_reason: '', window_json: '[]' };
+    memoryEgressStates.set(key, row);
+  }
+  return row;
+}
 
 const SCHEMA_VERSION = 2;
 const WINDOW_MS = 60_000;
@@ -245,6 +267,10 @@ function openPreparedLimiterHandle(dbPath, { persist = true } = {}) {
     }
   }
 
+  const DatabaseSync = getDatabaseSync();
+  if (!DatabaseSync) {
+    throw new Error('node:sqlite DatabaseSync unavailable');
+  }
   fs.mkdirSync(path.dirname(key), { recursive: true });
   const db = new DatabaseSync(key);
   limiterDbStats.opens += 1;
@@ -277,6 +303,18 @@ function openPreparedLimiterHandle(dbPath, { persist = true } = {}) {
 }
 
 async function runSqliteTx(dbPath, fn, sleepFn = defaultAbortableSleep, signal = null, options = {}) {
+  if (!getDatabaseSync()) {
+    const key = path.resolve(String(dbPath || 'memory'));
+    const row = getMemoryEgressRow(key);
+    return fn(row, (next) => {
+      memoryEgressStates.set(key, {
+        next_slot_ms: Math.trunc(Number(next.next_slot_ms) || 0),
+        circuit_until_ms: Math.trunc(Number(next.circuit_until_ms) || 0),
+        circuit_reason: String(next.circuit_reason || ''),
+        window_json: String(next.window_json || '[]'),
+      });
+    });
+  }
   const persist = shouldPersistDbHandle(dbPath, options);
   let lastErr = null;
   for (let attempt = 0; attempt < 6; attempt++) {
@@ -372,6 +410,21 @@ function getEastmoneyCircuitState(options = {}) {
     } catch {
       evictRateLimiterDb(key);
     }
+  }
+  const DatabaseSync = getDatabaseSync();
+  if (!DatabaseSync) {
+    const row = getMemoryEgressRow(dbPath);
+    const circuitUntil = Math.trunc(Number(row.circuit_until_ms) || 0);
+    const nextSlot = Math.trunc(Number(row.next_slot_ms) || 0);
+    const win = parseWindowJson(row.window_json, now);
+    return {
+      isOpen: circuitUntil > now,
+      circuitOpenUntilMs: circuitUntil,
+      circuitReason: String(row.circuit_reason || ''),
+      nextSlotMs: nextSlot,
+      lastRequestMs: nextSlot,
+      windowCount: win.length,
+    };
   }
   let db = null;
   try {

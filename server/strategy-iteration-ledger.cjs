@@ -3,8 +3,16 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
-const { DatabaseSync } = require('node:sqlite');
 const { isDeepStrictEqual } = require('node:util');
+
+function getDatabaseSync() {
+  try {
+    const mod = require('node:sqlite');
+    return typeof mod?.DatabaseSync === 'function' ? mod.DatabaseSync : null;
+  } catch {
+    return null;
+  }
+}
 const universeAliases = new Map(Object.entries(require('./routes/universe-scope-aliases.json')));
 const { getActiveProjectRootReadOnly, resolveStateSubDirNoCreate } = require('./app-paths.cjs');
 
@@ -73,17 +81,21 @@ function getFamily(id, opts) {
 function mutate(opts, fn) {
   const target = file(opts);
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  const db = new DatabaseSync(target + '.gate');
+  const DatabaseSync = getDatabaseSync();
+  const db = DatabaseSync ? new DatabaseSync(target + '.gate') : null;
   const tmp = target + '.' + randomUUID() + '.tmp';
   try {
-    db.exec('PRAGMA busy_timeout=30000; BEGIN IMMEDIATE');
+    if (db) db.exec('PRAGMA busy_timeout=30000; BEGIN IMMEDIATE');
     const families = listFamilies(opts);
     const value = fn(families);
     fs.writeFileSync(tmp, JSON.stringify({ families }), { flag: 'wx', flush: true });
     fs.renameSync(tmp, target);
-    db.exec('COMMIT');
+    if (db) db.exec('COMMIT');
     return value;
-  } finally { fs.rmSync(tmp, { force: true }); db.close(); }
+  } finally {
+    fs.rmSync(tmp, { force: true });
+    if (db) db.close();
+  }
 }
 function canonicalUniverseScopeId(id) {
   const key = String(id ?? '').trim().toLowerCase();

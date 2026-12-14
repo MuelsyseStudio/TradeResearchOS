@@ -364,9 +364,11 @@ async function stopChild(child) {
     assert.equal(addDup.alreadyExists, true);
     assert.equal(addDup.items.length, 2, '重复添加同一 secid 必须幂等不产生重复项');
 
-    // 13. 多工作空间隔离回归（Open-Core 开源版门控 402；完整版测试真实空间切换与双标签防误覆盖）
+    // 13. 多工作空间隔离回归（Open-Core 门控版校验 402；完整版/无付费墙开源版测试真实空间切换与双标签防误覆盖）
     const appProf = await (await fetch(`${base}/api/app/profile`)).json();
-    const isOpenCoreOss = appProf?.edition === 'open_source';
+    const licInfo = await (await fetch(`${base}/api/license/status`)).json();
+    const isOpenCoreOss =
+      appProf?.edition === 'open_source' && licInfo?.entitlements?.enforced !== false;
     const createBlankRes = await fetch(`${base}/api/app/workspace/create`, {
       method: 'POST',
       headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },

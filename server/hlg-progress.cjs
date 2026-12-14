@@ -1,13 +1,23 @@
 'use strict';
 
-const { DatabaseSync } = require('node:sqlite');
 const { createHash, randomUUID } = require('node:crypto');
 const { workspaceStateFile } = require('./app-paths.cjs');
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+function requireDatabaseSync() {
+  try {
+    const mod = require('node:sqlite');
+    if (typeof mod?.DatabaseSync === 'function') return mod.DatabaseSync;
+  } catch {
+    // fall through
+  }
+  throw new Error('当前 Node.js 版本不支持内置 node:sqlite（需 Node >= 22.13.0）。');
+}
+
 // Persist only completed, parseable model replies. Never save prompts or provider credentials.
 // A new invocation after successful delivery intentionally starts a fresh review.
 function beginProgress(scope, acquiredAt) {
+  const DatabaseSync = requireDatabaseSync();
   const key = digest(['ingest-v2', scope]);
   const db = new DatabaseSync(workspaceStateFile('ingestion-progress.sqlite'));
   try {

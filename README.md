@@ -1,7 +1,7 @@
 # TradeResearchOS（开源投研精简版 · 本地优先三库投研系统）
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20.11-339933.svg)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.13-339933.svg)](https://nodejs.org/)
 [![Python](https://img.shields.io/badge/Python-%3E%3D3.10%20(Optional)-3776AB.svg)](./quant_engine/README.md)
 [![Version](https://img.shields.io/badge/Version-v2.1.0-indigo.svg)](#)
 
@@ -36,6 +36,8 @@
 
 ### 方式 B：从源码运行（Windows / macOS / Linux）
 
+- **环境要求**：**Node.js `>= 22.13.0`**（22 LTS / 24 LTS，内置 `node:sqlite` 用于 KB v2 FTS5 索引、跨进程限流与记忆检索；若环境缺少 `node:sqlite`，服务可降级启动不崩溃）；**Python `>= 3.10`**（仅使用量化回测实验室时需要）。
+
 ```bash
 # 1. 克隆仓库
 git clone https://github.com/MuelsyseStudio/TradeResearchOS.git
@@ -57,6 +59,7 @@ npm start
 
 ```bash
 npm test
+npm run test:security
 npm run test:kb
 npm run test:memory
 ```

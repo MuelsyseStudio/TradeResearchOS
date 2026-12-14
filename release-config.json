@@ -1,7 +1,7 @@
 {
   "productName": "TradeResearchOS",
   "appVersion": "2.1.0",
-  "sourceRevision": "05cd324a9a6092106d5f68f2b00aed3256101fe5",
+  "sourceRevision": "6d71949810875493efabe1b3d7cb4f439e997a9c",
   "edition": "open_source",
   "editionLabel": "开源投研精简版 (Apache-2.0)",
   "distribution": "oss_research_lite",
@@ -16,5 +16,5 @@
     "lockBrandDisclaimer": false,
     "shortTermMode": false
   },
-  "builtAt": "2026-12-14T16:40:21.139Z"
+  "builtAt": "2026-12-14T17:25:02.286Z"
 }
