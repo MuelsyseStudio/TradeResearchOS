@@ -3,12 +3,13 @@
 /**
  * 商业化权益门控引擎（路由级 + 能力级单一真源）
  *
- * 严格遵循《商业化总蓝图与 Phase 1 实施规格》第 2.2 节映射表：
- * - Free 基础版：三库闭环、单图基础盯盘、手工交易账本、基础复盘与 Prompt 复制永久不拦截；
+ * 严格遵循《商业化总蓝图》与四档权益矩阵规范：
+ * - Free 基础版：三库闭环、悬停K线迷你窗、自定义自选分组与表头、行情与数据任务中心、多指数横向总结与PDF导出、A股题材猎手、合规自定义数据源永久不拦截；
  * - Pro 专业版：多工作空间、AI 自动复盘与对账、投委会红队辩论、文献/语音/情报批量提纯、
- *   交割单 CSV/AI 解析、持久化画线预警、定时巡检/Webhook/自定义源、周/月报聚合、
- *   SlimeBot L2-L3 写库与桌面挂件、品牌定制、K 线盲测回放、多图同屏；
- * - Max 量化版：Stage 4 Python + DuckDB 策略回测实验室写操作与回测执行（只读环境检查与预览开放）；
+ *   交割单 CSV/AI 解析、持久化画线预警、定时巡检/Webhook、周/月报聚合、
+ *   SlimeBot L2-L3 写库与桌面挂件、品牌定制、K 线盲测回放、多图同屏、
+ *   全局截面时间回溯、事后回验引擎、白盒信号矩阵历史预警回放；
+ * - Max 量化版：Stage 4 Python 策略回测实验室写操作与回测执行、美股强势热点猎手与跨市场追踪；
  * - Partner 合作版：机构白标清单钩子（partner-manifest.json）；
  * - personal 开发者模式 & enforcementMode === 'permissive'（好友体验包）自动全量放行，零回归！
  */
@@ -17,81 +18,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { APP_ROOT } = require('./app-paths.cjs');
 const { getLicenseStatus } = require('./license-service.cjs');
+const {
+  ENTITLEMENT_DOMAINS,
+  FREE_CORE_FEATURES,
+  FEATURE_CATALOG,
+} = require('./entitlement-catalog.cjs');
 
-const FEATURE_CATALOG = {
-  multi_workspace: {
-    requiredTier: 'pro',
-    label: '多工作空间 & Obsidian / Git 热切换',
-    desc: '自由创建和挂载多个独立三库目录，隔离实盘与模拟研究档案',
-  },
-  ai_daily_review: {
-    requiredTier: 'pro',
-    label: 'AI 全自动日度复盘与数值防幻觉对账',
-    desc: '基于真实 1 分钟数据自动生成十节复盘草稿、校验数值并一键归档 HTML',
-  },
-  ic_adversarial_debate: {
-    requiredTier: 'pro',
-    label: 'AI 标的研判与红队反驳辩论',
-    desc: '自动拉取公开财务/公告生成客观研究笔记与逻辑证伪清单',
-  },
-  ai_batch_ingest: {
-    requiredTier: 'pro',
-    label: '文献 / 语音 / 情报中心 / 存量库批量提纯',
-    desc: 'PDF/Word/录音转写与多源资料批量分流提纯至方法论/认知候选箱',
-  },
-  trade_ledger_ai_import: {
-    requiredTier: 'pro',
-    label: '券商交割单批量解析与 AI 坏习惯归因',
-    desc: '一键解析交割单 CSV/截图并统计方法论卡片胜率与坏习惯成本',
-  },
-  custom_chart_drawings: {
-    requiredTier: 'pro',
-    label: 'K 线画线本地持久化与穿线预警',
-    desc: '趋势线/支撑阻力线永久存档并自动接入盘中穿线监测',
-  },
-  scheduler_webhooks: {
-    requiredTier: 'pro',
-    label: '自动化定时巡检与 Webhook 推送',
-    desc: '开启盘中/盘后定时巡检任务及飞书/企微/钉钉自动化推送（用户自配合规数据源永久向免费基础版开放）',
-  },
-  periodic_meta_review: {
-    requiredTier: 'pro',
-    label: '周报 / 月报聚合复盘与独立 HTML 导出',
-    desc: '跨日评分演化、跟踪锚命中率统计与 AI 周期深度反思',
-  },
-  slime_bot_autonomous: {
-    requiredTier: 'pro',
-    label: 'SlimeBot L2–L3 写库管家与桌面悬浮挂件',
-    desc: '授权 Bot 自动提案写库与独立透明桌宠挂件联动',
-  },
-  brand_custom: {
-    requiredTier: 'pro',
-    label: '工作台个性化品牌图标与 AI 矢量重绘',
-    desc: '自定义左上角图标、标题与专属工作台视觉风格',
-  },
-  bar_replay_trainer: {
-    requiredTier: 'pro',
-    label: 'K 线历史盲测回放训练器',
-    desc: '遮蔽未来 K 线逐根推进推演并实时核算模拟交易净值与回撤',
-  },
-  multi_chart: {
-    requiredTier: 'pro',
-    label: '短线多图同屏盯盘（2 屏 / 4 屏）',
-    desc: '同时监控多只核心标的的分时与 K 线走势，联动或独立盯盘',
-  },
-  quant_backtest: {
-    requiredTier: 'max',
-    label: 'Python + DuckDB 策略回测实验室（Max）',
-    desc: '本地 DuckDB 历史行情仓、可视化/Python 策略撮合回测与 K 线 B/S 复盘',
-  },
-  partner_whitelabel: {
-    requiredTier: 'partner',
-    label: '机构合作白标与只读内容包（Partner）',
-    desc: '签名机构清单锁定品牌免责栏与机构合规分发能力',
-  },
-};
-
-// 静态路由级门控映射表（对齐 Spec 2.2，除 2 个需读取 body 的条件路由外均在此声明）
+// 静态路由级门控映射表（对齐 Spec 2.2，除条件路由外均在此声明；注意 /api/v4/replay/dates 为启动日历只读接口，绝不静态拦截）
 const STATIC_ROUTE_GUARDS = [
   { method: 'POST', path: '/api/app/workspace/switch', feature: 'multi_workspace' },
   { method: 'POST', path: '/api/app/workspace/create', feature: 'multi_workspace' },
@@ -106,6 +39,10 @@ const STATIC_ROUTE_GUARDS = [
 
   { method: 'POST', path: '/api/ingest/run', feature: 'ai_batch_ingest' },
   { method: 'POST', path: '/api/ingest/start', feature: 'ai_batch_ingest' },
+  { method: 'POST', path: '/api/ingest/pdf-vision/analyze', feature: 'ai_batch_ingest' },
+  { method: 'POST', path: '/api/ingest/hlg/start', feature: 'ai_batch_ingest' },
+  { method: 'POST', path: '/api/ingest/hlg/handoff-import', feature: 'ai_batch_ingest' },
+  { method: 'POST', path: '/api/ingest/hlg/mark-committed', feature: 'ai_batch_ingest' },
   { method: 'POST', path: '/api/audio/transcribe', feature: 'ai_batch_ingest' },
   { method: 'POST', path: '/api/intel/run', feature: 'ai_batch_ingest' },
   { method: 'POST', path: '/api/vault/import', feature: 'ai_batch_ingest' },
@@ -119,6 +56,8 @@ const STATIC_ROUTE_GUARDS = [
   { method: 'POST', path: '/api/scheduler/test-webhook', feature: 'scheduler_webhooks' },
   { method: 'POST', path: '/api/scheduler/run-scan', feature: 'scheduler_webhooks' },
   { method: 'POST', path: '/api/scheduler/run-postmarket', feature: 'scheduler_webhooks' },
+  { method: 'POST', path: '/api/scheduler/run-delayed-backfill', feature: 'scheduler_webhooks' },
+  { method: 'POST', path: '/api/scheduler/run-anchor-scan', feature: 'scheduler_webhooks' },
 
   { method: 'POST', path: '/api/periodic-review/summary', feature: 'periodic_meta_review' },
   { method: 'POST', path: '/api/periodic-review/ai', feature: 'periodic_meta_review' },
@@ -130,17 +69,49 @@ const STATIC_ROUTE_GUARDS = [
   { method: 'POST', path: '/api/brand', feature: 'brand_custom' },
   { method: 'POST', path: '/api/brand/ai-stylize', feature: 'brand_custom' },
 
+  { method: 'POST', path: '/api/market/forward-returns', feature: 'forward_return_audit' },
+  { method: 'POST', path: '/api/signals/replay', feature: 'signal_matrix_replay' },
+
+  { method: 'POST', path: '/api/quant/env/config', feature: 'quant_backtest' },
   { method: 'POST', path: '/api/quant/env/setup', feature: 'quant_backtest' },
+  { method: 'POST', path: '/api/quant/param-sweep', feature: 'quant_backtest' },
+  { method: 'POST', path: '/api/quant/accel/benchmark', feature: 'quant_backtest' },
+  { method: 'POST', path: '/api/quant/accel/cache/clear', feature: 'quant_backtest' },
+  { method: 'POST', path: '/api/quant/fabric/release', feature: 'quant_backtest' },
   { method: 'POST', path: '/api/quant/data/sync', feature: 'quant_backtest' },
+  { method: 'POST', path: '/api/quant/data/sync-universe', feature: 'quant_backtest' },
+  { method: 'POST', path: '/api/quant/universe/sync', feature: 'quant_backtest' },
+  { method: 'POST', path: '/api/quant/data/sync-fundamentals', feature: 'quant_backtest' },
   { method: 'POST', path: '/api/quant/data/import-csv', feature: 'quant_backtest' },
   { method: 'POST', path: '/api/quant/strategies', feature: 'quant_backtest' },
   { method: 'POST', path: '/api/quant/strategies/from-cards', feature: 'quant_backtest' },
   { method: 'POST', path: '/api/quant/backtest/run', feature: 'quant_backtest' },
+  { method: 'POST', path: '/api/quant/walk-forward', feature: 'quant_backtest' },
+  { method: 'POST', path: '/api/quant/factor-ic', feature: 'quant_backtest' },
+  { method: 'POST', path: '/api/quant/screen', feature: 'quant_backtest' },
+  { method: 'POST', path: '/api/quant/screen-full-market', feature: 'quant_backtest' },
   { method: 'POST', path: '/api/quant/published-strategies', feature: 'quant_backtest' },
+  { method: 'POST', path: '/api/quant/published-strategies/delete', feature: 'quant_backtest' },
+  { method: 'POST', path: '/api/quant/strategy-signals/evaluate', feature: 'quant_backtest' },
+  { method: 'POST', path: '/api/quant/strategy-signals/batch', feature: 'quant_backtest' },
+  { method: 'POST', path: '/api/quant/kronos/predict', feature: 'quant_backtest' },
   { method: 'POST', path: '/api/quant/screen-live', feature: 'quant_backtest' },
 ];
 
 const STATIC_GUARD_INDEX = new Map(STATIC_ROUTE_GUARDS.map((r) => [`${r.method} ${r.path}`, r.feature]));
+const FREE_CORE_FEATURE_KEYS = new Set(FREE_CORE_FEATURES.map((f) => f.key));
+
+function isKnownCatalogFeatureKey(featureKey) {
+  return (
+    typeof featureKey === 'string' &&
+    featureKey.trim() !== '' &&
+    Object.prototype.hasOwnProperty.call(FEATURE_CATALOG, featureKey)
+  );
+}
+
+function isFreeCoreFeatureKey(featureKey) {
+  return typeof featureKey === 'string' && FREE_CORE_FEATURE_KEYS.has(featureKey);
+}
 
 function loadPartnerManifest() {
   const mp = path.join(APP_ROOT, 'partner-manifest.json');
@@ -156,17 +127,28 @@ function loadPartnerManifest() {
 }
 
 function isFeatureUnlocked(featureKey, licenseStatus = null) {
-  const lic = licenseStatus || getLicenseStatus();
-  const meta = FEATURE_CATALOG[featureKey];
-  if (!meta) return true;
+  // 永久免费基础能力显式放行
+  if (isFreeCoreFeatureKey(featureKey)) return true;
 
-  // personal 开发模式、开源社区版或 permissive 好友体验态自动放行
-  if (
-    lic.tier === 'developer' ||
-    lic.tier === 'community_oss' ||
-    lic.enforcementMode === 'open_source' ||
-    lic.enforcementMode !== 'enforced'
-  ) {
+  // 严格 Fail-Closed：任何未知、空值或非目录自有属性的权益键一律拒绝（无论是否 developer / permissive）
+  if (!isKnownCatalogFeatureKey(featureKey)) return false;
+
+  const lic = licenseStatus || getLicenseStatus();
+  if (!lic || typeof lic !== 'object') return false;
+  const meta = FEATURE_CATALOG[featureKey];
+
+  // 开源投研精简完整版（TradeResearchOS / oss_research_lite）：已知目录能力全部放行，无付费墙
+  if (lic.edition === 'open_source' && lic.enforcementMode === 'permissive') {
+    return true;
+  }
+
+  // 开源社区版（Free Core）：仅开放免费基础能力，所有 Pro/Max/Partner 商业专有能力严格拦截
+  if (lic.tier === 'community_oss' || lic.enforcementMode === 'open_source' || lic.edition === 'open_source') {
+    return meta.requiredTier === 'free';
+  }
+
+  // personal 开发模式或 permissive（含邮箱授权全功能商业版）对已知目录能力自动放行
+  if (lic.tier === 'developer' || lic.enforcementMode !== 'enforced') {
     return true;
   }
 
@@ -180,70 +162,223 @@ function isFeatureUnlocked(featureKey, licenseStatus = null) {
     return true;
   }
 
+  if (meta.requiredTier === 'free') return true;
   if (meta.requiredTier === 'pro') return Boolean(lic.proUnlocked);
   if (meta.requiredTier === 'max') return Boolean(lic.maxUnlocked);
   if (meta.requiredTier === 'partner') return Boolean(lic.partnerUnlocked);
-  return true;
+  // 未知档位同样严格 Fail-Closed
+  return false;
+}
+
+function getNormalizedTier(licenseStatus = null) {
+  const lic = licenseStatus || getLicenseStatus();
+  if (!lic || typeof lic !== 'object') return 'free';
+  if (lic.edition === 'open_source' && lic.enforcementMode === 'permissive') {
+    return 'max';
+  }
+  if (lic.tier === 'community_oss' || lic.enforcementMode === 'open_source' || lic.edition === 'open_source') {
+    return 'free';
+  }
+  if (lic.partnerUnlocked || lic.tier === 'partner') return 'partner';
+  if (
+    lic.maxUnlocked ||
+    lic.tier === 'max_lifetime' ||
+    lic.tier === 'max_annual' ||
+    lic.tier === 'commercial_email' ||
+    lic.tier === 'developer' ||
+    lic.enforcementMode !== 'enforced'
+  ) {
+    return 'max';
+  }
+  if (lic.proUnlocked || ['pro_lifetime', 'pro_annual', 'friend_trial'].includes(lic.tier)) {
+    return 'pro';
+  }
+  return 'free';
+}
+
+function buildFeatureTiers(requiredTier) {
+  if (requiredTier === 'free') return { free: true, pro: true, max: true, partner: true };
+  if (requiredTier === 'pro') return { free: false, pro: true, max: true, partner: true };
+  if (requiredTier === 'max') return { free: false, pro: false, max: true, partner: true };
+  if (requiredTier === 'partner') return { free: false, pro: false, max: false, partner: true };
+  return { free: false, pro: false, max: false, partner: false };
 }
 
 function getEntitlementsSnapshot(licenseStatus = null) {
   const lic = licenseStatus || getLicenseStatus();
+  const domainOrder = new Map(ENTITLEMENT_DOMAINS.map((d) => [d.key, d.order]));
   const features = {};
   const featureMeta = {};
+  const featureMatrix = [];
   for (const [k, meta] of Object.entries(FEATURE_CATALOG)) {
-    features[k] = isFeatureUnlocked(k, lic);
+    const unlocked = isFeatureUnlocked(k, lic);
+    features[k] = unlocked;
     featureMeta[k] = {
       requiredTier: meta.requiredTier,
+      category: meta.category,
       label: meta.label,
+      labelEn: meta.labelEn,
       desc: meta.desc,
+      descEn: meta.descEn,
     };
+    featureMatrix.push({
+      key: k,
+      category: meta.category,
+      requiredTier: meta.requiredTier,
+      label: meta.label,
+      labelEn: meta.labelEn,
+      desc: meta.desc,
+      descEn: meta.descEn,
+      tiers: buildFeatureTiers(meta.requiredTier),
+      unlocked,
+    });
   }
+  featureMatrix.sort((a, b) => {
+    const da = domainOrder.get(a.category) ?? 99;
+    const db = domainOrder.get(b.category) ?? 99;
+    if (da !== db) return da - db;
+    const tierOrder = { free: 0, pro: 1, max: 2, partner: 3 };
+    return (tierOrder[a.requiredTier] ?? 9) - (tierOrder[b.requiredTier] ?? 9);
+  });
+
   const unlockedTiers = ['free'];
   if (lic.proUnlocked) unlockedTiers.push('pro');
   if (lic.maxUnlocked) unlockedTiers.push('max');
   if (lic.partnerUnlocked) unlockedTiers.push('partner');
 
+  const isPermissiveOss = lic.edition === 'open_source' && lic.enforcementMode === 'permissive';
   return {
-    enforced: lic.enforcementMode === 'enforced' && lic.tier !== 'developer' && lic.tier !== 'community_oss',
+    enforced:
+      !isPermissiveOss &&
+      (lic.enforcementMode === 'enforced' || lic.enforcementMode === 'open_source' || lic.edition === 'open_source') &&
+      lic.tier !== 'developer',
     tier: lic.tier,
+    normalizedTier: getNormalizedTier(lic),
     unlockedTiers,
     features,
     featureMeta,
+    domains: ENTITLEMENT_DOMAINS,
+    freeFeatures: FREE_CORE_FEATURES,
+    featureMatrix,
     partnerManifest: loadPartnerManifest(),
   };
 }
 
-function buildUpgradeRequiredPayload(featureKey, licenseStatus = null) {
+function buildUnknownEntitlementPayload(featureKey, licenseStatus = null) {
   const lic = licenseStatus || getLicenseStatus();
-  const meta = FEATURE_CATALOG[featureKey] || {
-    requiredTier: 'pro',
-    label: featureKey,
-    desc: '',
-  };
-  const tierName = meta.requiredTier === 'max' ? 'Max 量化版' : meta.requiredTier === 'partner' ? 'Partner 合作版' : 'Pro 专业版';
+  const keyStr = typeof featureKey === 'string' ? featureKey : String(featureKey ?? '');
   return {
     ok: false,
+    allowed: false,
+    code: 'UNKNOWN_ENTITLEMENT_KEY',
+    reason: 'unknown_entitlement_key',
+    feature: keyStr,
+    requiredTier: null,
+    featureLabel: keyStr || '(empty)',
+    machineCode: lic?.machineCode || '',
+    message: `未知权益键「${keyStr || '(empty)'}」，已按默认拒绝策略（Fail-Closed）拦截。`,
+  };
+}
+
+function buildUpgradeRequiredPayload(featureKey, licenseStatus = null) {
+  if (!isKnownCatalogFeatureKey(featureKey)) {
+    return buildUnknownEntitlementPayload(featureKey, licenseStatus);
+  }
+  const lic = licenseStatus || getLicenseStatus();
+  const meta = FEATURE_CATALOG[featureKey];
+  const tierName = meta.requiredTier === 'max' ? 'Max 量化版' : meta.requiredTier === 'partner' ? 'Partner 合作版' : 'Pro 专业版';
+  const isOss = lic?.edition === 'open_source' || lic?.enforcementMode === 'open_source' || lic?.tier === 'community_oss';
+  return {
+    ok: false,
+    allowed: false,
     code: 'UPGRADE_REQUIRED',
+    reason: isOss ? 'commercial_only_in_oss' : 'upgrade_required',
     feature: featureKey,
     requiredTier: meta.requiredTier,
     featureLabel: meta.label,
     machineCode: lic.machineCode,
-    message: `「${meta.label}」属于 ${tierName} 权益，请激活对应 SRW2 离线授权码后使用（当前档位：${lic.tierLabel}）。`,
+    message: isOss
+      ? `「${meta.label}」属于全功能商业版（邮箱授权桌面安装包）专享能力；当前为开源社区版（Free Core · Apache-2.0），基础三库、看盘、温度仓位与 A 股题材猎手永久免费开放。`
+      : `「${meta.label}」属于 ${tierName} 权益，请激活对应 SRW2 离线授权码后使用（当前档位：${lic.tierLabel}）。`,
   };
 }
 
+const PATTERN_ROUTE_GUARDS = [
+  { method: 'POST', pattern: /^\/api\/scheduler\/run-[a-z0-9-]+$/i, feature: 'scheduler_webhooks' },
+  { method: 'POST', pattern: /^\/api\/quant\/strategy-signals\/[^/]+$/i, feature: 'quant_backtest' },
+  { method: 'DELETE', pattern: /^\/api\/quant\/strategies\/[^/]+$/i, feature: 'quant_backtest' },
+  { method: 'DELETE', pattern: /^\/api\/quant\/runs\/[^/]+$/i, feature: 'quant_backtest' },
+  { method: 'POST', pattern: /^\/api\/quant\/backtest\/[^/]+\/cancel$/i, feature: 'quant_backtest' },
+  { method: '*', pattern: /^\/api\/quant\/(?:iteration-ledger|snapshots|skill|frozen-rankings|repair-symbol)(?:\/|$)/i, feature: 'quant_backtest' },
+  { method: '*', pattern: /^\/api\/open\/v1(?:\/|$)/i, feature: 'open_api' },
+  { method: '*', pattern: /^\/api\/im-stream(?:\/|$)/i, feature: 'im_stream_bot' },
+  { method: '*', pattern: /^\/api\/industry-studio(?:\/|$)/i, feature: 'ai_batch_ingest' },
+  { method: '*', pattern: /^\/api\/company(?:\/|$)/i, feature: 'ic_adversarial_debate' },
+  { method: '*', pattern: /^\/api\/evidence-snapshots(?:\/|$)/i, feature: 'forward_return_audit' },
+];
+
 function checkStaticRouteFeature(method, pathname) {
-  return STATIC_GUARD_INDEX.get(`${String(method || '').toUpperCase()} ${pathname}`) || null;
+  const verb = String(method || '').toUpperCase();
+  const pathStr = String(pathname || '');
+  const exact = STATIC_GUARD_INDEX.get(`${verb} ${pathStr}`);
+  if (exact) return exact;
+  for (const rule of PATTERN_ROUTE_GUARDS) {
+    if ((rule.method === '*' || rule.method === verb) && rule.pattern.test(pathStr)) {
+      return rule.feature;
+    }
+  }
+  return null;
 }
 
 /**
- * 校验某功能权限；未授权时返回 402 载荷，授权通过返回 null
+ * 校验某功能权限；未授权或未知权益键时返回拒绝载荷（未知键严格 Fail-Closed），授权通过返回 null
  */
 function checkFeatureEntitlement(featureKey, licenseStatus = null) {
-  if (!featureKey) return null;
+  if (isFreeCoreFeatureKey(featureKey)) return null;
+  if (!isKnownCatalogFeatureKey(featureKey)) {
+    return buildUnknownEntitlementPayload(featureKey, licenseStatus);
+  }
   const lic = licenseStatus || getLicenseStatus();
   if (isFeatureUnlocked(featureKey, lic)) return null;
   return buildUpgradeRequiredPayload(featureKey, lic);
+}
+
+/**
+ * 结构化权益判定接口：返回 `{ allowed, reason, feature, requiredTier, payload }`，未知键严格返回 `{ allowed: false, reason: 'unknown_entitlement_key' }`。
+ */
+function evaluateFeatureEntitlement(featureKey, licenseStatus = null) {
+  if (isFreeCoreFeatureKey(featureKey)) {
+    return { allowed: true, reason: 'free_core_feature', feature: featureKey, requiredTier: 'free', payload: null };
+  }
+  if (!isKnownCatalogFeatureKey(featureKey)) {
+    const payload = buildUnknownEntitlementPayload(featureKey, licenseStatus);
+    return {
+      allowed: false,
+      reason: 'unknown_entitlement_key',
+      feature: payload.feature,
+      requiredTier: null,
+      payload,
+    };
+  }
+  const lic = licenseStatus || getLicenseStatus();
+  const meta = FEATURE_CATALOG[featureKey];
+  if (isFeatureUnlocked(featureKey, lic)) {
+    return {
+      allowed: true,
+      reason: 'entitled',
+      feature: featureKey,
+      requiredTier: meta.requiredTier,
+      payload: null,
+    };
+  }
+  const payload = buildUpgradeRequiredPayload(featureKey, lic);
+  return {
+    allowed: false,
+    reason: 'upgrade_required',
+    feature: featureKey,
+    requiredTier: meta.requiredTier,
+    payload,
+  };
 }
 
 /**
@@ -255,13 +390,19 @@ function isCustomDataSourcePayload() {
 }
 
 module.exports = {
+  ENTITLEMENT_DOMAINS,
+  FREE_CORE_FEATURES,
   FEATURE_CATALOG,
   STATIC_ROUTE_GUARDS,
   loadPartnerManifest,
+  getNormalizedTier,
+  isKnownCatalogFeatureKey,
   isFeatureUnlocked,
   getEntitlementsSnapshot,
+  buildUnknownEntitlementPayload,
   buildUpgradeRequiredPayload,
   checkStaticRouteFeature,
   checkFeatureEntitlement,
+  evaluateFeatureEntitlement,
   isCustomDataSourcePayload,
 };

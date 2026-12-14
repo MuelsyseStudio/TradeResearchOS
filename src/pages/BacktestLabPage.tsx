@@ -1,143 +1,96 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import {
-  AlertTriangle,
-  BarChart3,
-  CheckCircle2,
-  Code2,
-  Database,
-  Download,
-  Filter,
-  FlaskConical,
-  GitCompare,
-  HelpCircle,
-  Loader2,
-  Maximize2,
-  Play,
-  Plus,
-  Radio,
-  RefreshCw,
-  Save,
-  Search,
-  ShieldCheck,
-  SlidersHorizontal,
-  Sparkles,
-  Square,
-  Trash2,
-  Wrench,
-} from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
+import { v4Api } from '../api-v4';
+import {
+  BacktestReportView,
+  isFiniteQuantNumber,
+  type WalkForwardResultExtended,
+  type WalkForwardStatusKind,
+} from '../components/BacktestReportView';
+import { ParamSweepPanel } from '../components/ParamSweepPanel';
+import { CardToStrategyModal } from '../components/StrategyRuleBuilder';
+import { APP_EDITION, IS_COMMERCIAL_EDITION, IS_EMAIL_APPROVAL_EDITION } from '../config/edition';
+import { useSseEvent } from '../contexts/EventStreamContext';
+import { ReplayMuteNotice, useReplay } from '../contexts/ReplayContext';
 import { useI18n } from '../i18n';
-import { CRYPTO_ENABLED } from '../config/edition';
 import type {
   AiProvider,
-  AiSafeConfig,
   BackgroundJobDetail,
-  BackgroundJobSummary,
   BacktestResultFull,
   BacktestRunSummary,
-  EntityRef,
   QuantDataSummary,
   QuantEnvStatus,
+  QuantFactorDef,
+  QuantFactorIcResponse,
+  QuantHardFilter as HardFilterRule,
   QuantMarket,
+  QuantPanelRequest,
+  QuantPrivateFundTemplate as PrivateFundTemplateDef,
+  QuantScreenerRequest,
+  QuantScreenerResponse,
   QuantStrategyItem,
+  QuantUniverseSyncResult,
+  QuantWalkForwardObjective,
+  QuantWalkForwardResult,
   VisualRuleConfig,
-  WorkspaceData,
 } from '../types';
-import { QuantDataManagerPanel } from '../components/QuantDataManagerPanel';
-import { CardToStrategyModal, StrategyRuleBuilder } from '../components/StrategyRuleBuilder';
-import { BacktestReportView } from '../components/BacktestReportView';
+import type { StrategyFamily } from '../types/quant-v2';
+import type { ForwardReturnItem } from '../types-v4';
+import { describeIncompleteSync } from '../utils/manualSyncResult';
+import {
+  applySweepParamsToPanelQuant,
+  canonicalUniverseScopeId,
+  DEFAULT_PANEL_QUANT,
+  DEFAULT_VISUAL_RULE,
+  extractWatchlistSymbolsByMarket,
+  getLocalTodayIso,
+  isBacktestRunAtOrBeforeCutoff,
+  isIcResultAtOrBeforeCutoff,
+  isScreenerResponseStale,
+  isWfResultAtOrBeforeCutoff,
+  LOCAL_FALLBACK_FACTORS,
+  LOCAL_FALLBACK_TEMPLATES,
+  MARKET_PRESETS,
+  normalizeBacktestPitDate,
+  panelConfigFromPresetDefaults,
+  readWalkForwardTarget,
+  saveWalkForwardTarget,
+  UNIVERSE_OPTIONS_BY_MARKET,
+  type BacktestLabPageProps,
+  type BacktestRunCutoffCandidate,
+  type PanelQuantConfig,
+  type SubTab,
+  type WalkForwardTarget,
+} from './backtest-lab/backtestHelpers';
+import { CompareRunsTab, DataWarehouseTab } from './backtest-lab/CompareAndDataTabs';
+import { LabHeaderAndBanners } from './backtest-lab/LabHeaderAndBanners';
+import { ScreenerTab } from './backtest-lab/ScreenerTab';
+import { FamilyLedger } from './backtest-lab/StrategyFamilyLedger';
+import { StrategyWorkspaceTab } from './backtest-lab/StrategyWorkspaceTab';
 
-interface BacktestLabPageProps {
-  workspace: WorkspaceData;
-  aiConfig: AiSafeConfig | null;
-  onJobStarted?: (job: BackgroundJobSummary) => void;
-  onOpenEntity?: (ref: EntityRef) => void;
-  onOpenFullscreenStock?: (secidOrQuery: string) => void;
-  onToast: (msg: string) => void;
-}
+export { isScreenerResponseStale, normalizeBacktestPitDate };
+export type { BacktestLabPageProps };
 
-type SubTab = 'workspace' | 'screener' | 'report' | 'compare' | 'data';
-
-const CN_CORE_UNIVERSE_PRESETS: { id: string; label: string; symbols: string[] }[] = [
-  {
-    id: 'tech_leaders',
-    label: 'A股科技成长核心(10只)',
-    symbols: ['300308.SZ', '300502.SZ', '002384.SZ', '688256.SH', '601138.SH', '002371.SZ', '688981.SH', '300750.SZ', '002594.SZ', '688041.SH'],
-  },
-  {
-    id: 'hs300_core',
-    label: '沪深300权重精选(10只)',
-    symbols: ['600519.SH', '601318.SH', '600036.SH', '601398.SH', '000333.SZ', '601899.SH', '600900.SH', '601088.SH', '000858.SZ', '600030.SH'],
-  },
+const SANITIZE_JOB_TEXT_RULES: [RegExp, string][] = [
+  [new RegExp('(?:lib|py)?' + 'duck' + 'db_all', 'gi'), '本地行情仓全库'],
+  [new RegExp('(?:lib|py)?' + 'duck' + 'db', 'gi'), '本地行情仓'],
+  [new RegExp('(?:py)?' + 'sq' + 'lite[0-9]*', 'gi'), '本地索引库'],
+  [new RegExp('fts' + '5', 'gi'), '全文索引'],
+  [new RegExp('kb[\\s_-]*' + 'v2', 'gi'), '知识索引'],
+  [new RegExp('(?<![A-Za-z0-9_])' + 'ss' + 'ot(?![A-Za-z0-9_])', 'gi'), '主库真源'],
+  [new RegExp('(?<![A-Za-z0-9_])' + 'h' + 'lg(?![A-Za-z0-9_])', 'gi'), '深度解析'],
 ];
 
-const MARKET_PRESETS: Partial<
-  Record<
-    QuantMarket,
-    { label: string; badge: string; defaultCash: number; benchmark: string; defaultSymbols: string[]; rulesHint: string }
-  >
-> = {
-  CN: {
-    label: 'A股 (CN)',
-    badge: 'T+1 · 涨跌停 · 100股 · 印花税',
-    defaultCash: 1_000_000,
-    benchmark: '000300.SH',
-    defaultSymbols: ['300308.SZ', '002384.SZ'],
-    rulesHint: 'T+1 锁仓、主板±10%/双创±20%/北交±30%/ST±5%、100股整手、卖出0.05%印花税+¥5最低佣金',
-  },
-  US: {
-    label: '美股 (US)',
-    badge: 'T+0 · 无涨跌停 · 1股 · USD',
-    defaultCash: 100_000,
-    benchmark: 'SPY.US',
-    defaultSymbols: ['NVDA.US'],
-    rulesHint: 'T+0 当日可买可卖、无涨跌幅限制、1股起买、支持做空、无印花税',
-  },
-  HK: {
-    label: '港股 (HK)',
-    badge: 'T+0 · 每手lot · 双边0.1%印花税',
-    defaultCash: 500_000,
-    benchmark: '02800.HK',
-    defaultSymbols: ['00700.HK'],
-    rulesHint: 'T+0 回转、按标的每手股数 (lot_size) 撮合、双边 0.1% 印花税',
-  },
-  ...(CRYPTO_ENABLED
-    ? {
-        CRYPTO: {
-          label: '加密 (CRYPTO)',
-          badge: '24×7 · 小数仓位 · USDT',
-          defaultCash: 50_000,
-          benchmark: 'BTC_USDT.CRYPTO',
-          defaultSymbols: ['BTC_USDT.CRYPTO'],
-          rulesHint: '7×24 含周末全年连续 K 线、支持 0.0001 小数仓位与双向交易、0.1% 手续费',
-        },
-      }
-    : {}),
-  FUT: {
-    label: '期货 (FUT)',
-    badge: 'T+0 · 多空双向 · 合约手数',
-    defaultCash: 500_000,
-    benchmark: '',
-    defaultSymbols: [],
-    rulesHint: 'T+0 双向合约撮合、按合约乘数与 0.01% 手续费结算',
-  },
-};
+function sanitizeUiJobText(raw: string | null | undefined): string {
+  let out = String(raw || '');
+  if (!out) return '';
+  for (const [re, replacement] of SANITIZE_JOB_TEXT_RULES) {
+    out = out.replace(re, replacement);
+  }
+  return out;
+}
 
-const DEFAULT_VISUAL_RULE: VisualRuleConfig = {
-  name: '可视化双均线 + 不追高乖离策略',
-  positionWeight: 0.45,
-  entryLogic: 'AND',
-  exitLogic: 'OR',
-  entryConditions: [
-    { indicator: 'MA', period: 5, op: 'cross_above', rhsType: 'indicator', rhsIndicator: 'MA', rhsPeriod: 20 },
-    { indicator: 'BIAS', period: 5, op: '<=', rhsType: 'value', value: 8 },
-  ],
-  exitConditions: [
-    { indicator: 'MA', period: 5, op: 'cross_below', rhsType: 'indicator', rhsIndicator: 'MA', rhsPeriod: 20 },
-  ],
-};
-
-const COMPARE_COLORS = ['#ef4444', '#2563eb', '#10b981', '#f59e0b'];
+const optionalNumber = (value: string) => (value === '' ? undefined : Number(value));
 
 export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
   workspace,
@@ -148,6 +101,27 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
   onToast,
 }) => {
   const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const { asOfDate, isReplaying } = useReplay();
+  const isReplayingRef = useRef(isReplaying);
+  isReplayingRef.current = isReplaying;
+  const asOfDateRef = useRef(asOfDate);
+  asOfDateRef.current = asOfDate;
+  const normalizedReplayCutoff = normalizeBacktestPitDate(asOfDate);
+
+  const isRunAtOrBeforeCutoff = useCallback(
+    (runLike: BacktestRunCutoffCandidate | null | undefined, cutoffOverride?: string): boolean => {
+      if (!isReplayingRef.current && !cutoffOverride) return true;
+      const effectiveCutoff = cutoffOverride ? normalizeBacktestPitDate(cutoffOverride) : normalizedReplayCutoff;
+      return isBacktestRunAtOrBeforeCutoff(runLike, effectiveCutoff);
+    },
+    [normalizedReplayCutoff]
+  );
+
+  const screenReqIdRef = useRef<number>(0);
+  const runsLoadSeqRef = useRef<number>(0);
+  const [family, setFamily] = useState<StrategyFamily | null>(null);
   const [subTab, setSubTab] = useState<SubTab>('workspace');
   const [env, setEnv] = useState<QuantEnvStatus | null>(null);
   const [summary, setSummary] = useState<QuantDataSummary | null>(null);
@@ -157,18 +131,22 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
   const [loadingInit, setLoadingInit] = useState<boolean>(true);
   const [showGuide, setShowGuide] = useState<boolean>(false);
 
-  // 环境自定义配置 & 安装任务
   const [customPythonDraft, setCustomPythonDraft] = useState<string>('');
   const [setupJobId, setSetupJobId] = useState<string | null>(null);
   const [setupJob, setSetupJob] = useState<BackgroundJobDetail | null>(null);
 
-  // 同步 & 回测活跃任务
   const [syncJobId, setSyncJobId] = useState<string | null>(null);
   const [syncJob, setSyncJob] = useState<BackgroundJobDetail | null>(null);
   const [btJobId, setBtJobId] = useState<string | null>(null);
   const [btJob, setBtJob] = useState<BackgroundJobDetail | null>(null);
+  const [btPollNotice, setBtPollNotice] = useState('');
+  const isActiveJobStatus = (s?: string | null) => s === 'running' || s === 'queued';
+  const runningBtLabel = btPollNotice
+    ? t('进度重连中', 'Reconnecting')
+    : btJob?.status === 'queued'
+    ? t('排队等待写锁…', 'Queued...')
+    : `${t('回测中', 'Running')} ${Math.round(btJob?.pct || 0)}%`;
 
-  // 自选股跨市场符号池
   const [watchlistSymbols, setWatchlistSymbols] = useState<{ cn: string[]; us: string[]; hk: string[]; crypto: string[] }>({
     cn: [],
     us: [],
@@ -176,7 +154,6 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
     crypto: [],
   });
 
-  // 策略工作区状态
   const [selectedStrategyId, setSelectedStrategyId] = useState<string>('builtin_dual_ma');
   const [strategyName, setStrategyName] = useState<string>('');
   const [strategyDesc, setStrategyDesc] = useState<string>('');
@@ -186,9 +163,9 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
   const [visualRule, setVisualRule] = useState<VisualRuleConfig>(DEFAULT_VISUAL_RULE);
   const [cardModalOpen, setCardModalOpen] = useState<boolean>(false);
 
-  // 回测参数 + 动态选股模式
   const [market, setMarket] = useState<QuantMarket>('CN');
-  const [universeMode, setUniverseMode] = useState<'explicit' | 'duckdb_all' | 'screener'>('explicit');
+  const [universeMode, setUniverseMode] = useState<'explicit' | 'duckdb_all' | 'screener' | 'panel_quant'>('explicit');
+  const [eventFullA, setEventFullA] = useState(false);
   const [symbolsText, setSymbolsText] = useState<string>('300308.SZ, 002384.SZ');
   const [screenerTopK, setScreenerTopK] = useState<number>(5);
   const [screenerRebalDays, setScreenerRebalDays] = useState<number>(5);
@@ -199,8 +176,51 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
   const [publishingLive, setPublishingLive] = useState<boolean>(false);
   const [publishedStrategies, setPublishedStrategies] = useState<any[]>([]);
 
-  // 全市场实时选股器状态
-  const [liveMinAmtYi, setLiveMinAmtYi] = useState<number>(5);
+  const [pfTemplates, setPfTemplates] = useState<PrivateFundTemplateDef[]>(LOCAL_FALLBACK_TEMPLATES);
+  const [pfFactors, setPfFactors] = useState<QuantFactorDef[]>(LOCAL_FALLBACK_FACTORS);
+  const [activePfTemplateId, setActivePfTemplateId] = useState<string>('pf_multifactor_index_enh');
+  const [panelQuant, setPanelQuant] = useState<PanelQuantConfig>(DEFAULT_PANEL_QUANT);
+  const [factorToAdd, setFactorToAdd] = useState<string>('mom_120d');
+  const [icLoading, setIcLoading] = useState<boolean>(false);
+  const [icResult, setIcResult] = useState<QuantFactorIcResponse | null>(null);
+  const [icForwardDays, setIcForwardDays] = useState<number>(5);
+  const [wfTrainDays, setWfTrainDays] = useState<number>(126);
+  const [wfTestDays, setWfTestDays] = useState<number>(63);
+  const [wfStepDays, setWfStepDays] = useState<number>(63);
+  const [wfObjective, setWfObjective] = useState<QuantWalkForwardObjective>('sharpe');
+  const [wfMinTrades, setWfMinTrades] = useState<number>(0);
+  const [wfEnableCheckpoint, setWfEnableCheckpoint] = useState<boolean>(true);
+  const [wfTarget, setWfTarget] = useState<WalkForwardTarget | null>(readWalkForwardTarget);
+  const [wfPolling, setWfPolling] = useState(Boolean(wfTarget));
+  const [launchingWf, setLaunchingWf] = useState(false);
+  const wfLaunchLock = useRef(false);
+  const [wfStatus, setWfStatus] = useState('');
+  const [wfJob, setWfJob] = useState<BackgroundJobDetail | null>(null);
+  const [wfResult, setWfResult] = useState<QuantWalkForwardResult | null>(null);
+
+  const researchInstaller = APP_EDITION === 'personal' && IS_EMAIL_APPROVAL_EDITION;
+  const [scrMarket, setScrMarket] = useState<'CN' | 'US'>('CN');
+  const [scrSourceMode, setScrSourceMode] = useState<'auto' | 'duckdb' | 'live'>(
+    researchInstaller ? 'live' : IS_COMMERCIAL_EDITION ? 'duckdb' : 'auto'
+  );
+  const [scrUniverseId, setScrUniverseId] = useState<string>(researchInstaller ? 'duckdb_all' : 'cn_hs300');
+  const [scrFactorWeights, setScrFactorWeights] = useState<Record<string, number>>({
+    mom_20d: 0.35,
+    ep_ttm: 0.3,
+    roe_pit: 0.35,
+  });
+  const [scrFactorToAdd, setScrFactorToAdd] = useState<string>('mom_60d');
+  const [scrNeutralizeIndustry, setScrNeutralizeIndustry] = useState<boolean>(false);
+  const [scrNeutralizeSize, setScrNeutralizeSize] = useState<boolean>(false);
+  const [scrMaxPe, setScrMaxPe] = useState<string>(researchInstaller ? '' : '40');
+  const [scrMaxPb, setScrMaxPb] = useState<string>('');
+  const [scrMinRoe, setScrMinRoe] = useState<string>('');
+  const [scrMinRevYoy, setScrMinRevYoy] = useState<string>('');
+  const [scrIndustry, setScrIndustry] = useState<string>('');
+  const [scrRequireMaBull, setScrRequireMaBull] = useState<boolean>(false);
+  const [scrExcludeSt, setScrExcludeSt] = useState<boolean>(true);
+  const [scrMinListDays, setScrMinListDays] = useState<string>('60');
+  const [scrMinAmtWan, setScrMinAmtWan] = useState('30000');
   const [liveMinPrice, setLiveMinPrice] = useState<string>('5');
   const [liveMaxPrice, setLiveMaxPrice] = useState<string>('300');
   const [liveMinPct, setLiveMinPct] = useState<string>('-3');
@@ -209,20 +229,121 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
   const [liveSortBy, setLiveSortBy] = useState<string>('f6');
   const [liveStrategyId, setLiveStrategyId] = useState<string>('');
   const [liveSignalFilter, setLiveSignalFilter] = useState<'any' | 'buy_recent' | 'in_position'>('any');
+  const defaultCnLivePages = researchInstaller ? 12 : 10;
+  const [liveMaxPages, setLiveMaxPages] = useState<number>(defaultCnLivePages);
   const [liveScreening, setLiveScreening] = useState<boolean>(false);
-  const [liveScreenedItems, setLiveScreenedItems] = useState<any[]>([]);
-  const [liveScanMeta, setLiveScanMeta] = useState<{ totalPoolScanned: number; matchedCount: number; scannedAt: string } | null>(null);
+  const [liveScanMeta, setLiveScanMeta] = useState<QuantScreenerResponse | null>(null);
+
+  const safeLiveScanMeta = useMemo(() => {
+    if (!liveScanMeta) return null;
+    if (!isReplaying) return liveScanMeta;
+    if (!liveScanMeta.ok) return { ...liveScanMeta, items: [] };
+    const actualAsOf = normalizeBacktestPitDate(liveScanMeta.asOfDate);
+    if (
+      !normalizedReplayCutoff ||
+      !actualAsOf ||
+      actualAsOf > normalizedReplayCutoff ||
+      liveScanMeta.dataSourceMode !== 'duckdb_pit'
+    ) {
+      return {
+        ok: false,
+        items: [],
+        error: t(
+          '历史回溯选股返回截面缺失或晚于目标截止日，已拦截展示',
+          'Replay screener snapshot is missing or later than the target cutoff; display blocked'
+        ),
+      } as QuantScreenerResponse;
+    }
+    return liveScanMeta;
+  }, [liveScanMeta, isReplaying, normalizedReplayCutoff, t]);
+
+  const liveScreenedItems = safeLiveScanMeta?.items || [];
+  const [showScreenerForwardReturns, setShowScreenerForwardReturns] = useState<boolean>(false);
+  const [forwardReturnMap, setForwardReturnMap] = useState<Record<string, ForwardReturnItem>>({});
+  const [loadingForwardReturns, setLoadingForwardReturns] = useState<boolean>(false);
+  const frReqSeqRef = useRef<number>(0);
+
+  const localTodayIso = useMemo(() => getLocalTodayIso(), []);
+
+  const screenerForwardAsOfDate = useMemo(() => {
+    if (isReplaying) return normalizedReplayCutoff || '';
+    if (safeLiveScanMeta?.dataSourceMode === 'duckdb_pit') {
+      return normalizeBacktestPitDate(safeLiveScanMeta?.asOfDate) || '';
+    }
+    return '';
+  }, [isReplaying, normalizedReplayCutoff, safeLiveScanMeta]);
+
+  const canComputeScreenerForwardReturns = Boolean(
+    screenerForwardAsOfDate && (isReplaying || screenerForwardAsOfDate < localTodayIso)
+  );
+  const showForwardReturnsEffective = Boolean(
+    canComputeScreenerForwardReturns && (isReplaying || showScreenerForwardReturns)
+  );
+
+  useEffect(() => {
+    frReqSeqRef.current += 1;
+    setForwardReturnMap({});
+    setLoadingForwardReturns(false);
+  }, [isReplaying, asOfDate, scrMarket, liveScanMeta]);
+
+  useEffect(() => {
+    if (!showForwardReturnsEffective || !screenerForwardAsOfDate || liveScreenedItems.length === 0) {
+      return;
+    }
+    const seq = ++frReqSeqRef.current;
+    const startReplaying = isReplayingRef.current;
+    const startAsOf = asOfDateRef.current;
+    const payloadItems = liveScreenedItems
+      .map((it) => ({
+        secid: String(it.secid || it.symbol || '').trim(),
+        market: String(it.market || safeLiveScanMeta?.market || scrMarket || 'CN'),
+        baseClose: it.close ?? it.price ?? null,
+      }))
+      .filter((x) => x.secid);
+    if (payloadItems.length === 0) return;
+
+    setLoadingForwardReturns(true);
+    v4Api
+      .getForwardReturns({
+        asOfDate: screenerForwardAsOfDate,
+        horizons: [1, 5],
+        items: payloadItems,
+      })
+      .then((res) => {
+        if (
+          seq !== frReqSeqRef.current ||
+          isReplayingRef.current !== startReplaying ||
+          asOfDateRef.current !== startAsOf
+        ) {
+          return;
+        }
+        setForwardReturnMap(res?.results || {});
+      })
+      .catch(() => {
+        if (seq === frReqSeqRef.current) {
+          setForwardReturnMap({});
+        }
+      })
+      .finally(() => {
+        if (seq === frReqSeqRef.current) {
+          setLoadingForwardReturns(false);
+        }
+      });
+  }, [showForwardReturnsEffective, screenerForwardAsOfDate, liveScreenedItems, safeLiveScanMeta?.market, scrMarket]);
+
   const [startDate, setStartDate] = useState<string>('2025-01-01');
-  const [endDate, setEndDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [endDate, setEndDate] = useState<string>(() => getLocalTodayIso());
   const [freq, setFreq] = useState<string>('1d');
   const [adjust, setAdjust] = useState<string>('qfq');
   const [matchMode, setMatchMode] = useState<'next_open' | 'close'>('next_open');
   const [initialCash, setInitialCash] = useState<number>(1_000_000);
   const [benchmark, setBenchmark] = useState<string>('000300.SH');
 
-  // 风控配置
   const [maxPositionPct, setMaxPositionPct] = useState<number>(45);
   const [maxTotalExposurePct, setMaxTotalExposurePct] = useState<number>(95);
+  const [maxSectorPct, setMaxSectorPct] = useState<string>('');
+  const [maxDailyLossPct, setMaxDailyLossPct] = useState<string>('');
+  const [rebalanceTolerancePct, setRebalanceTolerancePct] = useState<string>('');
   const [stopLossPct, setStopLossPct] = useState<string>('');
   const [takeProfitPct, setTakeProfitPct] = useState<string>('');
   const [trailingAtrMult, setTrailingAtrMult] = useState<string>('');
@@ -231,134 +352,362 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
   const [savingStrategy, setSavingStrategy] = useState<boolean>(false);
   const [launchingBt, setLaunchingBt] = useState<boolean>(false);
 
-  // 多轮历史对比状态
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [compareDetails, setCompareDetails] = useState<Record<string, BacktestResultFull>>({});
   const [loadingCompare, setLoadingCompare] = useState<boolean>(false);
+  const compareFetchBlockedKeysRef = useRef<Set<string>>(new Set());
+  const workspaceRoot = (workspace?.paths?.projectRoot || '').trim();
+  useEffect(() => {
+    setFamily(null);
+  }, [workspaceRoot]);
+  const workspaceRootRef = useRef<string>(workspaceRoot);
+  workspaceRootRef.current = workspaceRoot;
+  const prevWorkspaceRootRef = useRef<string>(workspaceRoot);
+  const isWorkspaceSwitching = prevWorkspaceRootRef.current !== workspaceRoot;
+  const [compareRefreshNonce, setCompareRefreshNonce] = useState<number>(0);
+  const compareEpochKey = `${workspaceRoot}::${isReplaying ? normalizedReplayCutoff || 'replay' : 'live'}`;
+  const compareEpochKeyRef = useRef<string>(compareEpochKey);
+  compareEpochKeyRef.current = compareEpochKey;
 
-  const loadAllQuantState = useCallback(async (selectFirstStrategy = false) => {
-    try {
-      const [envRes, sumRes, stratRes, runsRes, pubRes] = await Promise.all([
-        api.getQuantEnv(),
-        api.getQuantDataSummary(),
-        api.listQuantStrategies(),
-        api.listQuantRuns(),
-        api.listPublishedStrategies().catch(() => ({ ok: true, allStrategies: [] })),
-      ]);
-      setEnv(envRes);
-      setCustomPythonDraft(envRes.config?.pythonPath || '');
-      setSummary(sumRes);
-      setStrategies(stratRes.strategies || []);
-      setRuns(runsRes.runs || []);
-      setPublishedStrategies(pubRes.allStrategies || []);
+  const effectiveScrSourceMode: 'auto' | 'duckdb' | 'live' = isReplaying ? 'duckdb' : scrSourceMode;
+  const effectiveEndDate = isReplaying && asOfDate && (!endDate || endDate > asOfDate) ? asOfDate : endDate;
 
-      if (!sumRes.totalSeries) {
-        setShowGuide(true);
-      }
-
-      if (selectFirstStrategy && stratRes.strategies?.length) {
-        const first = stratRes.strategies[0];
-        setSelectedStrategyId(first.id);
-        setStrategyName(first.name);
-        setStrategyDesc(first.description || '');
-        setStrategyMode(first.mode || 'python');
-        setStrategyCode(first.code || '');
-        setCardRefs(first.cardRefs || []);
-        if (first.ruleConfig) setVisualRule(first.ruleConfig);
-      }
-
-      // 默认预选最新 2 条跑过的回测供对比，并加载最新一条报告
-      if (runsRes.runs?.length && selectFirstStrategy) {
-        setCompareIds(runsRes.runs.slice(0, 3).map((r) => r.runId));
-        api
-          .getQuantRun(runsRes.runs[0].runId)
-          .then((full) => setActiveRun(full))
-          .catch(() => {});
-      }
-    } catch (err: any) {
-      onToast(`加载回测实验室状态失败：${err.message || err}`);
-    } finally {
-      setLoadingInit(false);
+  useEffect(() => {
+    screenReqIdRef.current += 1;
+    setLiveScreening(false);
+    setLiveScanMeta(null);
+    if (!isReplaying) return;
+    setRuns([]);
+    setScrSourceMode('duckdb');
+    if (asOfDate) {
+      setEndDate((prev) => (!prev || prev > asOfDate ? asOfDate : prev));
+      setStartDate((prev) => (prev && prev > asOfDate ? asOfDate : prev));
     }
-  }, [onToast]);
+    setIcResult((prev) => (prev && isIcResultAtOrBeforeCutoff(prev, normalizedReplayCutoff) ? prev : null));
+    setWfResult((prev) => (prev && isWfResultAtOrBeforeCutoff(prev, normalizedReplayCutoff) ? prev : null));
+    setActiveRun((prev) => (prev && isRunAtOrBeforeCutoff(prev, normalizedReplayCutoff) ? prev : null));
+  }, [isReplaying, asOfDate, normalizedReplayCutoff, isRunAtOrBeforeCutoff]);
+
+  const loadAllQuantState = useCallback(
+    async (selectFirstStrategy = false) => {
+      const loadSeq = ++runsLoadSeqRef.current;
+      const startReplaying = isReplayingRef.current;
+      const startAsOfDate = normalizeBacktestPitDate(asOfDateRef.current);
+      const startWorkspaceRoot = workspaceRootRef.current;
+      try {
+        const runsPromise = startReplaying
+          ? startAsOfDate && typeof v4Api.listQuantRunsV4 === 'function'
+            ? v4Api
+                .listQuantRunsV4({ asOfDate: startAsOfDate, limit: 1000 })
+                .then((res) =>
+                  res && res.ok !== false && Array.isArray(res.runs)
+                    ? {
+                        ...res,
+                        runs: res.runs.map((r) => ({
+                          ...r,
+                          _pitVerifiedByV4: true,
+                          _pitVerifiedAsOfDate: startAsOfDate,
+                        })),
+                      }
+                    : { ok: true, runs: [] }
+                )
+                .catch(() => ({ ok: true, runs: [] }))
+            : Promise.resolve({ ok: true, runs: [] })
+          : api.listQuantRuns();
+        const [envRes, sumRes, stratRes, runsRes, pubRes, tplRes] = await Promise.all([
+          api.getQuantEnv(),
+          api.getQuantDataSummary(),
+          api.listQuantStrategies(),
+          runsPromise,
+          api.listPublishedStrategies().catch(() => ({ ok: true, allStrategies: [] })),
+          api.getQuantTemplates().catch(() => null),
+        ]);
+        if (
+          loadSeq !== runsLoadSeqRef.current ||
+          startWorkspaceRoot !== workspaceRootRef.current ||
+          startReplaying !== isReplayingRef.current ||
+          (startReplaying && normalizeBacktestPitDate(asOfDateRef.current) !== startAsOfDate)
+        ) {
+          return;
+        }
+        setEnv(envRes);
+        setCustomPythonDraft(envRes.config?.pythonPath || '');
+        setSummary(sumRes);
+        setStrategies(stratRes.strategies || []);
+        setRuns(runsRes.runs || []);
+        setPublishedStrategies(pubRes.allStrategies || []);
+        if (tplRes?.templates?.length) setPfTemplates(tplRes.templates);
+        if (tplRes?.factors?.length) setPfFactors(tplRes.factors);
+
+        if (!sumRes.totalSeries && !sumRes.writeLocked) {
+          setShowGuide(true);
+        }
+
+        if (selectFirstStrategy && stratRes.strategies?.length) {
+          const first = stratRes.strategies[0];
+          setSelectedStrategyId(first.id);
+          setStrategyName(first.name);
+          setStrategyDesc(first.description || '');
+          setStrategyMode(first.mode || 'python');
+          setStrategyCode(first.code || '');
+          setCardRefs(first.cardRefs || []);
+          if (first.ruleConfig) setVisualRule(first.ruleConfig);
+        }
+
+        const initialPitRuns = startReplaying
+          ? (runsRes.runs || []).filter((r) => isRunAtOrBeforeCutoff(r, startAsOfDate))
+          : runsRes.runs || [];
+        if (initialPitRuns.length && selectFirstStrategy) {
+          setCompareIds(initialPitRuns.slice(0, 3).map((r) => r.runId));
+          api
+            .getQuantRun(initialPitRuns[0].runId)
+            .then((full) => {
+              if (
+                loadSeq !== runsLoadSeqRef.current ||
+                startWorkspaceRoot !== workspaceRootRef.current ||
+                startReplaying !== isReplayingRef.current ||
+                (startReplaying && normalizeBacktestPitDate(asOfDateRef.current) !== startAsOfDate)
+              ) {
+                return;
+              }
+              if (isReplayingRef.current && !isRunAtOrBeforeCutoff(full || initialPitRuns[0], startAsOfDate)) return;
+              setActiveRun(full);
+            })
+            .catch(() => {});
+        }
+      } catch (err: any) {
+        if (loadSeq !== runsLoadSeqRef.current || startWorkspaceRoot !== workspaceRootRef.current) return;
+        onToast(
+          sanitizeUiJobText(
+            tRef.current(`加载回测实验室状态失败：${err?.message || err}`, `Failed to load Backtest Lab state: ${err?.message || err}`)
+          )
+        );
+      } finally {
+        if (loadSeq === runsLoadSeqRef.current && startWorkspaceRoot === workspaceRootRef.current) {
+          setLoadingInit(false);
+        }
+      }
+    },
+    [onToast, isRunAtOrBeforeCutoff]
+  );
+
+  const initialQuantMountRef = useRef(true);
+  useEffect(() => {
+    if (initialQuantMountRef.current) {
+      initialQuantMountRef.current = false;
+      return;
+    }
+    if (prevWorkspaceRootRef.current !== workspaceRootRef.current) return;
+    void loadAllQuantState(false);
+  }, [isReplaying, normalizedReplayCutoff, loadAllQuantState]);
+
+  useEffect(() => {
+    if (prevWorkspaceRootRef.current === workspaceRoot) return;
+    prevWorkspaceRootRef.current = workspaceRoot;
+    runsLoadSeqRef.current += 1;
+    screenReqIdRef.current += 1;
+    compareFetchBlockedKeysRef.current.clear();
+    setLoadingInit(true);
+    setEnv(null);
+    setSummary(null);
+    setRuns([]);
+    setCompareDetails({});
+    setCompareIds([]);
+    setActiveRun(null);
+    setIcResult(null);
+    setWfResult(null);
+    setStrategies([]);
+    setPublishedStrategies([]);
+    setSelectedStrategyId('builtin_dual_ma');
+    setLiveScanMeta(null);
+    setLiveScreening(false);
+    setSetupJobId(null);
+    setSetupJob(null);
+    setSyncJobId(null);
+    setSyncJob(null);
+    setBtJobId(null);
+    setBtJob(null);
+    setBtPollNotice('');
+    void loadAllQuantState(true);
+  }, [workspaceRoot, loadAllQuantState]);
 
   useEffect(() => {
     loadAllQuantState(true);
-    // 同步读取自选股配置以支持一键导入同市场标的
     api
       .getWatchlist()
-      .then((res) => {
-        const cn: string[] = [];
-        const us: string[] = [];
-        const hk: string[] = [];
-        const crypto: string[] = [];
-        for (const it of res.items || []) {
-          const m = String(it.marketKind || 'CN').toUpperCase();
-          const code = String(it.code || '').trim();
-          const secid = String(it.secid || '').trim();
-          if (!code) continue;
-          if (m === 'CN') {
-            if (secid.startsWith('1.') || code.startsWith('6')) cn.push(`${code}.SH`);
-            else if (code.startsWith('8') || code.startsWith('4')) cn.push(`${code}.BJ`);
-            else cn.push(`${code}.SZ`);
-          } else if (m === 'US') {
-            us.push(`${code.toUpperCase()}.US`);
-          } else if (m === 'HK') {
-            hk.push(`${code.padStart(5, '0')}.HK`);
-          } else if (CRYPTO_ENABLED && m === 'CRYPTO') {
-            crypto.push(code.includes('_') ? `${code.toUpperCase()}.CRYPTO` : `${code.toUpperCase()}_USDT.CRYPTO`);
-          }
-        }
-        setWatchlistSymbols({ cn, us, hk, crypto });
-      })
+      .then((res) => setWatchlistSymbols(extractWatchlistSymbolsByMarket(res.items)))
       .catch(() => {});
   }, [loadAllQuantState]);
 
-  // 轮询活跃任务（setup / sync / backtest）
+  // Auto-hydrate any active running/queued quant jobs across browser refresh or KeepAlive tab remounts
   useEffect(() => {
+    if (isReplaying) return;
+    let alive = true;
+    api
+      .listJobs()
+      .then((res) => {
+        if (!alive || isReplayingRef.current || !Array.isArray(res?.jobs)) return;
+        const active = res.jobs.filter((j) => j && (j.status === 'running' || j.status === 'queued'));
+        const activeSync = active.find(
+          (j) =>
+            j.kind === 'quant_universe_sync' ||
+            j.kind === 'quant_sync' ||
+            j.kind === 'quant_fundamentals_sync'
+        );
+        if (activeSync) {
+          setSyncJobId((prev) => prev || activeSync.id);
+          setSyncJob((prev) => prev || (activeSync as BackgroundJobDetail));
+        }
+        const activeBt = active.find((j) => j.kind === 'quant_backtest');
+        if (activeBt) {
+          setBtJobId((prev) => prev || activeBt.id);
+          setBtJob((prev) => prev || (activeBt as BackgroundJobDetail));
+        }
+        const activeSetup = active.find((j) => j.kind === 'quant_setup');
+        if (activeSetup) {
+          setSetupJobId((prev) => prev || activeSetup.id);
+          setSetupJob((prev) => prev || (activeSetup as BackgroundJobDetail));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [isReplaying, workspaceRoot]);
+
+  useEffect(() => {
+    const onOpenSubTab = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ subTab?: SubTab; jobId?: string; kind?: string }>).detail;
+      if (detail?.subTab) {
+        setSubTab(detail.subTab);
+      }
+      if (detail?.jobId && !isReplayingRef.current) {
+        const k = String(detail.kind || '');
+        if (k === 'quant_universe_sync' || k === 'quant_sync' || k === 'quant_fundamentals_sync') {
+          setSyncJobId(detail.jobId);
+        } else if (k === 'quant_backtest') {
+          setBtJobId(detail.jobId);
+        } else if (k === 'quant_setup') {
+          setSetupJobId(detail.jobId);
+        }
+      }
+    };
+    window.addEventListener('srw:open-backtest-subtab', onOpenSubTab);
+    return () => window.removeEventListener('srw:open-backtest-subtab', onOpenSubTab);
+  }, []);
+
+  useSseEvent(
+    'job_update',
+    (payload) => {
+      if (isReplayingRef.current || !payload?.job?.id) return;
+      const j = payload.job;
+      const isSyncKind =
+        j.kind === 'quant_universe_sync' ||
+        j.kind === 'quant_sync' ||
+        j.kind === 'quant_fundamentals_sync';
+      if (!syncJobId && isSyncKind && (j.status === 'running' || j.status === 'queued')) {
+        setSyncJobId(j.id);
+        setSyncJob(j as BackgroundJobDetail);
+        return;
+      }
+      const watched = j.id === setupJobId || j.id === syncJobId || j.id === btJobId;
+      if (!watched) return;
+      if (j.status === 'running' || j.status === 'queued') {
+        if (j.id === setupJobId) setSetupJob((prev) => ({ ...(prev || j), ...j } as BackgroundJobDetail));
+        if (j.id === syncJobId) setSyncJob((prev) => ({ ...(prev || j), ...j } as BackgroundJobDetail));
+        if (j.id === btJobId) {
+          setBtJob((prev) => ({ ...(prev || j), ...j } as BackgroundJobDetail));
+          setBtPollNotice('');
+        }
+      }
+    },
+    !isReplaying
+  );
+
+  // Sync setup / data-sync / backtest jobs (zero polling when SSE is online; auto-fallback on disconnect)
+  useEffect(() => {
+    if (isReplaying) return;
     const ids = [setupJobId, syncJobId, btJobId].filter(Boolean) as string[];
     if (!ids.length) return;
     let alive = true;
-    const poll = async () => {
+    let timer: number | undefined;
+    let polling = false;
+    let checkAgain = false;
+    const tr = typeof tRef !== 'undefined' ? tRef.current : (zh: string) => zh;
+    const isSseUp = () => Boolean((window as unknown as { __srwSseConnected?: boolean }).__srwSseConnected);
+    const pollJobs = async () => {
+      let retry = false;
       for (const jid of ids) {
+        if (!alive || isReplayingRef.current) return;
         try {
           const res = await api.getJob(jid);
-          if (!alive || !res.job) continue;
+          if (!alive || isReplayingRef.current) return;
+          if (!res.job || res.job.id !== jid) throw new Error(tr('任务状态响应缺少对应记录', 'Job status response missing matching record'));
           const j = res.job;
           if (jid === setupJobId) {
             setSetupJob(j);
-            if (j.status !== 'running') {
+            if (!isActiveJobStatus(j.status)) {
               setSetupJobId(null);
               if (j.status === 'completed') {
-                onToast('Python 量化隔离环境 (.venv + DuckDB) 初始化成功！');
+                onToast(tr('本地量化回测环境 初始化成功！', 'Local quant runtime initialized successfully!'));
                 loadAllQuantState(false);
               } else if (j.status === 'failed') {
-                onToast(`环境初始化失败：${j.error}`);
+                onToast(tr(`环境初始化失败：${sanitizeUiJobText(j.error)}`, `Environment setup failed: ${sanitizeUiJobText(j.error)}`));
               }
             }
           }
           if (jid === syncJobId) {
             setSyncJob(j);
-            if (j.status !== 'running') {
+            if (!isActiveJobStatus(j.status)) {
               setSyncJobId(null);
               if (j.status === 'completed') {
-                onToast('DuckDB 历史数据同步完成！');
+                const completed = j.kind === 'quant_universe_sync' ? (j.result as QuantUniverseSyncResult | null)?.summary : undefined;
+                const incompleteManualSync = j.kind === 'quant_sync' ? describeIncompleteSync(j.result) : '';
+                if (j.kind === 'quant_fundamentals_sync') {
+                  const { quarterlyRowsWritten = 0, annualRowsWritten = 0, failed = 0, skipped = 0,
+                    pendingPeriod = 0, reportPeriod = '' } = j.result?.summary || {};
+                  const written = quarterlyRowsWritten + annualRowsWritten;
+                  onToast(tr(
+                    `财报同步结束。入库 ${written} 条，已有最新报告 ${skipped} 只，失败 ${failed} 只${pendingPeriod ? `，${pendingPeriod} 只尚未取得 ${reportPeriod} 报告` : ''}。`,
+                    `Fundamentals sync ended. Wrote ${written} rows, ${skipped} symbols already current, ${failed} failed${pendingPeriod ? `, ${pendingPeriod} still lack the ${reportPeriod} report` : ''}.`
+                  ));
+                } else if (completed && (completed.status === 'partial' || completed.failedCount > 0)) {
+                  const samples = (completed.failedSamples || []).slice(0, 3).map(({ symbol }) => symbol).join(tr('、', ', '));
+                  onToast(
+                    sanitizeUiJobText(
+                      tr(
+                        `股票池部分同步：新增 ${completed.syncedCount}，已同步 ${completed.skippedCount}，失败 ${completed.failedCount}${samples ? '（' + samples + '）' : ''}。可继续断点同步。`,
+                        `Partial universe sync: added ${completed.syncedCount}, skipped ${completed.skippedCount}, failed ${completed.failedCount}${samples ? ' (' + samples + ')' : ''}. You can resume sync.`
+                      )
+                    )
+                  );
+                } else if (incompleteManualSync) {
+                  onToast(tr(`${incompleteManualSync}可查看任务日志后重试。`, `${incompleteManualSync} Check job logs and retry.`));
+                } else {
+                  onToast(tr('本地历史行情同步完成！', 'Local historical data sync completed!'));
+                }
                 loadAllQuantState(false);
               } else if (j.status === 'failed') {
-                onToast(`数据同步失败：${j.error}`);
+                onToast(tr(`数据同步失败：${sanitizeUiJobText(j.error)}`, `Data sync failed: ${sanitizeUiJobText(j.error)}`));
               }
             }
           }
           if (jid === btJobId) {
             setBtJob(j);
-            if (j.status !== 'running') {
+            setBtPollNotice('');
+            if (!isActiveJobStatus(j.status)) {
               if (j.status === 'completed' && j.result?.runId) {
                 const finishedRunId = j.result.runId as string;
                 const finishedName = j.result.meta?.strategyName || '';
                 const finishedRet = j.result.summary?.totalReturnPct ?? 0;
-                onToast(`回测完成：${finishedName} (${finishedRet}%)`);
+                onToast(
+                  sanitizeUiJobText(
+                    tr(`回测完成：${finishedName} (${finishedRet}%)`, `Backtest finished: ${finishedName} (${finishedRet}%)`)
+                  )
+                );
                 try {
                   const [full, runsRes] = await Promise.all([api.getQuantRun(finishedRunId), api.listQuantRuns()]);
+                  if (!alive || isReplayingRef.current) return;
                   setActiveRun(full);
                   setRuns(runsRes.runs || []);
                   setSubTab('report');
@@ -366,55 +715,408 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
                   // fallback
                 }
               } else if (j.status === 'failed') {
-                onToast(`回测失败：${j.error}`);
+                onToast(tr(`回测失败：${sanitizeUiJobText(j.error)}`, `Backtest failed: ${sanitizeUiJobText(j.error)}`));
               }
-              setBtJobId(null);
+              if (alive && !isReplayingRef.current) {
+                setBtJobId(null);
+              }
             }
           }
-        } catch {
-          // ignore transient poll error
+        } catch (error) {
+          retry ||= (error as { status?: number })?.status !== 404;
+          if (alive && !isReplayingRef.current && jid === btJobId) {
+            if ((error as { status?: number })?.status === 404) {
+              setBtPollNotice(
+                tr(
+                  '工作台找不到这笔回测的任务记录，执行结果未知。可查看历史报告或重新发起。',
+                  'Backtest job record not found; outcome is unknown. Check archived runs or re-run.'
+                )
+              );
+              setBtJobId(null);
+              setBtJob(null);
+            } else {
+              setBtPollNotice(
+                tr(
+                  '暂时无法获取回测进度，正在重连。显示的是上次收到的进度。',
+                  'Unable to fetch backtest progress, reconnecting. Showing last received progress.'
+                )
+              );
+            }
+          }
         }
       }
+      return retry;
     };
-    poll();
-    const timer = window.setInterval(poll, 750);
+    const poll = async () => {
+      if (!alive || isReplayingRef.current || document.hidden) return;
+      if (polling) {
+        checkAgain = true;
+        return;
+      }
+      window.clearTimeout(timer);
+      polling = true;
+      let retry = false;
+      try {
+        retry = Boolean(await pollJobs());
+      } finally {
+        polling = false;
+        if (alive && !document.hidden && (checkAgain || retry || !isSseUp())) {
+          timer = window.setTimeout(poll, checkAgain ? 0 : 1500);
+        }
+        checkAgain = false;
+      }
+    };
+    const onSseEvent = (ev: Event) => {
+      if (!alive || isReplayingRef.current) return;
+      const detail = (ev as CustomEvent<{ type?: string; payload?: { job?: { id?: string; status?: string } } }>)?.detail;
+      if (detail?.type !== 'job_update') return;
+      const job = detail?.payload?.job;
+      if (!job?.id || !ids.includes(job.id)) return;
+      if (job.status && job.status !== 'running' && job.status !== 'queued') {
+        window.clearTimeout(timer);
+        void poll();
+      }
+    };
+    const onSseStatus = (ev: Event) => {
+      if (!alive || isReplayingRef.current) return;
+      const detail = (ev as CustomEvent<{ connected?: boolean }>)?.detail;
+      if (detail && detail.connected === false) {
+        window.clearTimeout(timer);
+        timer = window.setTimeout(poll, 1500);
+      }
+    };
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('srw:sse-event', onSseEvent);
+      window.addEventListener('srw:sse-status', onSseStatus);
+    }
+    document.addEventListener('visibilitychange', poll);
+    void poll();
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', poll);
+      if (typeof window.removeEventListener === 'function') {
+        window.removeEventListener('srw:sse-event', onSseEvent);
+        window.removeEventListener('srw:sse-status', onSseStatus);
+      }
     };
-  }, [setupJobId, syncJobId, btJobId, loadAllQuantState, onToast]);
+  }, [isReplaying, setupJobId, syncJobId, btJobId, loadAllQuantState, onToast]);
 
-  // 加载多轮对比的完整净值曲线
+  // Walk-Forward job & archive poller
   useEffect(() => {
-    if (subTab !== 'compare' || !compareIds.length) return;
-    const missing = compareIds.filter((id) => !compareDetails[id]);
-    if (!missing.length) return;
+    if (isReplaying || !wfTarget || !wfPolling) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: number | undefined;
+    let checkJob = Boolean(wfTarget.jobId);
+    let failures = 0;
+    const tr = typeof tRef !== 'undefined' ? tRef.current : (zh: string) => zh;
+
+    const finish = (message: string, clearTarget = false) => {
+      if (signal.aborted || isReplayingRef.current) return;
+      const safeMessage = sanitizeUiJobText(message);
+      setWfStatus(safeMessage);
+      setWfPolling(false);
+      if (clearTarget) saveWalkForwardTarget(null);
+      onToast(safeMessage);
+    };
+    const schedule = (delay: number) => {
+      if (!signal.aborted && !isReplayingRef.current) {
+        const effDelay = typeof document !== 'undefined' && document.hidden ? Math.max(delay, 3000) : delay;
+        timer = window.setTimeout(poll, effDelay);
+      }
+    };
+    const formatResultMessage = (res: QuantWalkForwardResult): string => {
+      const r = res as WalkForwardResultExtended;
+      const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+      const folds = Array.isArray(r?.folds) ? r.folds : [];
+      const cov = r?.oosCoverage && typeof r.oosCoverage === 'object' ? r.oosCoverage : null;
+      const rawStatus = typeof r?.status === 'string' ? r.status.trim() : '';
+      const totalFolds = isNum(cov?.totalFolds) && cov.totalFolds >= 0 ? Math.trunc(cov.totalFolds) : folds.length;
+      const foldCompleteCount = folds.filter((f) => {
+        if (!f || typeof f !== 'object') return false;
+        if (typeof f.oosIncluded === 'boolean') return f.oosIncluded;
+        if (typeof f.status === 'string' && f.status.trim()) return f.status.trim() === 'completed';
+        if (f.testMetrics && typeof f.testMetrics === 'object') {
+          return (
+            isNum(f.testMetrics.totalReturnPct) ||
+            isNum(f.testMetrics.sharpeRatio) ||
+            isNum(f.testMetrics.maxDrawdownPct)
+          );
+        }
+        return false;
+      }).length;
+      const rawCompleted =
+        isNum(cov?.completedFolds) && cov.completedFolds >= 0
+          ? Math.trunc(cov.completedFolds)
+          : isNum(r?.completedFolds) && r.completedFolds >= 0
+          ? Math.trunc(r.completedFolds)
+          : foldCompleteCount;
+      const completedFolds = totalFolds > 0 ? Math.min(rawCompleted, totalFolds) : rawCompleted;
+      const timedOutFolds =
+        isNum(r?.timedOutFolds) && r.timedOutFolds >= 0
+          ? Math.trunc(r.timedOutFolds)
+          : folds.filter((f) => f?.status === 'incomplete_timeout').length;
+      const noEligibleFolds =
+        isNum(r?.noEligibleFolds) && r.noEligibleFolds >= 0
+          ? Math.trunc(r.noEligibleFolds)
+          : folds.filter((f) => f?.status === 'incomplete_no_eligible').length;
+      const coveredDates = isNum(cov?.coveredDates) && cov.coveredDates >= 0 ? Math.trunc(cov.coveredDates) : null;
+      const expectedDates = isNum(cov?.expectedDates) && cov.expectedDates > 0 ? Math.trunc(cov.expectedDates) : null;
+      const ratio = isNum(cov?.ratio)
+        ? cov.ratio
+        : coveredDates !== null && expectedDates !== null
+        ? coveredDates / expectedDates
+        : null;
+      const coveragePctText = ratio !== null ? `${(Math.min(1, Math.max(0, ratio)) * 100).toFixed(1)}%` : null;
+
+      let kind: WalkForwardStatusKind;
+      if (rawStatus === 'completed') {
+        if (r.ok === false || totalFolds === 0) kind = 'incomplete_other';
+        else if (completedFolds < totalFolds) kind = completedFolds > 0 ? 'partial' : 'incomplete_other';
+        else kind = 'completed';
+      } else if (rawStatus === 'partial') {
+        kind = 'partial';
+      } else if (rawStatus === 'incomplete_timeout') {
+        kind = 'incomplete_timeout';
+      } else if (rawStatus === 'incomplete_no_eligible') {
+        kind = 'incomplete_no_eligible';
+      } else if (rawStatus) {
+        kind = 'incomplete_other';
+      } else if (r?.ok === false || totalFolds === 0) {
+        kind = 'incomplete_other';
+      } else if (completedFolds >= totalFolds) {
+        kind = 'completed';
+      } else if (completedFolds > 0) {
+        kind = 'partial';
+      } else if (timedOutFolds > 0) {
+        kind = 'incomplete_timeout';
+      } else if (noEligibleFolds > 0) {
+        kind = 'incomplete_no_eligible';
+      } else {
+        kind = 'incomplete_other';
+      }
+
+      if (kind === 'completed') {
+        const completeDetail = coveragePctText
+          ? tr(`${completedFolds}/${totalFolds} Folds，OOS 覆盖 ${coveragePctText}`, `${completedFolds}/${totalFolds} folds, OOS coverage ${coveragePctText}`)
+          : `${completedFolds}/${totalFolds} Folds`;
+        return tr(`Walk-Forward 滚动验证完成（${completeDetail}）`, `Walk-Forward completed (${completeDetail})`);
+      }
+      const parts: string[] = [tr(`有效 ${completedFolds}/${totalFolds} Folds`, `Valid ${completedFolds}/${totalFolds} folds`)];
+      if (coveragePctText) {
+        parts.push(
+          coveredDates !== null && expectedDates !== null
+            ? tr(`OOS 覆盖 ${coveragePctText} (${coveredDates}/${expectedDates} 日)`, `OOS coverage ${coveragePctText} (${coveredDates}/${expectedDates}d)`)
+            : tr(`OOS 覆盖 ${coveragePctText}`, `OOS coverage ${coveragePctText}`)
+        );
+      }
+      if (timedOutFolds > 0) parts.push(tr(`超时 ${timedOutFolds} 折`, `${timedOutFolds} timed out`));
+      if (noEligibleFolds > 0) parts.push(tr(`无达标候选 ${noEligibleFolds} 折`, `${noEligibleFolds} no eligible candidate`));
+      const detailText = parts.join(tr('，', ', '));
+      if (kind === 'partial') return tr(`Walk-Forward 部分完成（${detailText}）`, `Walk-Forward partially completed (${detailText})`);
+      if (kind === 'incomplete_timeout') return tr(`Walk-Forward 未完成：验证超时（${detailText}）`, `Walk-Forward incomplete: timeout (${detailText})`);
+      if (kind === 'incomplete_no_eligible') {
+        return tr(
+          `Walk-Forward 未完成：无满足过滤条件的候选参数（${detailText}）`,
+          `Walk-Forward incomplete: no candidates met filter criteria (${detailText})`
+        );
+      }
+      return tr(
+        `Walk-Forward 未完成（${rawStatus ? `状态：${rawStatus}，` : ''}${detailText}）`,
+        `Walk-Forward incomplete (${rawStatus ? `status: ${rawStatus}, ` : ''}${detailText})`
+      );
+    };
+    const poll = async () => {
+      if (signal.aborted || isReplayingRef.current) return;
+      try {
+        if (checkJob && wfTarget.jobId) {
+          try {
+            const { job } = await api.getQuantWalkForwardJob(wfTarget.jobId, signal);
+            if (signal.aborted || isReplayingRef.current) return;
+            setWfJob(job);
+            if (isActiveJobStatus(job.status)) {
+              failures = 0;
+              schedule((window as unknown as { __srwSseConnected?: boolean }).__srwSseConnected ? 3000 : 750);
+              return;
+            }
+            if (job.status === 'cancelled') return finish(tr('Walk-Forward 验证已取消', 'Walk-Forward validation cancelled'), true);
+            if (job.status === 'failed') {
+              return finish(
+                tr('Walk-Forward 验证失败：', 'Walk-Forward validation failed: ') + sanitizeUiJobText(job.error),
+                true
+              );
+            }
+            checkJob = false;
+          } catch (error) {
+            if (signal.aborted || isReplayingRef.current) return;
+            if ((error as { status?: number }).status !== 404) throw error;
+          }
+        }
+        const result = await api.getQuantWalkForwardResult(wfTarget.wfId, signal);
+        if (signal.aborted || isReplayingRef.current) return;
+        setWfResult(result);
+        setWfJob((job) => (isActiveJobStatus(job?.status) || job?.status === 'completed' ? null : job));
+        saveWalkForwardTarget({ wfId: wfTarget.wfId });
+        finish(formatResultMessage(result));
+      } catch (error) {
+        if (signal.aborted || isReplayingRef.current) return;
+        const notFound = (error as { status?: number }).status === 404;
+        if (++failures < 5) {
+          schedule(Math.min(5000, 500 * 2 ** (failures - 1)));
+          return;
+        }
+        setWfJob(null);
+        finish(
+          notFound
+            ? tr('未找到 Walk-Forward 任务或归档', 'Walk-Forward job or archive not found')
+            : tr('Walk-Forward 状态查询失败，请检查本地服务连接', 'Walk-Forward status query failed; check local server connection')
+        );
+      }
+    };
+    void poll();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [isReplaying, wfTarget, wfPolling, onToast]);
+
+  const pitRuns = useMemo(
+    () => (isWorkspaceSwitching ? [] : isReplaying ? runs.filter((r) => isRunAtOrBeforeCutoff(r)) : runs),
+    [isWorkspaceSwitching, isReplaying, runs, isRunAtOrBeforeCutoff]
+  );
+
+  const visibleCompareIds = useMemo(() => {
+    if (isWorkspaceSwitching) return [];
+    return isReplaying
+      ? compareIds.filter((id) => {
+          if (!pitRuns.some((r) => r.runId === id)) return false;
+          const detail = compareDetails[id];
+          return !detail || isRunAtOrBeforeCutoff(detail);
+        })
+      : compareIds.filter((id) => runs.some((r) => r.runId === id));
+  }, [isWorkspaceSwitching, isReplaying, compareIds, pitRuns, runs, compareDetails, isRunAtOrBeforeCutoff]);
+
+  useEffect(() => {
+    if (subTab !== 'compare' || !visibleCompareIds.length) {
+      setLoadingCompare(false);
+      return;
+    }
+    const requestEpochKey = compareEpochKey;
+    const missing = visibleCompareIds.filter(
+      (id) => !compareDetails[id] && !compareFetchBlockedKeysRef.current.has(`${requestEpochKey}::${id}`)
+    );
+    if (!missing.length) {
+      setLoadingCompare(false);
+      return;
+    }
     let alive = true;
     setLoadingCompare(true);
-    Promise.all(missing.map((id) => api.getQuantRun(id).catch(() => null)))
-      .then((list) => {
-        if (!alive) return;
-        setCompareDetails((prev) => {
-          const next = { ...prev };
-          for (const item of list) {
-            if (item && item.runId) next[item.runId] = item;
+    Promise.all(
+      missing.map((id) =>
+        api
+          .getQuantRun(id)
+          .then((item) => ({ id, item }))
+          .catch(() => ({ id, item: null }))
+      )
+    )
+      .then((results) => {
+        if (!alive || requestEpochKey !== compareEpochKeyRef.current) return;
+        const validItems: BacktestResultFull[] = [];
+        for (const { id, item } of results) {
+          const blockKey = `${requestEpochKey}::${id}`;
+          if (!item || !item.runId) {
+            compareFetchBlockedKeysRef.current.add(blockKey);
+            continue;
           }
-          return next;
+          if (isReplayingRef.current && !isRunAtOrBeforeCutoff(item)) {
+            compareFetchBlockedKeysRef.current.add(blockKey);
+            if (item.runId !== id) {
+              compareFetchBlockedKeysRef.current.add(`${requestEpochKey}::${item.runId}`);
+            }
+            continue;
+          }
+          if (item.runId !== id) {
+            compareFetchBlockedKeysRef.current.add(blockKey);
+          }
+          validItems.push(item);
+        }
+        setCompareDetails((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const item of validItems) {
+            if (prev[item.runId] !== item) {
+              next[item.runId] = item;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
         });
       })
       .finally(() => {
-        if (alive) setLoadingCompare(false);
+        if (alive && requestEpochKey === compareEpochKeyRef.current) {
+          setLoadingCompare(false);
+        }
       });
     return () => {
       alive = false;
     };
-  }, [subTab, compareIds, compareDetails]);
+  }, [subTab, visibleCompareIds, compareDetails, isRunAtOrBeforeCutoff, compareEpochKey, compareRefreshNonce]);
 
   const storedSymbolsForMarket = useMemo(() => {
     return (summary?.items || []).filter((it) => it.market === market && it.freq === freq);
   }, [summary, market, freq]);
 
+  const universeStatsMap = useMemo(() => {
+    const map = new Map<string, { memberCount: number; syncedCount: number; updatedAt?: string }>();
+    const list = ((summary as any)?.universes || []) as any[];
+    for (const u of list) {
+      if (u?.universeId) map.set(u.universeId, u);
+    }
+    return map;
+  }, [summary]);
+
+  const factorMetaMap = useMemo(() => {
+    const map = new Map<string, QuantFactorDef>();
+    for (const f of pfFactors) map.set(f.id, f);
+    return map;
+  }, [pfFactors]);
+
+  const loadPrivateFundTemplate = (tpl: PrivateFundTemplateDef, targetMarket?: 'CN' | 'US', useUsLongShort = false) => {
+    const mkt: 'CN' | 'US' = targetMarket || (market === 'US' ? 'US' : 'CN');
+    const base = tpl.defaults?.[mkt] || tpl.defaults?.CN || {};
+    const merged = useUsLongShort && tpl.variants?.usLongShort ? { ...base, ...tpl.variants.usLongShort } : base;
+    const effMkt: QuantMarket = (merged.market || mkt) === 'US' ? 'US' : 'CN';
+    setActivePfTemplateId(tpl.id);
+    setSelectedStrategyId(tpl.id);
+    setStrategyName(useUsLongShort ? `${tpl.name} (${t('美股多空', 'US L/S')})` : tpl.name);
+    setStrategyDesc(tpl.description);
+    setUniverseMode('panel_quant');
+    setMarket(effMkt);
+    setBenchmark(effMkt === 'US' ? 'SPY.US' : '000300.SH');
+    setInitialCash(effMkt === 'US' ? 100_000 : 1_000_000);
+    setPanelQuant(panelConfigFromPresetDefaults(merged, effMkt));
+    setIcResult(null);
+    setWfResult(null);
+  };
+
   const handleSelectStrategy = (s: QuantStrategyItem) => {
+    const ext = s as any;
+    if (ext.isPrivateFundPreset || ext.engineMode === 'quant_multi_factor' || ext.mode === 'quant_multi_factor') {
+      const matched = pfTemplates.find((tpl) => tpl.id === s.id);
+      if (matched) {
+        loadPrivateFundTemplate(matched, market === 'US' ? 'US' : 'CN');
+        return;
+      }
+      setSelectedStrategyId(s.id);
+      setStrategyName(s.name);
+      setStrategyDesc(s.description || '');
+      setUniverseMode('panel_quant');
+      if (ext.quantConfig) {
+        setPanelQuant(panelConfigFromPresetDefaults(ext.quantConfig, s.market || market));
+      }
+      return;
+    }
     setSelectedStrategyId(s.id);
     setStrategyName(s.name);
     setStrategyDesc(s.description || '');
@@ -422,6 +1124,9 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
     setStrategyCode(s.code || '');
     setCardRefs(s.cardRefs || []);
     if (s.ruleConfig) setVisualRule(s.ruleConfig);
+    if (universeMode === 'panel_quant') {
+      setUniverseMode('explicit');
+    }
   };
 
   const handleMarketSwitch = (mk: QuantMarket) => {
@@ -430,6 +1135,16 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
     setMarket(mk);
     setInitialCash(preset.defaultCash);
     setBenchmark(preset.benchmark);
+    if (universeMode === 'panel_quant') {
+      const opts = UNIVERSE_OPTIONS_BY_MARKET[mk === 'US' ? 'US' : 'CN'] || UNIVERSE_OPTIONS_BY_MARKET.CN;
+      const validIds = new Set(opts.map((o) => o.id));
+      setPanelQuant((prev) => ({
+        ...prev,
+        universeId: validIds.has(prev.universeId) ? prev.universeId : opts[0].id,
+        portfolioMode: mk === 'US' ? prev.portfolioMode : 'long_only',
+        minAmountWan: mk === 'US' ? Math.min(prev.minAmountWan, 500) : Math.max(prev.minAmountWan, 1000),
+      }));
+    }
     const stored = (summary?.items || [])
       .filter((it) => it.market === mk && it.freq === '1d' && it.symbol !== preset.benchmark)
       .map((it) => it.symbol);
@@ -446,15 +1161,25 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
     const key = market.toLowerCase() as 'cn' | 'us' | 'hk' | 'crypto';
     const list = watchlistSymbols[key] || [];
     if (!list.length) {
-      onToast(`当前自选股池中暂无 ${market} 市场标的`);
+      onToast(t(`当前自选股池中暂无 ${market} 市场标的`, `No ${market} symbols found in current watchlist`));
       return;
     }
     setSymbolsText(list.slice(0, 8).join(', '));
-    onToast(`已导入 ${Math.min(8, list.length)} 只 ${market} 自选股到回测标的池`);
+    onToast(
+      t(
+        `已导入 ${Math.min(8, list.length)} 只 ${market} 自选股到回测标的池`,
+        `Imported ${Math.min(8, list.length)} ${market} watchlist symbols into backtest pool`
+      )
+    );
   };
 
   const handleSaveStrategy = async () => {
-    const name = (strategyMode === 'visual' ? visualRule.name : strategyName).trim() || '自定义量化策略';
+    if (isReplayingRef.current) {
+      const cutoff = asOfDateRef.current || t('回溯中', 'Replaying');
+      onToast(t(`历史回溯态（${cutoff}）下禁止保存或改写量化策略库`, `Saving strategies is disabled in Replay Mode (${cutoff})`));
+      return;
+    }
+    const name = (strategyMode === 'visual' ? visualRule.name : strategyName).trim() || t('自定义量化策略', 'Custom Quant Strategy');
     setSavingStrategy(true);
     try {
       const res = await api.saveQuantStrategy({
@@ -467,33 +1192,53 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
         ruleConfig: strategyMode === 'visual' ? visualRule : null,
         cardRefs,
       });
+      if (isReplayingRef.current) return;
       setSelectedStrategyId(res.strategy.id);
       const listRes = await api.listQuantStrategies();
+      if (isReplayingRef.current) return;
       setStrategies(listRes.strategies || []);
-      onToast(`策略「${res.strategy.name}」已保存至本地 quant_data/strategies/`);
+      onToast(
+        sanitizeUiJobText(
+          t(`策略「${res.strategy.name}」已保存至本地 quant_data/strategies/`, `Strategy "${res.strategy.name}" saved to local quant_data/strategies/`)
+        )
+      );
     } catch (err: any) {
-      onToast(`保存策略失败：${err.message || err}`);
+      if (isReplayingRef.current) return;
+      onToast(sanitizeUiJobText(t(`保存策略失败：${err?.message || err}`, `Failed to save strategy: ${err?.message || err}`)));
     } finally {
       setSavingStrategy(false);
     }
   };
 
   const handleDeleteStrategy = async (id: string) => {
+    if (isReplayingRef.current) {
+      const cutoff = asOfDateRef.current || t('回溯中', 'Replaying');
+      onToast(t(`历史回溯态（${cutoff}）下禁止删除量化策略`, `Deleting strategies is disabled in Replay Mode (${cutoff})`));
+      return;
+    }
     try {
       await api.deleteQuantStrategy(id);
+      if (isReplayingRef.current) return;
       const listRes = await api.listQuantStrategies();
+      if (isReplayingRef.current) return;
       setStrategies(listRes.strategies || []);
       if (selectedStrategyId === id && listRes.strategies?.length) {
         handleSelectStrategy(listRes.strategies[0]);
       }
-      onToast('策略已删除');
+      onToast(t('策略已删除', 'Strategy deleted'));
     } catch (err: any) {
-      onToast(`删除策略失败：${err.message || err}`);
+      if (isReplayingRef.current) return;
+      onToast(sanitizeUiJobText(t(`删除策略失败：${err?.message || err}`, `Failed to delete strategy: ${err?.message || err}`)));
     }
   };
 
   const handlePublishCurrentStrategyToLive = async () => {
-    const name = (strategyMode === 'visual' ? visualRule.name : strategyName).trim() || '自定义策略指标';
+    if (isReplayingRef.current) {
+      const cutoff = asOfDateRef.current || t('回溯中', 'Replaying');
+      onToast(t(`历史回溯态（${cutoff}）下已静默发布实时盯盘策略操作`, `Publishing live signals is muted in Replay Mode (${cutoff})`));
+      return;
+    }
+    const name = (strategyMode === 'visual' ? visualRule.name : strategyName).trim() || t('自定义策略指标', 'Custom Strategy Indicator');
     setPublishingLive(true);
     try {
       const res = await api.publishLiveStrategy({
@@ -505,6 +1250,7 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
         ruleConfig: strategyMode === 'visual' ? visualRule : null,
         setDefault: true,
       });
+      if (isReplayingRef.current) return;
       if (res.strategy?.id) {
         try {
           localStorage.setItem('srw_active_live_strategy_id_v1', res.strategy.id);
@@ -514,47 +1260,459 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
         window.dispatchEvent(new Event('srw-published-strategies-changed'));
       }
       const pub = await api.listPublishedStrategies().catch(() => null);
+      if (isReplayingRef.current) return;
       if (pub?.allStrategies) setPublishedStrategies(pub.allStrategies);
-      onToast(`已将「${name}」提取为全市场盯盘 B/S 指标！打开任意股票 K 线或自选看板即可直接查看「策B / 策S」点位。`);
+      onToast(
+        sanitizeUiJobText(
+          t(
+            `已将「${name}」提取为全市场盯盘 B/S 指标！打开任意股票 K 线或自选看板即可直接查看「策B / 策S」点位。`,
+            `Published "${name}" as live B/S overlay! Open any stock K-line or Watchlist to inspect B/S signals.`
+          )
+        )
+      );
     } catch (err: any) {
-      onToast(`提取实时策略指标失败：${err.message || err}`);
+      if (isReplayingRef.current) return;
+      onToast(sanitizeUiJobText(t(`提取实时策略指标失败：${err?.message || err}`, `Failed to publish live signals: ${err?.message || err}`)));
     } finally {
       setPublishingLive(false);
     }
   };
 
-  const handleRunLiveScreener = async () => {
-    setLiveScreening(true);
+  const buildPanelQuantPayload = (researchWindow: { strategyFamilyId?: string; holdoutStartDate?: string } = {}) => {
+    const tr = typeof tRef !== 'undefined' ? tRef.current : (zh: string) => zh;
+    const isUs = market === 'US';
+    const cleanWeights: Record<string, number> = {};
+    for (const [k, v] of Object.entries(panelQuant.factorWeights || {})) {
+      if (Number.isFinite(Number(v)) && Math.abs(Number(v)) > 0) cleanWeights[k] = Number(v);
+    }
+    if (!Object.keys(cleanWeights).length) cleanWeights.mom_20d = 1;
+    const recovery = panelQuant.ddRecoverPct;
+    if (recovery !== '' && (!Number.isFinite(recovery) || recovery < 0 || recovery > panelQuant.ddReduceTriggerPct)) {
+      throw new Error(tr('回撤恢复线必须在 0% 与回撤降仓触发线之间', 'Drawdown recovery threshold must be between 0% and the drawdown trigger'));
+    }
+    const payload: QuantPanelRequest = {
+      ...researchWindow,
+      market: isUs ? 'US' : 'CN',
+      universeMode: 'panel_quant',
+      strategyMode: 'quant_multi_factor',
+      symbols: [],
+      universeId: panelQuant.universeId || (isUs ? 'us_sp500' : 'cn_hs300'),
+      startDate,
+      endDate: effectiveEndDate,
+      ...(isReplaying && asOfDate ? { asOfDate } : {}),
+      freq: '1d',
+      adjust: adjust === 'none' ? 'none' : 'hfq',
+      matchMode,
+      initialCash,
+      benchmark,
+      strategyId: activePfTemplateId || selectedStrategyId || 'pf_custom',
+      strategyName: strategyName.trim() || tr('私募多因子动态组合', 'Multi-Factor Dynamic Portfolio'),
+      factorWeights: cleanWeights,
+      filters: panelQuant.filters.filter((f) => f.field && Number.isFinite(f.value)),
+      neutralizeIndustry: panelQuant.neutralizeIndustry,
+      neutralizeSize: panelQuant.neutralizeSize,
+      minFactorCoverage: panelQuant.minFactorCoverage,
+      rebalanceSchedule: panelQuant.rebalanceSchedule,
+      rebalanceDays: panelQuant.rebalanceDays,
+      buyTopN: panelQuant.buyTopN,
+      holdTopM: Math.max(panelQuant.buyTopN, panelQuant.holdTopM),
+      driftBandPct: Math.max(0, panelQuant.driftBandPct / 100),
+      allocator: panelQuant.allocator,
+      volLookback: panelQuant.volLookback,
+      maxPositionPct: Math.max(0.02, Math.min(1, panelQuant.maxPositionPct / 100)),
+      maxSectorPct: Math.max(0.05, Math.min(1, panelQuant.maxSectorPct / 100)),
+      maxGrossExposure: Math.max(0.1, Math.min(3, panelQuant.maxGrossExposurePct / 100)),
+      ...(panelQuant.risk ? { risk: {
+        ...panelQuant.risk,
+        maxPositionPct: Math.max(0.02, Math.min(1, panelQuant.maxPositionPct / 100)),
+        maxSectorPct: Math.max(0.05, Math.min(1, panelQuant.maxSectorPct / 100)),
+        maxTotalExposurePct: Math.max(0.1, Math.min(3, panelQuant.maxGrossExposurePct / 100)),
+      } } : {}),
+      portfolioMode: isUs ? panelQuant.portfolioMode : 'long_only',
+      maxAdvParticipation: Math.max(0, panelQuant.maxAdvParticipationPct / 100),
+      impactCoeffBps: Math.max(0, panelQuant.impactCoeffBps),
+      retryTtlDays: Math.max(0, Math.trunc(panelQuant.retryTtlDays)),
+      excludeSt: panelQuant.excludeSt,
+      minListDays: Math.max(0, Math.trunc(panelQuant.minListDays)),
+      minPrice: Math.max(0, panelQuant.minPrice),
+      maxPrice: Math.max(0, panelQuant.maxPrice),
+      minAmountWan: Math.max(0, panelQuant.minAmountWan),
+    };
+    if (panelQuant.allocator === 'vol_target' || panelQuant.allocator === 'risk_parity') {
+      payload.targetAnnualVol = Math.max(0.02, panelQuant.targetAnnualVolPct / 100);
+    }
+    if (panelQuant.allocator === 'fractional_kelly') {
+      payload.kellyFraction = Math.max(0.05, Math.min(1, panelQuant.kellyFraction));
+    }
+    if (isUs && panelQuant.portfolioMode === 'long_short') {
+      payload.longGross = Math.max(0.1, panelQuant.longGross);
+      payload.shortGross = Math.max(0.1, panelQuant.shortGross);
+      payload.shortBorrowAnnualRate = Math.max(0, panelQuant.shortBorrowAnnualRatePct / 100);
+      payload.shortTopN = Math.max(1, panelQuant.shortTopN);
+      payload.shortHoldTopM = Math.max(panelQuant.shortTopN, panelQuant.shortHoldTopM);
+      payload.feeOverrides = { allowShort: true };
+    }
+    if (panelQuant.regimeMaWindow > 0) {
+      payload.regimeMaWindow = panelQuant.regimeMaWindow;
+      payload.regimeVolCap = Math.max(0.05, panelQuant.regimeVolCapPct / 100);
+      payload.defensiveExposure = Math.max(0, Math.min(1, panelQuant.defensiveExposurePct / 100));
+      if (panelQuant.defensiveSymbol.trim()) payload.defensiveSymbol = panelQuant.defensiveSymbol.trim();
+    }
+    if (!isUs && payload.universeId === 'cn_etf' && !payload.defensiveSymbol) {
+      payload.feeOverrides = { sellStampDuty: 0 };
+    }
+    if (panelQuant.ddReduceTriggerPct > 0) {
+      payload.ddReduceTriggerPct = panelQuant.ddReduceTriggerPct / 100;
+      payload.ddReduceFactor = Math.max(0, Math.min(1, panelQuant.ddReduceFactor));
+    }
+    if (recovery !== '') payload.ddRecoverPct = recovery / 100;
+    if (panelQuant.includeWalkForward) {
+      payload.walkForward = {
+        enabled: true,
+        trainDays: wfTrainDays,
+        testDays: wfTestDays,
+        stepDays: wfStepDays,
+        objective: wfObjective,
+        ...(wfMinTrades > 0 ? { minTrades: wfMinTrades } : {}),
+        enableCheckpoint: wfEnableCheckpoint,
+      };
+    }
+    return payload;
+  };
+
+  const handleRunFactorIc = async () => {
+    if (holdoutBlocked) {
+      onToast(t('开发窗或家族状态禁止因子验证', 'Factor validation is blocked by current dev window or family status'));
+      return;
+    }
+    if (!env?.available) {
+      onToast(t('请先初始化 本地量化回测环境', 'Please initialize the local quant runtime first'));
+      return;
+    }
+    const startReplaying = isReplayingRef.current;
+    const startAsOf = normalizeBacktestPitDate(asOfDateRef.current);
+    if (startReplaying && !startAsOf) {
+      onToast(t('历史回溯态缺少有效截面日期，已阻止因子 IC 检验', 'Missing valid Replay cutoff date; Factor IC test blocked'));
+      return;
+    }
+    setIcLoading(true);
     try {
-      const res = await api.screenLiveMarketStocks({
-        minAmountYi: liveMinAmtYi,
-        minPrice: liveMinPrice.trim() ? Number(liveMinPrice) : 0,
-        maxPrice: liveMaxPrice.trim() ? Number(liveMaxPrice) : 0,
-        minPct: liveMinPct.trim() ? Number(liveMinPct) : -10,
-        maxPct: liveMaxPct.trim() ? Number(liveMaxPct) : 21,
-        minVolRatio: liveMinVolRatio.trim() ? Number(liveMinVolRatio) : 0,
-        sortBy: liveSortBy,
-        strategyId: liveStrategyId,
-        signalFilter: liveSignalFilter,
-        limit: 30,
-      });
-      setLiveScreenedItems(res.items || []);
-      setLiveScanMeta({
-        totalPoolScanned: res.totalPoolScanned,
-        matchedCount: res.matchedCount,
-        scannedAt: res.scannedAt,
-      });
-      onToast(`全市场扫描完成：初筛 ${res.totalPoolScanned} 只，命中 ${res.matchedCount} 只标的`);
+      const payload = buildPanelQuantPayload(familySpec);
+      const res = await api.runQuantFactorIc({ ...payload, forwardDays: icForwardDays, nQuantiles: 5 });
+      if (
+        startReplaying !== isReplayingRef.current ||
+        (startReplaying && normalizeBacktestPitDate(asOfDateRef.current) !== startAsOf)
+      ) {
+        return;
+      }
+      if (startReplaying) {
+        const resAny = res as any;
+        const taggedRes = { ...resAny, _pitCutoff: startAsOf };
+        const payloadEnd = normalizeBacktestPitDate(payload?.endDate);
+        const respAsOf = normalizeBacktestPitDate(resAny?.asOfDate);
+        if (!payloadEnd || payloadEnd > startAsOf || !respAsOf || respAsOf > startAsOf || !isIcResultAtOrBeforeCutoff(taggedRes, startAsOf)) {
+          setIcResult(null);
+          onToast(
+            t(
+              '因子 IC 检验结果包含晚于回溯截止日的样本或未经截面校验，已拦截展示',
+              'Factor IC result contains post-cutoff or unverified samples; display blocked'
+            )
+          );
+          return;
+        }
+        setIcResult(taggedRes);
+      } else {
+        setIcResult(res);
+      }
+      onToast(
+        sanitizeUiJobText(
+          t(
+            `因子检验完成：Rank IC ${isFiniteQuantNumber(res.rankIcMean) ? res.rankIcMean.toFixed(4) : '-'} / ICIR ${isFiniteQuantNumber(res.rankIcir) ? res.rankIcir.toFixed(2) : '-'}`,
+            `Factor test completed: Rank IC ${isFiniteQuantNumber(res.rankIcMean) ? res.rankIcMean.toFixed(4) : '-'} / ICIR ${isFiniteQuantNumber(res.rankIcir) ? res.rankIcir.toFixed(2) : '-'}`
+          )
+        )
+      );
     } catch (err: any) {
-      onToast(`全市场选股扫描失败：${err.message || err}`);
+      if (
+        startReplaying !== isReplayingRef.current ||
+        (startReplaying && normalizeBacktestPitDate(asOfDateRef.current) !== startAsOf)
+      ) {
+        return;
+      }
+      onToast(sanitizeUiJobText(t(`因子 IC 检验失败：${err?.message || err}`, `Factor IC test failed: ${err?.message || err}`)));
     } finally {
-      setLiveScreening(false);
+      setIcLoading(false);
     }
   };
 
+  const handleRunWalkForward = async (researchWindow: { strategyFamilyId?: string; holdoutStartDate?: string } = {}) => {
+    const tr = typeof tRef !== 'undefined' ? tRef.current : (zh: string) => zh;
+    if (isReplayingRef.current) {
+      const cutoff = asOfDateRef.current || tr('回溯中', 'Replaying');
+      onToast(tr(`历史回溯态（${cutoff}）下已静默 Walk-Forward 滚动验证`, `Walk-Forward validation is muted in Replay Mode (${cutoff})`));
+      return;
+    }
+    if (wfLaunchLock.current || wfPolling || !env?.available) return;
+    wfLaunchLock.current = true;
+    setLaunchingWf(true);
+    setWfResult(null);
+    setWfJob(null);
+    setWfStatus('');
+    try {
+      const payload = buildPanelQuantPayload(researchWindow);
+      const res = await api.startQuantWalkForward({
+        ...payload,
+        walkForward: {
+          trainDays: wfTrainDays,
+          testDays: wfTestDays,
+          stepDays: wfStepDays,
+          objective: wfObjective,
+          ...(wfMinTrades > 0 ? { minTrades: wfMinTrades } : {}),
+          enableCheckpoint: wfEnableCheckpoint,
+        },
+      });
+      if (isReplayingRef.current) return;
+      const wfId = res.job.meta?.wfId;
+      if (typeof wfId !== 'string') throw new Error(tr('服务未返回 Walk-Forward 归档 ID', 'Server did not return Walk-Forward archive ID'));
+      const target = { jobId: res.job.id, wfId };
+      saveWalkForwardTarget(target);
+      setWfTarget(target);
+      setWfPolling(true);
+      onJobStarted?.(res.job);
+      onToast(tr('已启动 Walk-Forward 样本外滚动验证', 'Started Walk-Forward out-of-sample validation'));
+    } catch (error) {
+      if (isReplayingRef.current) return;
+      onToast(
+        sanitizeUiJobText(
+          tr('启动 Walk-Forward 验证失败：', 'Failed to start Walk-Forward: ') + (error instanceof Error ? error.message : String(error))
+        )
+      );
+    } finally {
+      wfLaunchLock.current = false;
+      setLaunchingWf(false);
+    }
+  };
+
+  const buildScreenerSpec = () => {
+    const tr = typeof tRef !== 'undefined' ? tRef.current : (zh: string) => zh;
+    const replayActive = isReplayingRef.current;
+    const replayCutoff = asOfDateRef.current;
+    const effectiveMode: 'auto' | 'duckdb' | 'live' = replayActive ? 'duckdb' : scrSourceMode;
+    const isLive = effectiveMode === 'live';
+    const filters: HardFilterRule[] = [];
+    const maxPe = optionalNumber(scrMaxPe);
+    const maxPb = optionalNumber(scrMaxPb);
+    const minRoe = optionalNumber(scrMinRoe);
+    const minRevYoy = optionalNumber(scrMinRevYoy);
+    if (maxPe != null) filters.push({ field: 'pe_ttm', op: '<=', value: maxPe }, { field: 'pe_ttm', op: '>', value: 0 });
+    if (maxPb != null) filters.push({ field: 'pb_mrq', op: '<=', value: maxPb }, { field: 'pb_mrq', op: '>', value: 0 });
+    if (minRoe != null) filters.push({ field: 'roe_pit', op: '>=', value: minRoe });
+    if (minRevYoy != null) filters.push({ field: 'rev_yoy_pit', op: '>=', value: minRevYoy });
+    if (scrRequireMaBull) filters.push({ field: 'ma_bull_score', op: '>=', value: 0.75 });
+    const factorWeights = Object.fromEntries(Object.entries(scrFactorWeights).filter(([, weight]) => isFiniteQuantNumber(weight) && weight !== 0));
+    const hasWeights = Object.keys(factorWeights).length > 0;
+    const minAmountWan = optionalNumber(scrMinAmtWan) ?? (isLive ? (scrMarket === 'US' ? 1000 : 30000) : 0);
+    const shared = {
+      market: scrMarket,
+      universeId: scrUniverseId,
+      filters,
+      excludeSt: scrExcludeSt,
+      minPrice: optionalNumber(liveMinPrice),
+      maxPrice: optionalNumber(liveMaxPrice),
+      minAmountWan,
+      minListDays: isLive ? undefined : optionalNumber(scrMinListDays),
+      factorWeights: !isLive && hasWeights ? factorWeights : undefined,
+      minFactorCoverage: !isLive && (effectiveMode === 'duckdb' || hasWeights) ? Number(hasWeights) : undefined,
+      minRequired: effectiveMode === 'duckdb' ? 5 : undefined,
+      neutralizeIndustry: !isLive && scrNeutralizeIndustry,
+      neutralizeSize: !isLive && scrNeutralizeSize,
+    };
+    const live = isLive
+      ? {
+          minPct: optionalNumber(liveMinPct),
+          maxPct: optionalNumber(liveMaxPct),
+          minVolRatio: optionalNumber(liveMinVolRatio),
+          industry: scrIndustry.trim() || undefined,
+          strategyId: liveStrategyId || undefined,
+          signalFilter: liveStrategyId ? liveSignalFilter : undefined,
+          sortBy: liveSortBy,
+          maxPages: liveMaxPages,
+        }
+      : undefined;
+    const screen: QuantScreenerRequest & { replay?: boolean } = {
+      ...shared,
+      ...live,
+      mode: effectiveMode,
+      ...(replayActive && replayCutoff ? { asOfDate: replayCutoff, replay: true } : {}),
+      limit: 40,
+    };
+    const omitted = [];
+    if (live?.minPct != null || live?.maxPct != null) omitted.push(tr('盘中涨跌幅', 'intraday % change'));
+    if ((live?.minVolRatio ?? 0) > 0) omitted.push(tr('实时量比', 'live volume ratio'));
+    if (live?.industry) omitted.push(tr('行情行业关键词', 'quote industry keyword'));
+    if (live?.strategyId) omitted.push(tr('实时策略 B/S 信号', 'live strategy B/S signals'));
+    const transferNote = [
+      omitted.length ? tr('未迁移', 'Not transferred: ') + omitted.join(tr('、', ', ')) : '',
+      isLive
+        ? tr('成交额下限沿用数值，改按历史近 5 日均额计算', 'Min turnover threshold kept, evaluated on historical 5D average')
+        : '',
+    ]
+      .filter(Boolean)
+      .join(tr('。', '. '));
+    return { screen, shared, transferNote };
+  };
+
+  const handleRunLiveScreener = async () => {
+    const replayActive = isReplayingRef.current;
+    const replayCutoff = asOfDateRef.current;
+    if (replayActive) {
+      if (scrSourceMode === 'live' || scrSourceMode === 'auto') {
+        screenReqIdRef.current += 1;
+        setScrSourceMode('duckdb');
+        setLiveScreening(false);
+        setLiveScanMeta(null);
+        onToast(t('历史回溯态下实时/智能自动扫描已静默，已切至本地历史时点模式', 'Live/Auto scan muted in Replay Mode; switched to local PIT mode'));
+        return;
+      }
+      if (!replayCutoff) {
+        onToast(t('历史回溯态缺少有效截面日期，已阻止扫描', 'Missing valid Replay cutoff date; scan blocked'));
+        return;
+      }
+    }
+    const reqId = ++screenReqIdRef.current;
+    const startedReplaying = replayActive;
+    const startedAsOfDate = replayCutoff;
+    setLiveScreening(true);
+    setLiveScanMeta(null);
+    try {
+      const { screen } = buildScreenerSpec();
+      const payload: QuantScreenerRequest & { replay?: boolean } = replayActive
+        ? { ...screen, mode: 'duckdb', asOfDate: replayCutoff!, replay: true }
+        : screen;
+      const result = await api.screenQuantFullMarket(payload);
+      if (
+        isScreenerResponseStale({
+          reqId,
+          currentReqId: screenReqIdRef.current,
+          startedReplaying,
+          currentReplaying: isReplayingRef.current,
+          startedAsOfDate,
+          currentAsOfDate: asOfDateRef.current,
+        })
+      ) {
+        return;
+      }
+      if (startedReplaying && result.ok) {
+        const startedCutoff = normalizeBacktestPitDate(startedAsOfDate);
+        const actualAsOf = normalizeBacktestPitDate(result.asOfDate);
+        if (!startedCutoff || !actualAsOf || actualAsOf > startedCutoff || result.dataSourceMode !== 'duckdb_pit') {
+          setLiveScanMeta({
+            ok: false,
+            items: [],
+            error: t('历史回溯选股返回截面缺失或晚于目标截止日，已拦截展示', 'Replay screener snapshot missing or past cutoff; display blocked'),
+          });
+          onToast(
+            t(
+              '历史回溯选股返回截面未通过 PIT 校验（缺少有效截面日或晚于截止日），已拦截展示',
+              'Replay screener failed PIT check (missing or post-cutoff as-of date); blocked'
+            )
+          );
+          return;
+        }
+      }
+      setLiveScanMeta(result);
+      if (!result.ok) {
+        onToast(sanitizeUiJobText(result.error || t('选股执行失败', 'Screener execution failed')));
+        return;
+      }
+      const mode =
+        result.dataSourceMode === 'duckdb_pit'
+          ? t('历史时点(PIT)', 'PIT')
+          : t(`实时 ${result.pagesFetched ?? 0} 页`, `Live ${result.pagesFetched ?? 0}p`);
+      onToast(
+        sanitizeUiJobText(
+          t(
+            `[${scrMarket} · ${mode}] 扫描 ${result.totalPoolScanned ?? 0} 只，命中 ${result.matchedCount ?? result.items.length} 只${result.truncated ? '（行情覆盖不完整）' : ''}`,
+            `[${scrMarket} · ${mode}] Scanned ${result.totalPoolScanned ?? 0}, matched ${result.matchedCount ?? result.items.length}${result.truncated ? ' (partial coverage)' : ''}`
+          )
+        )
+      );
+    } catch (error) {
+      if (
+        isScreenerResponseStale({
+          reqId,
+          currentReqId: screenReqIdRef.current,
+          startedReplaying,
+          currentReplaying: isReplayingRef.current,
+          startedAsOfDate,
+          currentAsOfDate: asOfDateRef.current,
+        })
+      ) {
+        return;
+      }
+      const message = sanitizeUiJobText(
+        t('全市场选股扫描失败：', 'Full-market screener failed: ') + (error instanceof Error ? error.message : String(error))
+      );
+      setLiveScanMeta({ ok: false, items: [], error: message });
+      onToast(message);
+    } finally {
+      if (reqId === screenReqIdRef.current) {
+        setLiveScreening(false);
+      }
+    }
+  };
+
+  const handleTransferScreenerRulesToPanelBacktest = () => {
+    if (isReplayingRef.current) {
+      const cutoff = asOfDateRef.current || t('回溯中', 'Replaying');
+      onToast(
+        t(
+          `历史回溯态（${cutoff}）下已静默，禁止迁移实时选股规则至动态调仓回测`,
+          `Muted in Replay Mode (${cutoff}); transferring live screener rules is disabled`
+        )
+      );
+      return;
+    }
+    const { shared, transferNote } = buildScreenerSpec();
+    const targetMarket = shared.market;
+    setMarket(targetMarket);
+    setBenchmark(targetMarket === 'US' ? 'SPY.US' : '000300.SH');
+    setInitialCash(targetMarket === 'US' ? 100_000 : 1_000_000);
+    setUniverseMode('panel_quant');
+    setSymbolsText('');
+    setStrategyName(targetMarket + t(' 多因子选股规则动态轮动', ' Multi-Factor Dynamic Rotation'));
+    setStrategyDesc(
+      t(
+        '按历史每个调仓日重新计算选股。指数池按本地历史成分覆盖回放，口径随报告记录。',
+        'Recomputes selection at each historical rebalance date. Index pools replay with local constituent coverage recorded in the report. '
+      ) + transferNote
+    );
+    setPanelQuant((prev) => ({
+      ...prev,
+      universeId: shared.universeId,
+      factorWeights: shared.factorWeights ?? { mom_20d: 1 },
+      minFactorCoverage: shared.factorWeights ? 1 : 0,
+      filters: shared.filters,
+      neutralizeIndustry: shared.neutralizeIndustry,
+      neutralizeSize: shared.neutralizeSize,
+      excludeSt: shared.excludeSt,
+      minListDays: shared.minListDays ?? 0,
+      minPrice: shared.minPrice ?? 0,
+      maxPrice: shared.maxPrice ?? 0,
+      minAmountWan: shared.minAmountWan,
+    }));
+    setSubTab('workspace');
+    onToast(t('已迁移筛选规则、因子权重与股票池。', 'Transferred filters, factor weights & universe. ') + transferNote);
+  };
+
   const handleSyncSymbolsBatch = async (syms: string[], label: string) => {
+    if (isReplayingRef.current) {
+      const cutoff = asOfDateRef.current || t('回溯中', 'Replaying');
+      onToast(t(`历史回溯态（${cutoff}）下已静默本地行情仓同步`, `Local market store sync is muted in Replay Mode (${cutoff})`));
+      return;
+    }
     if (!env?.available) {
-      onToast('请先初始化 Python 量化隔离环境 (.venv + DuckDB)');
+      onToast(t('请先初始化 本地量化回测环境', 'Please initialize the local quant runtime first'));
       return;
     }
     try {
@@ -562,21 +1720,169 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
         symbols: syms,
         market: 'CN',
         start: startDate,
-        end: endDate,
+        end: effectiveEndDate,
         freq: '1d',
       });
+      if (isReplayingRef.current) return;
       setSyncJobId(res.job.id);
       onJobStarted?.(res.job);
       setSymbolsText(syms.join(', '));
-      onToast(`已启动「${label}」(${syms.length}只) 批量同步至本地 DuckDB，同步完成后可直接选股回测！`);
+      onToast(
+        sanitizeUiJobText(
+          t(
+            `已启动「${label}」(${syms.length}只) 批量同步至本地行情仓，同步完成后可直接选股回测！`,
+            `Started batch sync for "${label}" (${syms.length} symbols) into local market store!`
+          )
+        )
+      );
     } catch (err: any) {
-      onToast(`启动批量同步失败：${err.message || err}`);
+      if (isReplayingRef.current) return;
+      onToast(sanitizeUiJobText(t(`启动批量同步失败：${err?.message || err}`, `Failed to start batch sync: ${err?.message || err}`)));
     }
   };
 
-  const handleRunBacktest = async () => {
+  const handleStartFundamentalsSync = async () => {
+    if (isReplayingRef.current) {
+      const cutoff = asOfDateRef.current || t('回溯中', 'Replaying');
+      onToast(t(`历史回溯态（${cutoff}）下已静默财报季报同步`, `Fundamentals sync is muted in Replay Mode (${cutoff})`));
+      return;
+    }
+    try {
+      const res = await api.startQuantFundamentalsSync({ universeId: 'stored_cn', resume: true });
+      if (isReplayingRef.current) return;
+      setSyncJobId(res.job.id);
+      setSubTab('data');
+      onToast(
+        t(
+          `已启动批量财报季报同步（${sanitizeUiJobText(res.job.title)}），完成后返回即可使用披露ROE等财报因子选股`,
+          `Started fundamentals sync (${sanitizeUiJobText(res.job.title)}). Return once complete to screen with PIT fundamentals.`
+        )
+      );
+    } catch (err: any) {
+      if (isReplayingRef.current) return;
+      onToast(t(`启动财报同步失败：${sanitizeUiJobText(err?.message || String(err))}`, `Fundamentals sync failed: ${sanitizeUiJobText(err?.message || String(err))}`));
+    }
+  };
+
+  const panelMode = universeMode === 'panel_quant';
+  const useListedFullA = market === 'CN' && eventFullA && (universeMode === 'duckdb_all' || universeMode === 'screener');
+  const scopeMarket = panelMode ? (market === 'US' ? 'US' : 'CN') : market.trim().toUpperCase();
+  const selectedUniverse = panelMode
+    ? (panelQuant.universeId || (scopeMarket === 'US' ? 'us_sp500' : 'cn_hs300')).trim().toLowerCase()
+    : useListedFullA ? 'cn_all' : universeMode;
+  const scopeUniverse = panelMode && selectedUniverse === 'all' ? 'duckdb_all' : selectedUniverse;
+  const scopeMismatch =
+    !!family &&
+    (family.market.trim().toUpperCase() !== scopeMarket ||
+      canonicalUniverseScopeId(family.universeId) !== canonicalUniverseScopeId(scopeUniverse));
+  const holdoutBlocked = !!family && (scopeMismatch || family.status !== 'active' || effectiveEndDate >= family.holdoutStartDate);
+  const familySpec = family ? { strategyFamilyId: family.strategyFamilyId, holdoutStartDate: family.holdoutStartDate } : {};
+
+  const handleApplySweepCombo = useCallback(
+    (params: Record<string, any>, runImmediately: boolean) => {
+      if (!params || typeof params !== 'object') return;
+      setUniverseMode('panel_quant');
+      setPanelQuant((prev) => applySweepParamsToPanelQuant(prev, params));
+
+      const summaryTxt = Object.entries(params)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(' · ');
+
+      if (!runImmediately) {
+        onToast(tRef.current(`已将参数组合 (${summaryTxt}) 回填至策略工作区`, `Applied parameter set (${summaryTxt}) to Strategy Workspace`));
+        return;
+      }
+
+      void (async () => {
+        if (isReplayingRef.current) {
+          onToast(tRef.current('历史回溯态下禁止发起实时完整回测', 'Full live backtests are disabled in Replay Mode'));
+          return;
+        }
+        setLaunchingBt(true);
+        try {
+          const base = buildPanelQuantPayload(familySpec);
+          const mergedSpec: Record<string, any> = {
+            ...base,
+            ...params,
+            strategyName: `${base.strategyName || tRef.current('多因子组合', 'Multi-Factor Portfolio')} [${summaryTxt}]`,
+          };
+          if (mergedSpec.buyTopN != null && mergedSpec.holdTopM != null) {
+            mergedSpec.holdTopM = Math.max(Number(mergedSpec.buyTopN), Number(mergedSpec.holdTopM));
+          }
+          const res = await api.startQuantBacktest(mergedSpec);
+          if (isReplayingRef.current) return;
+          setBtJobId(res.job.id);
+          setBtJob({ ...res.job, result: null });
+          setBtPollNotice('');
+          onJobStarted?.(res.job);
+          onToast(tRef.current(`已按扫参组合 (${summaryTxt}) 启动完整归档回测`, `Started archived backtest with sweep params (${summaryTxt})`));
+        } catch (err: any) {
+          onToast(
+            tRef.current(
+              `按扫参组合启动回测失败：${sanitizeUiJobText(err?.message || String(err))}`,
+              `Failed to run sweep combo: ${sanitizeUiJobText(err?.message || String(err))}`
+            )
+          );
+        } finally {
+          setLaunchingBt(false);
+        }
+      })();
+    },
+    [buildPanelQuantPayload, familySpec, onJobStarted, onToast]
+  );
+
+  const handleRunBacktest = async (final = false) => {
+    if (scopeMismatch) {
+      onToast(t('当前市场/股票池与已选策略家族范围不一致', 'Current market/universe does not match selected strategy family scope'));
+      return;
+    }
+    if (
+      final &&
+      (!family || family.unsealReservation || family.unsealHistory || startDate < family.holdoutStartDate || effectiveEndDate < startDate)
+    ) {
+      onToast(t('请选择该家族尚未使用的留出期，并核对起止日', 'Select an unused holdout window for this family and verify start/end dates'));
+      return;
+    }
+    const researchWindow = final ? { ...familySpec, isFinalHoldoutUnseal: true } : familySpec;
+    if (!final && holdoutBlocked) {
+      onToast(t('该家族当前开发窗或迭代状态禁止继续回测', 'Current dev window or family status blocks further dev backtests'));
+      return;
+    }
+    if (isReplayingRef.current) {
+      const cutoff = asOfDateRef.current || t('回溯中', 'Replaying');
+      onToast(t(`历史回溯态（${cutoff}）下禁止启动实时回测任务`, `Live backtests are disabled in Replay Mode (${cutoff})`));
+      return;
+    }
     if (!env?.available) {
-      onToast('请先初始化 Python 量化隔离环境 (.venv + DuckDB)');
+      onToast(t('请先初始化 本地量化回测环境', 'Please initialize the local quant runtime first'));
+      return;
+    }
+    if (universeMode === 'panel_quant') {
+      setLaunchingBt(true);
+      try {
+        const res = await api.startQuantBacktest({ ...buildPanelQuantPayload(), ...researchWindow });
+        if (isReplayingRef.current) return;
+        setBtJobId(res.job.id);
+        setBtJob({ ...res.job, result: null });
+        setBtPollNotice('');
+        onJobStarted?.(res.job);
+        onToast(
+          t(
+            `已启动私募多因子动态调仓回测：${sanitizeUiJobText(res.job.title)}`,
+            `Started multi-factor dynamic backtest: ${sanitizeUiJobText(res.job.title)}`
+          )
+        );
+      } catch (err: any) {
+        if (isReplayingRef.current) return;
+        onToast(
+          t(
+            `启动私募回测失败：${sanitizeUiJobText(err?.message || String(err))}`,
+            `Failed to start dynamic backtest: ${sanitizeUiJobText(err?.message || String(err))}`
+          )
+        );
+      } finally {
+        setLaunchingBt(false);
+      }
       return;
     }
     const syms = symbolsText
@@ -584,15 +1890,21 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
       .map((s) => s.trim())
       .filter(Boolean);
     if (!syms.length && universeMode === 'explicit') {
-      onToast('请至少输入或点选 1 个回测标的，或切换为「DuckDB 全库自动选股」模式');
+      onToast(
+        t(
+          '请至少输入或点选 1 个回测标的，或切换为「本地行情仓全库选股」/「私募多因子动态调仓」模式',
+          'Enter or pick at least 1 symbol, or switch to All Local Store / Multi-Factor Panel Quant mode'
+        )
+      );
       return;
     }
     setLaunchingBt(true);
     try {
       const res = await api.startQuantBacktest({
+        ...researchWindow,
         market,
         universeMode,
-        symbols: universeMode === 'explicit' ? syms : syms,
+        ...(useListedFullA ? { universeId: 'cn_all', symbols: [] } : { symbols: syms }),
         screener:
           universeMode === 'screener'
             ? {
@@ -607,14 +1919,14 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
               }
             : null,
         startDate,
-        endDate,
+        endDate: effectiveEndDate,
         freq,
         adjust,
         matchMode,
         initialCash,
         benchmark,
         strategyId: selectedStrategyId,
-        strategyName: strategyMode === 'visual' ? visualRule.name : strategyName || '自定义策略',
+        strategyName: strategyMode === 'visual' ? visualRule.name : strategyName || t('自定义策略', 'Custom Strategy'),
         strategyMode,
         code: strategyCode,
         ruleConfig: strategyMode === 'visual' ? visualRule : null,
@@ -622,6 +1934,11 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
         risk: {
           maxPositionPct: Math.max(0.05, Math.min(1, maxPositionPct / 100)),
           maxTotalExposurePct: Math.max(0.1, Math.min(1, maxTotalExposurePct / 100)),
+          maxSectorPct: maxSectorPct.trim() ? Math.max(0.05, Math.min(1, Number(maxSectorPct) / 100)) : null,
+          maxDailyLossPct: maxDailyLossPct.trim() ? Math.max(0.005, Math.min(0.5, Number(maxDailyLossPct) / 100)) : null,
+          rebalanceTolerance: rebalanceTolerancePct.trim()
+            ? Math.max(0, Math.min(0.2, Number(rebalanceTolerancePct) / 100))
+            : 0,
           stopLossPct: stopLossPct.trim() ? Number(stopLossPct) : null,
           takeProfitPct: takeProfitPct.trim() ? Number(takeProfitPct) : null,
           trailingAtrMult: trailingAtrMult.trim() ? Number(trailingAtrMult) : null,
@@ -629,45 +1946,113 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
           enableSentimentCap,
         },
       });
+      if (isReplayingRef.current) return;
       setBtJobId(res.job.id);
+      setBtJob({ ...res.job, result: null });
+      setBtPollNotice('');
       onJobStarted?.(res.job);
-      onToast(`已启动多市场回测任务：${res.job.title}`);
+      onToast(
+        t(`已启动多市场回测任务：${sanitizeUiJobText(res.job.title)}`, `Started multi-market backtest: ${sanitizeUiJobText(res.job.title)}`)
+      );
     } catch (err: any) {
-      onToast(`启动回测失败：${err.message || err}`);
+      if (isReplayingRef.current) return;
+      onToast(t(`启动回测失败：${sanitizeUiJobText(err?.message || String(err))}`, `Failed to start backtest: ${sanitizeUiJobText(err?.message || String(err))}`));
     } finally {
       setLaunchingBt(false);
     }
   };
 
   const handleCancelJob = async (jobId: string) => {
+    if (isReplayingRef.current) {
+      const cutoff = asOfDateRef.current || t('回溯中', 'Replaying');
+      onToast(t(`历史回溯态（${cutoff}）下禁止取消实时量化任务`, `Cancelling live jobs is disabled in Replay Mode (${cutoff})`));
+      return;
+    }
     try {
       await api.cancelJob(jobId);
-      onToast('已发送取消指令，正在安全终止子进程...');
+      if (isReplayingRef.current) return;
+      onToast(t('已发送取消指令，正在安全终止子进程...', 'Cancel signal sent; safely terminating worker process...'));
     } catch (err: any) {
-      onToast(`取消任务失败：${err.message || err}`);
+      if (isReplayingRef.current) return;
+      onToast(t(`取消任务失败：${sanitizeUiJobText(err?.message || String(err))}`, `Failed to cancel job: ${sanitizeUiJobText(err?.message || String(err))}`));
     }
   };
 
   const handleStartSetup = async () => {
+    if (isReplayingRef.current) {
+      const cutoff = asOfDateRef.current || t('回溯中', 'Replaying');
+      onToast(t(`历史回溯态（${cutoff}）下禁止初始化本地量化环境`, `Environment setup is disabled in Replay Mode (${cutoff})`));
+      return;
+    }
     try {
       const res = await api.startQuantEnvSetup();
+      if (isReplayingRef.current) return;
       setSetupJobId(res.job.id);
       onJobStarted?.(res.job);
-      onToast('已开始后台创建独立 .venv 并安装商业友好依赖 (MIT/Apache/BSD)...');
+      onToast(
+        t(
+          '已开始后台创建独立 .venv 并安装商业友好依赖 (MIT/Apache/BSD)...',
+          'Started creating isolated .venv and installing permissive dependencies (MIT/Apache/BSD)...'
+        )
+      );
     } catch (err: any) {
-      onToast(`初始化启动失败：${err.message || err}`);
+      if (isReplayingRef.current) return;
+      onToast(t(`初始化启动失败：${sanitizeUiJobText(err?.message || String(err))}`, `Setup launch failed: ${sanitizeUiJobText(err?.message || String(err))}`));
     }
   };
 
   const handleSaveCustomPython = async () => {
+    if (isReplayingRef.current) {
+      const cutoff = asOfDateRef.current || t('回溯中', 'Replaying');
+      onToast(t(`历史回溯态（${cutoff}）下禁止保存或探测量化配置`, `Saving Python config is disabled in Replay Mode (${cutoff})`));
+      return;
+    }
     try {
       const next = await api.saveQuantConfig({ pythonPath: customPythonDraft.trim() });
+      if (isReplayingRef.current) return;
       setEnv(next);
-      onToast(next.available ? `Python 环境已切换并自检通过 (${next.pythonVersion})` : next.reason || '已保存路径，但自检未通过');
+      onToast(
+        next.available
+          ? t(`Python 环境已切换并自检通过 (${next.pythonVersion})`, `Python runtime verified (${next.pythonVersion})`)
+          : sanitizeUiJobText(next.reason) || t('已保存路径，但自检未通过', 'Path saved, but verification failed')
+      );
       if (next.available) loadAllQuantState(false);
     } catch (err: any) {
-      onToast(`保存 Python 路径失败：${err.message || err}`);
+      if (isReplayingRef.current) return;
+      onToast(t(`保存 Python 路径失败：${sanitizeUiJobText(err?.message || String(err))}`, `Failed to save Python path: ${sanitizeUiJobText(err?.message || String(err))}`));
     }
+  };
+
+  const handleInspectRun = async (r: BacktestRunSummary) => {
+    if (isReplayingRef.current && !isRunAtOrBeforeCutoff(r)) {
+      const cutoff = asOfDateRef.current || t('回溯中', 'Replaying');
+      onToast(t(`历史回溯态（${cutoff}）下禁止查看截面日之后的回测报告`, `Post-cutoff backtest reports are blocked in Replay Mode (${cutoff})`));
+      return;
+    }
+    const startWorkspaceRoot = workspaceRootRef.current;
+    try {
+      const full = await api.getQuantRun(r.runId);
+      if (startWorkspaceRoot !== workspaceRootRef.current) return;
+      if (isReplayingRef.current && (!full || !isRunAtOrBeforeCutoff(full))) {
+        const cutoff = asOfDateRef.current || t('回溯中', 'Replaying');
+        onToast(t(`历史回溯态（${cutoff}）下已拦截截面日之后的回测报告`, `Blocked post-cutoff backtest report in Replay Mode (${cutoff})`));
+        return;
+      }
+      setActiveRun(full);
+      setSubTab('report');
+    } catch (err: any) {
+      if (startWorkspaceRoot !== workspaceRootRef.current || isReplayingRef.current) return;
+      onToast(sanitizeUiJobText(t(`加载报告失败：${err?.message || err}`, `Failed to load report: ${err?.message || err}`)));
+    }
+  };
+
+  const handleDeleteRun = async (runId: string) => {
+    if (isReplayingRef.current) return;
+    await api.deleteQuantRun(runId);
+    if (isReplayingRef.current) return;
+    setRuns((prev) => prev.filter((x) => x.runId !== runId));
+    setCompareIds((prev) => prev.filter((x) => x !== runId));
+    onToast(t('已删除该回测归档', 'Archived backtest run deleted'));
   };
 
   const toggleCompareId = (runId: string) => {
@@ -678,1078 +2063,362 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
     });
   };
 
-  const comparedRuns = compareIds.map((id) => compareDetails[id]).filter(Boolean) as BacktestResultFull[];
+  const comparedRuns = visibleCompareIds
+    .map((id) => compareDetails[id])
+    .filter((r): r is BacktestResultFull => Boolean(r) && visibleCompareIds.includes(r.runId) && (!isReplaying || isRunAtOrBeforeCutoff(r)));
+
+  const handleRefreshAll = () => {
+    compareFetchBlockedKeysRef.current.clear();
+    setCompareRefreshNonce((n) => n + 1);
+    loadAllQuantState(false);
+  };
+
+  const btJobActive = isActiveJobStatus(btJob?.status);
+  const setupJobActive = isActiveJobStatus(setupJob?.status);
+  const isActiveRunVisible = Boolean(activeRun && (!isReplaying || isRunAtOrBeforeCutoff(activeRun)));
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: '14px 14px 72px 14px', width: '100%', overflowY: 'auto' }}>
-      {/* 顶部子导航 + 状态条 */}
-      <div className="panel" style={{ padding: '10px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-          <button
-            type="button"
-            className={`btn btn-sm ${subTab === 'workspace' ? 'btn-primary' : 'btn-ghost'}`}
-            onClick={() => setSubTab('workspace')}
-          >
-            <Code2 size={14} /> {t('策略工作区 & 选股回测', 'Strategy & Screener Backtest')}
-          </button>
-          <button
-            type="button"
-            className={`btn btn-sm ${subTab === 'screener' ? 'btn-primary' : 'btn-ghost'}`}
-            onClick={() => setSubTab('screener')}
-          >
-            <Filter size={14} /> {t('全市场实时选股器', 'Live Market Screener')}
-          </button>
-          <button
-            type="button"
-            className={`btn btn-sm ${subTab === 'report' ? 'btn-primary' : 'btn-ghost'}`}
-            onClick={() => setSubTab('report')}
-          >
-            <BarChart3 size={14} /> {t('回测绩效报告', 'Performance Report')}
-            {activeRun ? <span className="badge" style={{ fontSize: 10, padding: '0 4px' }}>{activeRun.meta.market}</span> : null}
-          </button>
-          <button
-            type="button"
-            className={`btn btn-sm ${subTab === 'compare' ? 'btn-primary' : 'btn-ghost'}`}
-            onClick={() => setSubTab('compare')}
-          >
-            <GitCompare size={14} /> {t('历史回测对比', 'Compare Runs')} ({runs.length})
-          </button>
-          <button
-            type="button"
-            className={`btn btn-sm ${subTab === 'data' ? 'btn-primary' : 'btn-ghost'}`}
-            onClick={() => setSubTab('data')}
-          >
-            <Database size={14} /> {t('本地数据仓管理', 'DuckDB Data Store')} ({summary?.totalSeries ?? 0})
-          </button>
-        </div>
-
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-          {loadingInit ? (
-            <span className="badge badge-navy"><Loader2 size={11} className="spin" /> {t('探测量化内核...', 'Probing Engine...')}</span>
-          ) : env?.available ? (
-            <span className="badge badge-emerald mono" title={env.pythonExecutable}>
-              <CheckCircle2 size={11} /> Python {env.pythonVersion} · DuckDB {env.dependencies?.duckdb?.version || 'OK'}
-            </span>
-          ) : (
-            <span className="badge badge-amber">
-              <AlertTriangle size={11} /> {t('Python 环境待初始化', 'Python Setup Needed')}
-            </span>
-          )}
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowGuide((v) => !v)}>
-            <HelpCircle size={13} /> {showGuide ? t('收起新手引导', 'Hide Guide') : t('4步上手向导', '4-Step Guide')}
-          </button>
-          <button type="button" className="btn btn-sm" onClick={() => loadAllQuantState(false)}>
-            <RefreshCw size={12} /> {t('刷新', 'Refresh')}
-          </button>
-        </div>
-      </div>
-
-      {/* 零 Python 友好诊断与一键初始化横幅（未装 Python 或缺依赖时展示，不崩溃、不影响其他页面） */}
-      {!loadingInit && env && !env.available && (
-        <div
-          className="panel"
-          style={{
-            padding: 14,
-            border: '1px solid var(--amber)',
-            background: 'var(--amber-soft)',
-          }}
-        >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 10 }}>
-            <div>
-              <div style={{ fontWeight: 700, fontSize: 14, display: 'flex', alignItems: 'center', gap: 6 }}>
-                <Wrench size={16} /> 量化回测引擎环境诊断（不影响工作台其他投研/短线页面正常使用）
-              </div>
-              <div style={{ fontSize: 12.5, marginTop: 4 }}>{env.reason}</div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 4 }}>
-                本内核 100% 原创自研，仅使用商业友好开源库（DuckDB MIT / Pandas BSD / NumPy BSD / BaoStock MIT / yfinance Apache-2.0），隔离安装至 `quant_engine/.venv`，不污染系统全局 Python。
-              </div>
-            </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              {env.canAutoSetup && (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={setupJob?.status === 'running'}
-                  onClick={handleStartSetup}
-                >
-                  {setupJob?.status === 'running' ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-                  一键初始化隔离环境 (.venv)
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 10, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 12, fontWeight: 600 }}>自定义 Python 路径（选填）：</span>
-            <input
-              className="input mono"
-              style={{ flex: '1 1 280px', fontSize: 12 }}
-              value={customPythonDraft}
-              onChange={(e) => setCustomPythonDraft(e.target.value)}
-              placeholder="留空自动探测 .venv 或系统 Python 3.10+"
-            />
-            <button type="button" className="btn btn-sm" onClick={handleSaveCustomPython}>
-              保存并重新探测
-            </button>
-          </div>
-
-          {setupJob && (
-            <div style={{ marginTop: 10, padding: 8, borderRadius: 6, background: 'var(--bg-card)', fontSize: 12 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span>{setupJob.stage || setupJob.title}</span>
-                <span className="mono">{Math.round(setupJob.pct || 0)}%</span>
-              </div>
-              {setupJob.logs && setupJob.logs.length > 0 && (
-                <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4, maxHeight: 72, overflowY: 'auto' }}>
-                  {setupJob.logs.slice(-5).map((l, i) => (
-                    <div key={i}>{l.msg}</div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* 4 步零门槛新手引导卡片 */}
-      {showGuide && (
-        <div className="panel" style={{ padding: 14, border: '1px solid var(--navy)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-            <div style={{ fontWeight: 700, fontSize: 13.5, display: 'flex', alignItems: 'center', gap: 6 }}>
-              <FlaskConical size={16} color="var(--navy)" /> 4 步零门槛开启本地多市场量化回测
-            </div>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowGuide(false)}>
-              知道了
-            </button>
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 10 }}>
-            <div style={{ padding: 10, borderRadius: 8, background: 'var(--bg-subtle)' }}>
-              <div style={{ fontWeight: 700, fontSize: 12.5 }}>Step 1 · Python + DuckDB 环境</div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
-                {env?.available ? `已就绪 (Python ${env.pythonVersion}, 隔离 .venv)` : '点击上方一键初始化 .venv'}
-              </div>
-            </div>
-            <div style={{ padding: 10, borderRadius: 8, background: 'var(--bg-subtle)' }}>
-              <div style={{ fontWeight: 700, fontSize: 12.5 }}>Step 2 · 本地 DuckDB 存储路径</div>
-              <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4, wordBreak: 'break-all' }}>
-                {env?.dataDir || 'quant_data/'}（可在「数据仓管理」修改）
-              </div>
-            </div>
-            <div style={{ padding: 10, borderRadius: 8, background: 'var(--bg-subtle)' }}>
-              <div style={{ fontWeight: 700, fontSize: 12.5 }}>Step 3 · 下载历史 K 线数据包</div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
-                当前已入库 {summary?.totalSeries ?? 0} 条序列。
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  style={{ marginTop: 6 }}
-                  onClick={() => setSubTab('data')}
-                >
-                  <Download size={11} /> 去数据仓一键免费同步
-                </button>
-              </div>
-            </div>
-            <div style={{ padding: 10, borderRadius: 8, background: 'var(--bg-subtle)' }}>
-              <div style={{ fontWeight: 700, fontSize: 12.5 }}>Step 4 · 一键运行内置模板策略</div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
-                零未来函数次日开盘撮合，跑完直出净值曲线 + K 线 B/S 买卖点复盘！
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  style={{ marginTop: 6 }}
-                  disabled={!env?.available || launchingBt}
-                  onClick={handleRunBacktest}
-                >
-                  <Play size={11} /> 立即试跑双均线
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ==================== SUB-TAB 1: 策略工作区 ==================== */}
-      {subTab === 'workspace' && (
-        <div style={{ display: 'grid', gridTemplateColumns: '260px minmax(0, 1fr)', gap: 12, alignItems: 'start' }}>
-          {/* 左侧策略清单 */}
-          <div className="panel" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontWeight: 700, fontSize: 13 }}>策略模板与自建库</span>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                title="新建空白可视化/Python策略"
-                onClick={() => {
-                  setSelectedStrategyId('');
-                  setStrategyName('我的新策略');
-                  setStrategyDesc('');
-                  setCardRefs([]);
-                }}
-              >
-                <Plus size={13} />
-              </button>
-            </div>
-
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              style={{ justifyContent: 'center' }}
-              onClick={() => setCardModalOpen(true)}
-            >
-              <Sparkles size={13} /> 从方法论卡片 AI 生成策略
-            </button>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5, maxHeight: 480, overflowY: 'auto' }}>
-              {strategies.map((s) => {
-                const active = s.id === selectedStrategyId;
-                return (
-                  <div
-                    key={s.id}
-                    onClick={() => handleSelectStrategy(s)}
-                    style={{
-                      padding: '8px 9px',
-                      borderRadius: 8,
-                      cursor: 'pointer',
-                      border: active ? '1px solid var(--navy)' : '1px solid var(--border)',
-                      background: active ? 'var(--navy-soft)' : 'var(--bg-subtle)',
-                    }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
-                      <span style={{ fontWeight: 700, fontSize: 12, lineHeight: 1.3 }}>{s.name}</span>
-                      {!s.builtin && (
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          style={{ padding: 2 }}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleDeleteStrategy(s.id);
-                          }}
-                          title="删除策略"
-                        >
-                          <Trash2 size={11} color="var(--crimson)" />
-                        </button>
-                      )}
-                    </div>
-                    <div style={{ display: 'flex', gap: 4, marginTop: 4, flexWrap: 'wrap' }}>
-                      <span className="badge" style={{ fontSize: 10 }}>
-                        {s.builtin ? '内置模板' : s.mode === 'visual' ? '可视化规则' : 'Python'}
-                      </span>
-                      {(s.cardRefs || []).map((cid) => (
-                        <span key={cid} className="badge badge-gold mono" style={{ fontSize: 10 }}>
-                          卡{cid}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* 右侧主配置与编辑器 */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            {/* 市场模式切换 + 标的池 + 时间/撮合参数 */}
-            <div className="panel" style={{ padding: 14 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
-                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
-                  {(Object.keys(MARKET_PRESETS) as QuantMarket[]).map((mk) => (
-                    <button
-                      key={mk}
-                      type="button"
-                      className={`btn btn-sm ${market === mk ? 'btn-primary' : ''}`}
-                      onClick={() => handleMarketSwitch(mk)}
-                    >
-                      {MARKET_PRESETS[mk]?.label}
-                    </button>
-                  ))}
-                </div>
-                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{MARKET_PRESETS[market]?.badge}</span>
-              </div>
-
-              <div
-                style={{
-                  padding: '6px 10px',
-                  borderRadius: 6,
-                  background: 'var(--bg-subtle)',
-                  fontSize: 11.5,
-                  color: 'var(--text-secondary)',
-                  marginBottom: 10,
-                }}
-              >
-                <ShieldCheck size={12} style={{ verticalAlign: 'middle', marginRight: 5 }} />
-                当前市场撮合规则：{MARKET_PRESETS[market]?.rulesHint}
-              </div>
-
-              {/* 标的池与选股模式选择 */}
-              <div style={{ marginBottom: 10 }}>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
-                  {[
-                    { id: 'explicit', label: '指定标的池' },
-                    { id: 'duckdb_all', label: `DuckDB 全库多标的 (${storedSymbolsForMarket.length}只)` },
-                    { id: 'screener', label: '动态横截面选股轮动 (Top-K)' },
-                  ].map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      className={`btn btn-sm ${universeMode === m.id ? 'btn-primary' : ''}`}
-                      style={{ fontSize: 11.5 }}
-                      onClick={() => setUniverseMode(m.id as any)}
-                    >
-                      {m.label}
-                    </button>
-                  ))}
-                  {market === 'CN' &&
-                    CN_CORE_UNIVERSE_PRESETS.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        style={{ fontSize: 11 }}
-                        onClick={() => handleSyncSymbolsBatch(p.symbols, p.label)}
-                        title="批量下载这组核心龙头股的日K历史至本地 DuckDB，方便直接运行动态选股轮动回测"
-                      >
-                        <Download size={11} /> 同步{p.label}
-                      </button>
-                    ))}
-                </div>
-
-                {universeMode === 'screener' && (
-                  <div
-                    style={{
-                      padding: 10,
-                      borderRadius: 8,
-                      border: '1px solid var(--navy)',
-                      background: 'var(--navy-soft)',
-                      marginBottom: 8,
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))',
-                      gap: 8,
-                      fontSize: 11.5,
-                    }}
-                  >
-                    <div>
-                      <label className="field-label">每期入选 Top K (只)</label>
-                      <input type="number" className="input mono" min={1} max={30} value={screenerTopK} onChange={(e) => setScreenerTopK(Math.max(1, Number(e.target.value) || 5))} />
-                    </div>
-                    <div>
-                      <label className="field-label">轮动调仓周期 (交易日)</label>
-                      <input type="number" className="input mono" min={1} max={60} value={screenerRebalDays} onChange={(e) => setScreenerRebalDays(Math.max(1, Number(e.target.value) || 5))} />
-                    </div>
-                    <div>
-                      <label className="field-label">横截面选股排序因子</label>
-                      <select className="input" value={screenerRankBy} onChange={(e) => setScreenerRankBy(e.target.value)}>
-                        <option value="momentum_20d">20日动量最强</option>
-                        <option value="momentum_5d">5日短线强势</option>
-                        <option value="breakout_20d">20日新高突破强度</option>
-                        <option value="volume_ratio">放量倍数最高</option>
-                        <option value="rsi_low">低 RSI 超跌反弹</option>
-                        <option value="amount">成交额容量最大</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="field-label">日均成交额下限 (万元)</label>
-                      <input type="number" className="input mono" value={screenerMinAmtWan} onChange={(e) => setScreenerMinAmtWan(Number(e.target.value) || 0)} />
-                    </div>
-                    <div style={{ gridColumn: '1 / -1', display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center' }}>
-                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
-                        <input type="checkbox" checked={screenerRequireMaBull} onChange={(e) => setScreenerRequireMaBull(e.target.checked)} />
-                        仅选多头趋势（收盘&gt;MA20 且 MA5≥MA20）
-                      </label>
-                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
-                        <input type="checkbox" checked={screenerPureRotation} onChange={(e) => setScreenerPureRotation(e.target.checked)} />
-                        纯因子轮动（入选即等权持有、跌出 Top-K 即卖出；取消则仅把入选股喂给下方择时策略）
-                      </label>
-                    </div>
-                  </div>
-                )}
-
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                  <label className="field-label" style={{ marginBottom: 0 }}>
-                    {universeMode === 'explicit'
-                      ? '回测标的池（逗号分隔，仅读取本地 DuckDB）'
-                      : '候选股票池（留空 = 自动使用本地 DuckDB 该市场全部已同步标的）'}
-                  </label>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button type="button" className="btn btn-ghost btn-sm" style={{ fontSize: 11 }} onClick={handleImportWatchlistForMarket}>
-                      一键导入 {market} 自选股
-                    </button>
-                    <button type="button" className="btn btn-ghost btn-sm" style={{ fontSize: 11 }} onClick={() => setSubTab('screener')}>
-                      去全市场选股器挑选 →
-                    </button>
-                  </div>
-                </div>
-                <input
-                  className="input mono"
-                  value={symbolsText}
-                  onChange={(e) => setSymbolsText(e.target.value)}
-                  placeholder={
-                    universeMode === 'explicit'
-                      ? CRYPTO_ENABLED
-                        ? '例如：300308.SZ, 002384.SZ 或 NVDA.US 或 BTC_USDT.CRYPTO'
-                        : '例如：300308.SZ, 002384.SZ 或 NVDA.US 或 00700.HK'
-                      : '留空将自动扫描本地 DuckDB 该市场所有已同步标的（也可填子集代码缩小候选池）'
-                  }
-                />
-                {storedSymbolsForMarket.length > 0 && (
-                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: 6, alignItems: 'center' }}>
-                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>本地已入库点击快选：</span>
-                    {storedSymbolsForMarket.slice(0, 12).map((it) => {
-                      const inPool = symbolsText.toUpperCase().includes(it.symbol.toUpperCase());
-                      return (
-                        <button
-                          key={it.symbol}
-                          type="button"
-                          className={`badge mono ${inPool ? 'badge-navy' : ''}`}
-                          style={{ cursor: 'pointer', border: '1px solid var(--border)' }}
-                          onClick={() => {
-                            const list = symbolsText
-                              .split(/[\s,，;；]+/)
-                              .map((s) => s.trim())
-                              .filter(Boolean);
-                            const next = inPool
-                              ? list.filter((s) => s.toUpperCase() !== it.symbol.toUpperCase())
-                              : [...list, it.symbol];
-                            setSymbolsText(next.join(', '));
-                          }}
-                        >
-                          {it.symbol} {it.name && it.name !== it.symbol ? `· ${it.name}` : ''}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))', gap: 8 }}>
-                <div>
-                  <label className="field-label">开始日期</label>
-                  <input type="date" className="input mono" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
-                </div>
-                <div>
-                  <label className="field-label">结束日期</label>
-                  <input type="date" className="input mono" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
-                </div>
-                <div>
-                  <label className="field-label">初始资金</label>
-                  <input
-                    type="number"
-                    className="input mono"
-                    step={10000}
-                    value={initialCash}
-                    onChange={(e) => setInitialCash(Math.max(1000, Number(e.target.value) || 100000))}
-                  />
-                </div>
-                <div>
-                  <label className="field-label">对比基准</label>
-                  <input className="input mono" value={benchmark} onChange={(e) => setBenchmark(e.target.value)} placeholder="如 000300.SH / SPY.US" />
-                </div>
-                <div>
-                  <label className="field-label">撮合模式</label>
-                  <select className="input" value={matchMode} onChange={(e) => setMatchMode(e.target.value as 'next_open' | 'close')}>
-                    <option value="next_open">次日开盘 (零未来函数·推荐)</option>
-                    <option value="close">当日收盘 (极速近似)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="field-label">周期 / 复权</label>
-                  <div style={{ display: 'flex', gap: 4 }}>
-                    <select className="input" value={freq} onChange={(e) => setFreq(e.target.value)}>
-                      <option value="1d">1d</option>
-                      <option value="60m">60m</option>
-                      <option value="15m">15m</option>
-                      <option value="5m">5m</option>
-                    </select>
-                    <select className="input" value={adjust} onChange={(e) => setAdjust(e.target.value)}>
-                      <option value="qfq">前复权</option>
-                      <option value="none">不复权</option>
-                    </select>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* 策略编辑区：零代码可视化 vs Python 代码模式 */}
-            <div className="panel" style={{ padding: 14 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${strategyMode === 'python' ? 'btn-primary' : 'btn-ghost'}`}
-                    onClick={() => setStrategyMode('python')}
-                  >
-                    <Code2 size={13} /> Python 策略脚本模式
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${strategyMode === 'visual' ? 'btn-primary' : 'btn-ghost'}`}
-                    onClick={() => setStrategyMode('visual')}
-                  >
-                    <SlidersHorizontal size={13} /> 零代码可视化规则构建器
-                  </button>
-                </div>
-
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-teal"
-                    onClick={handlePublishCurrentStrategyToLive}
-                    disabled={publishingLive}
-                    title="提取当前策略指标并实时叠加到全市场盯盘页面（自选看板 / 短线盯盘 / 全屏 K 线）显示「策B / 策S」点位"
-                  >
-                    {publishingLive ? <Loader2 size={12} className="spin" /> : <Radio size={12} />} 提取到盯盘显示 B/S 点
-                  </button>
-                  <button type="button" className="btn btn-sm" onClick={handleSaveStrategy} disabled={savingStrategy}>
-                    {savingStrategy ? <Loader2 size={12} className="spin" /> : <Save size={12} />} 保存为我的策略
-                  </button>
-                </div>
-              </div>
-
-              {strategyMode === 'visual' ? (
-                <StrategyRuleBuilder ruleConfig={visualRule} onChange={setVisualRule} />
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    <input
-                      className="input"
-                      style={{ flex: '1 1 240px', fontWeight: 600 }}
-                      value={strategyName}
-                      onChange={(e) => setStrategyName(e.target.value)}
-                      placeholder="策略名称"
-                    />
-                    <input
-                      className="input"
-                      style={{ flex: '2 1 300px', fontSize: 12 }}
-                      value={strategyDesc}
-                      onChange={(e) => setStrategyDesc(e.target.value)}
-                      placeholder="策略逻辑说明与适用市场"
-                    />
-                  </div>
-                  <textarea
-                    className="input mono"
-                    rows={14}
-                    style={{
-                      width: '100%',
-                      fontSize: 12,
-                      lineHeight: 1.55,
-                      resize: 'vertical',
-                      background: 'var(--bg-subtle)',
-                    }}
-                    value={strategyCode}
-                    onChange={(e) => setStrategyCode(e.target.value)}
-                    spellCheck={false}
-                  />
-                  <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    内置安全 AST 校验（禁止 os/subprocess/网络读写），直接可用 `ctx.history(sym, n)` / `ctx.ind.sma/ema/rsi/macd/boll/atr/bias/crossover` / `ctx.order_target_percent` / `ctx.close_position`。
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* 风控与三库方法论纪律联动 + 运行按钮 */}
-            <div className="panel" style={{ padding: 14 }}>
-              <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>组合风控与三库纪律叠加</div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))', gap: 8, marginBottom: 10 }}>
-                <div>
-                  <label className="field-label">单票仓位上限 (%)</label>
-                  <input type="number" className="input mono" min={5} max={100} value={maxPositionPct} onChange={(e) => setMaxPositionPct(Number(e.target.value) || 35)} />
-                </div>
-                <div>
-                  <label className="field-label">组合总仓上限 (%)</label>
-                  <input type="number" className="input mono" min={10} max={100} value={maxTotalExposurePct} onChange={(e) => setMaxTotalExposurePct(Number(e.target.value) || 95)} />
-                </div>
-                <div>
-                  <label className="field-label">单笔硬止损 % (选填)</label>
-                  <input type="number" className="input mono" placeholder="如 8" value={stopLossPct} onChange={(e) => setStopLossPct(e.target.value)} />
-                </div>
-                <div>
-                  <label className="field-label">单笔止盈 % (选填)</label>
-                  <input type="number" className="input mono" placeholder="如 25" value={takeProfitPct} onChange={(e) => setTakeProfitPct(e.target.value)} />
-                </div>
-                <div>
-                  <label className="field-label">移动 ATR 止损倍数</label>
-                  <input type="number" step="0.5" className="input mono" placeholder="如 2.0" value={trailingAtrMult} onChange={(e) => setTrailingAtrMult(e.target.value)} />
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-                <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 12.5 }}>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
-                    <input type="checkbox" checked={enableCard174Guard} onChange={(e) => setEnableCard174Guard(e.target.checked)} />
-                    叠加《卡片 174》重点监管黑名单拦截
-                  </label>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
-                    <input type="checkbox" checked={enableSentimentCap} onChange={(e) => setEnableSentimentCap(e.target.checked)} />
-                    叠加本地历史情绪周期仓位上限
-                  </label>
-                </div>
-
-                <div style={{ display: 'flex', gap: 8 }}>
-                  {btJob?.status === 'running' && (
-                    <button type="button" className="btn btn-sm" style={{ color: 'var(--crimson)' }} onClick={() => handleCancelJob(btJob.id)}>
-                      <Square size={12} /> 取消回测
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={launchingBt || btJob?.status === 'running' || !env?.available}
-                    onClick={handleRunBacktest}
-                  >
-                    {launchingBt || btJob?.status === 'running' ? <Loader2 size={14} className="spin" /> : <Play size={14} />}
-                    {btJob?.status === 'running' ? `回测计算中 (${Math.round(btJob.pct || 0)}%)` : '启动本地 DuckDB 回测'}
-                  </button>
-                </div>
-              </div>
-
-              {btJob && (
-                <div style={{ marginTop: 10, padding: 10, borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--border)' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 5 }}>
-                    <span>{btJob.stage || btJob.title}</span>
-                    <span className="mono">{Math.round(btJob.pct || 0)}% · {btJob.status}</span>
-                  </div>
-                  <div style={{ height: 6, borderRadius: 4, background: 'var(--border)', overflow: 'hidden' }}>
-                    <div
-                      style={{
-                        width: `${Math.min(100, Math.max(4, btJob.pct || 0))}%`,
-                        height: '100%',
-                        background: btJob.status === 'failed' ? 'var(--crimson)' : 'var(--navy)',
-                        transition: 'width 0.2s ease',
-                      }}
-                    />
-                  </div>
-                  {btJob.error && <div style={{ fontSize: 12, color: 'var(--crimson)', marginTop: 6 }}>{btJob.error}</div>}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ==================== SUB-TAB 1.5: 全市场实时选股器 + 策略 B/S 信号扫描 ==================== */}
-      {subTab === 'screener' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div className="panel" style={{ padding: 14 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
-              <div>
-                <div style={{ fontWeight: 700, fontSize: 14.5, display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Filter size={15} color="var(--navy)" /> 全市场 A 股实时选股器（基础量价条件 + 量化策略 B/S 信号复筛）
-                </div>
-                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
-                  按成交额/价格/涨幅/量比初筛实时 A 股池，并可直接叠加你在回测实验室提取的量化策略，找出近期刚刚发出「策B」信号的标的！
-                </div>
-              </div>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <button type="button" className="btn btn-primary btn-sm" disabled={liveScreening} onClick={handleRunLiveScreener}>
-                  {liveScreening ? <Loader2 size={13} className="spin" /> : <Search size={13} />}
-                  {liveScreening ? '正在全市场扫描...' : '立即扫描全市场'}
-                </button>
-                {liveScreenedItems.length > 0 && (
-                  <button
-                    type="button"
-                    className="btn btn-teal btn-sm"
-                    onClick={() => {
-                      const syms = liveScreenedItems.slice(0, 12).map((x) => x.symbol);
-                      handleSyncSymbolsBatch(syms, '选股器命中股池');
-                      setUniverseMode('screener');
-                      setSubTab('workspace');
-                    }}
-                  >
-                    <Download size={12} /> 一键同步前 {Math.min(12, liveScreenedItems.length)} 只并去回测
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))', gap: 8 }}>
-              <div>
-                <label className="field-label">最小成交额 (亿元)</label>
-                <input type="number" className="input mono" value={liveMinAmtYi} onChange={(e) => setLiveMinAmtYi(Number(e.target.value) || 0)} />
-              </div>
-              <div>
-                <label className="field-label">股价区间 (元)</label>
-                <div style={{ display: 'flex', gap: 4 }}>
-                  <input type="number" className="input mono" placeholder="最低" value={liveMinPrice} onChange={(e) => setLiveMinPrice(e.target.value)} />
-                  <input type="number" className="input mono" placeholder="最高" value={liveMaxPrice} onChange={(e) => setLiveMaxPrice(e.target.value)} />
-                </div>
-              </div>
-              <div>
-                <label className="field-label">今日涨跌幅 (%)</label>
-                <div style={{ display: 'flex', gap: 4 }}>
-                  <input type="number" className="input mono" placeholder="下限" value={liveMinPct} onChange={(e) => setLiveMinPct(e.target.value)} />
-                  <input type="number" className="input mono" placeholder="上限" value={liveMaxPct} onChange={(e) => setLiveMaxPct(e.target.value)} />
-                </div>
-              </div>
-              <div>
-                <label className="field-label">最小量比</label>
-                <input type="number" step="0.1" className="input mono" value={liveMinVolRatio} onChange={(e) => setLiveMinVolRatio(e.target.value)} />
-              </div>
-              <div>
-                <label className="field-label">排序维度</label>
-                <select className="input" value={liveSortBy} onChange={(e) => setLiveSortBy(e.target.value)}>
-                  <option value="f6">成交额从高到低</option>
-                  <option value="f3">今日涨幅从高到低</option>
-                  <option value="f62">主力资金净流入</option>
-                  <option value="f10">盘中量比放大</option>
-                  <option value="f8">换手率活跃度</option>
-                </select>
-              </div>
-              <div>
-                <label className="field-label">叠加量化策略 B/S 复筛</label>
-                <select className="input" value={liveStrategyId} onChange={(e) => setLiveStrategyId(e.target.value)}>
-                  <option value="">不叠加策略（仅基础因子）</option>
-                  {publishedStrategies.map((ps) => (
-                    <option key={ps.id} value={ps.id}>
-                      {ps.builtinPreset ? '★ ' : '⚡ '}
-                      {ps.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              {liveStrategyId && (
-                <div>
-                  <label className="field-label">策略信号条件</label>
-                  <select className="input" value={liveSignalFilter} onChange={(e) => setLiveSignalFilter(e.target.value as any)}>
-                    <option value="any">全部展示并标注最新信号</option>
-                    <option value="buy_recent">仅看近 5 日触发「策B」买入</option>
-                    <option value="in_position">仅看当前处于策略多头持仓态</option>
-                  </select>
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="panel" style={{ padding: 14 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-              <strong style={{ fontSize: 13.5 }}>
-                选股扫描结果 ({liveScreenedItems.length})
-              </strong>
-              {liveScanMeta && (
-                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                  已扫描全A前 {liveScanMeta.totalPoolScanned} 只活跃股 · 命中 {liveScanMeta.matchedCount} 只
-                </span>
-              )}
-            </div>
-            {liveScreenedItems.length === 0 ? (
-              <div style={{ padding: 28, textAlign: 'center', color: 'var(--text-muted)', fontSize: 12.5 }}>
-                点击上方「立即扫描全市场」即可实时筛选满足条件的 A 股，并可直接查看每个标的的策略「策B / 策S」触发状态。
-              </div>
-            ) : (
-              <div style={{ overflowX: 'auto' }}>
-                <table className="table" style={{ fontSize: 12 }}>
-                  <thead>
-                    <tr>
-                      <th>标的</th>
-                      <th>现价</th>
-                      <th>涨跌幅</th>
-                      <th>成交额</th>
-                      <th>量比 / 换手</th>
-                      <th>主力净流</th>
-                      <th>策略 B/S 信号</th>
-                      <th>操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {liveScreenedItems.map((it) => (
-                      <tr key={it.secid}>
-                        <td>
-                          <strong>{it.name}</strong>{' '}
-                          <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>{it.symbol}</span>
-                        </td>
-                        <td className="mono" style={{ fontWeight: 700 }}>¥{it.price}</td>
-                        <td className="mono" style={{ fontWeight: 800, color: (it.pct ?? 0) >= 0 ? 'var(--crimson)' : 'var(--emerald)' }}>
-                          {it.pct != null ? `${it.pct > 0 ? '+' : ''}${it.pct}%` : '-'}
-                        </td>
-                        <td className="mono">{it.amountYi}亿</td>
-                        <td className="mono">{it.volumeRatio}x / {it.turnoverPct}%</td>
-                        <td className="mono" style={{ color: (it.mainNetYi ?? 0) >= 0 ? 'var(--crimson)' : 'var(--emerald)' }}>
-                          {it.mainNetYi != null ? `${it.mainNetYi > 0 ? '+' : ''}${it.mainNetYi}亿` : '-'}
-                        </td>
-                        <td>
-                          {it.latestSignal ? (
-                            <span
-                              className="badge mono"
-                              style={{
-                                fontSize: 10.5,
-                                background: it.latestSignal.side === 'BUY' ? 'rgba(124,58,237,0.14)' : 'rgba(2,132,199,0.14)',
-                                color: it.latestSignal.side === 'BUY' ? '#7c3aed' : '#0284c7',
-                              }}
-                              title={`${it.latestSignal.date} @${it.latestSignal.price} ${it.latestSignal.reason}`}
-                            >
-                              {it.latestSignal.side === 'BUY' ? '策B' : '策S'} ·{' '}
-                              {it.latestSignal.barsAgo === 0 ? '今日' : `${it.latestSignal.barsAgo}日前`}
-                            </span>
-                          ) : (
-                            <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>{liveStrategyId ? '无信号' : '未选策略'}</span>
-                          )}
-                        </td>
-                        <td>
-                          <div style={{ display: 'flex', gap: 5 }}>
-                            {onOpenFullscreenStock && (
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-primary"
-                                style={{ padding: '2px 7px', fontSize: 11 }}
-                                onClick={() => {
-                                  if (liveStrategyId) {
-                                    try {
-                                      localStorage.setItem('srw_active_live_strategy_id_v1', liveStrategyId);
-                                    } catch {
-                                      // ignore
-                                    }
-                                    window.dispatchEvent(new Event('srw-published-strategies-changed'));
-                                  }
-                                  onOpenFullscreenStock(it.secid);
-                                }}
-                              >
-                                <Maximize2 size={11} /> 看图
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              style={{ padding: '2px 7px', fontSize: 11 }}
-                              onClick={async () => {
-                                try {
-                                  await api.addWatchlistItem(
-                                    {
-                                      secid: it.secid,
-                                      code: it.code,
-                                      secuCode: it.symbol,
-                                      name: it.name,
-                                      marketKind: 'CN',
-                                      currency: 'CNY',
-                                      group: '量化选股',
-                                    },
-                                    true
-                                  );
-                                  onToast(`已将 ${it.name} (${it.code}) 加入自选看板`);
-                                } catch (e: any) {
-                                  onToast(e.message || '加入自选失败');
-                                }
-                              }}
-                            >
-                              <Plus size={11} /> 自选
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ==================== SUB-TAB 2: 回测绩效报告 ==================== */}
-      {subTab === 'report' && (
-        <BacktestReportView run={activeRun} onOpenEntity={onOpenEntity} onToast={onToast} />
-      )}
-
-      {/* ==================== SUB-TAB 3: 历史回测对比 ==================== */}
-      {subTab === 'compare' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          {/* 多曲线叠加对比图 */}
-          {comparedRuns.length >= 2 && (() => {
-            const W = 920;
-            const H = 220;
-            const PAD_L = 54;
-            const PAD_R = 16;
-            const PAD_T = 16;
-            const PAD_B = 24;
-            const allNavs = comparedRuns.flatMap((r) => (r.equityCurve || []).map((p) => p.nav));
-            const minV = Math.min(...allNavs, 0.95) * 0.97;
-            const maxV = Math.max(...allNavs, 1.05) * 1.03;
-            const span = Math.max(0.01, maxV - minV);
-            const maxLen = Math.max(...comparedRuns.map((r) => r.equityCurve?.length || 1), 2);
-            const xOf = (i: number, len: number) => PAD_L + (len <= 1 ? 0 : (i / (len - 1)) * (W - PAD_L - PAD_R));
-            const yOf = (v: number) => PAD_T + ((maxV - v) / span) * (H - PAD_T - PAD_B);
-            return (
-              <div className="panel" style={{ padding: 14 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
-                  <div style={{ fontWeight: 700, fontSize: 14 }}>多策略归一化净值叠加对比 ({comparedRuns.length} 组)</div>
-                  <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', fontSize: 11.5 }}>
-                    {comparedRuns.map((r, idx) => (
-                      <span key={r.runId} style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                        <span style={{ width: 10, height: 3, background: COMPARE_COLORS[idx % COMPARE_COLORS.length], display: 'inline-block' }} />
-                        <b>[{r.meta.market}] {r.meta.strategyName}</b> ({r.metrics.totalReturnPct >= 0 ? '+' : ''}{r.metrics.totalReturnPct.toFixed(1)}%)
-                      </span>
-                    ))}
-                  </div>
-                </div>
-                <svg viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 215, display: 'block' }}>
-                  {[0, 0.25, 0.5, 0.75, 1].map((t) => {
-                    const val = minV + (1 - t) * span;
-                    const y = PAD_T + t * (H - PAD_T - PAD_B);
-                    return (
-                      <g key={t}>
-                        <line x1={PAD_L} y1={y} x2={W - PAD_R} y2={y} stroke="var(--border)" strokeDasharray="3 3" />
-                        <text x={PAD_L - 6} y={y + 3} textAnchor="end" fontSize="10" fill="var(--text-muted)" className="mono">{val.toFixed(2)}</text>
-                      </g>
-                    );
-                  })}
-                  {comparedRuns.map((r, idx) => {
-                    const pts = r.equityCurve || [];
-                    const d = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(i, pts.length).toFixed(1)},${yOf(p.nav).toFixed(1)}`).join(' ');
-                    return <path key={r.runId} d={d} fill="none" stroke={COMPARE_COLORS[idx % COMPARE_COLORS.length]} strokeWidth="2.1" />;
-                  })}
-                  <text x={W - PAD_R} y={H - 5} textAnchor="end" fontSize="10" fill="var(--text-muted)" className="mono">
-                    按各自交易进度归一化对齐 (最长 {maxLen} 根K线)
-                  </text>
-                </svg>
-
-                {/* 横向 KPI & 参数对比表 */}
-                <div style={{ overflowX: 'auto', marginTop: 10 }}>
-                  <table className="data-table" style={{ width: '100%', fontSize: 12 }}>
-                    <thead>
-                      <tr>
-                        <th>策略 / 市场</th>
-                        <th>标的池</th>
-                        <th style={{ textAlign: 'right' }}>累计收益</th>
-                        <th style={{ textAlign: 'right' }}>年化收益</th>
-                        <th style={{ textAlign: 'right' }}>超额 Alpha</th>
-                        <th style={{ textAlign: 'right' }}>最大回撤</th>
-                        <th style={{ textAlign: 'right' }}>夏普</th>
-                        <th style={{ textAlign: 'right' }}>胜率 / 盈亏比</th>
-                        <th style={{ textAlign: 'right' }}>成交笔数</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {comparedRuns.map((r, idx) => (
-                        <tr key={r.runId}>
-                          <td>
-                            <span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: COMPARE_COLORS[idx % COMPARE_COLORS.length], marginRight: 6 }} />
-                            <b>[{r.meta.market}] {r.meta.strategyName}</b>
-                          </td>
-                          <td className="mono" style={{ fontSize: 11 }}>{r.meta.symbols.join(', ')}</td>
-                          <td className="mono" style={{ textAlign: 'right', fontWeight: 700, color: r.metrics.totalReturnPct >= 0 ? 'var(--crimson)' : 'var(--emerald)' }}>
-                            {r.metrics.totalReturnPct >= 0 ? '+' : ''}{r.metrics.totalReturnPct.toFixed(2)}%
-                          </td>
-                          <td className="mono" style={{ textAlign: 'right' }}>{r.metrics.annualizedReturnPct.toFixed(2)}%</td>
-                          <td className="mono" style={{ textAlign: 'right' }}>{r.metrics.excessReturnPct >= 0 ? '+' : ''}{r.metrics.excessReturnPct.toFixed(2)}%</td>
-                          <td className="mono" style={{ textAlign: 'right', color: 'var(--emerald)' }}>-{Math.abs(r.metrics.maxDrawdownPct).toFixed(2)}%</td>
-                          <td className="mono" style={{ textAlign: 'right', fontWeight: 700 }}>{r.metrics.sharpeRatio.toFixed(2)}</td>
-                          <td className="mono" style={{ textAlign: 'right' }}>{r.metrics.winRatePct.toFixed(1)}% / {r.metrics.profitLossRatio.toFixed(2)}</td>
-                          <td className="mono" style={{ textAlign: 'right' }}>{r.metrics.tradeCount}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            );
-          })()}
-
-          {/* 历史回测归档清单 */}
-          <div className="panel" style={{ padding: 14 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-              <div>
-                <div style={{ fontWeight: 700, fontSize: 14 }}>历史回测归档记录 ({runs.length})</div>
-                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>勾选 2~4 条记录即可在上方叠加多曲线净值与 KPI 对比；点击「查看报告」可下钻 K 线 B/S 复盘</div>
-              </div>
-              {loadingCompare && <Loader2 size={14} className="spin" />}
-            </div>
-
-            {runs.length === 0 ? (
-              <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-muted)', fontSize: 12.5 }}>
-                暂无历史回测归档，请在「策略工作区」运行第一次回测。
-              </div>
-            ) : (
-              <div style={{ overflowX: 'auto' }}>
-                <table className="data-table" style={{ width: '100%', fontSize: 12 }}>
-                  <thead>
-                    <tr>
-                      <th style={{ width: 34 }}>对比</th>
-                      <th>时间 / RunID</th>
-                      <th>市场</th>
-                      <th>策略名称</th>
-                      <th>标的</th>
-                      <th style={{ textAlign: 'right' }}>累计收益</th>
-                      <th style={{ textAlign: 'right' }}>最大回撤</th>
-                      <th style={{ textAlign: 'right' }}>夏普</th>
-                      <th style={{ textAlign: 'right' }}>成交</th>
-                      <th>操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {runs.map((r) => {
-                      const checked = compareIds.includes(r.runId);
-                      return (
-                        <tr key={r.runId}>
-                          <td style={{ textAlign: 'center' }}>
-                            <input type="checkbox" checked={checked} onChange={() => toggleCompareId(r.runId)} />
-                          </td>
-                          <td className="mono" style={{ fontSize: 11 }}>{(r.createdAt || r.runId).slice(0, 19).replace('T', ' ')}</td>
-                          <td><span className="badge badge-navy mono">{r.meta?.market || 'CN'}</span></td>
-                          <td style={{ fontWeight: 600 }}>{r.meta?.strategyName || '-'}</td>
-                          <td className="mono" style={{ fontSize: 11 }}>{(r.meta?.symbols || []).slice(0, 3).join(', ')}</td>
-                          <td className="mono" style={{ textAlign: 'right', fontWeight: 700, color: (r.metrics?.totalReturnPct ?? 0) >= 0 ? 'var(--crimson)' : 'var(--emerald)' }}>
-                            {(r.metrics?.totalReturnPct ?? 0) >= 0 ? '+' : ''}{(r.metrics?.totalReturnPct ?? 0).toFixed(2)}%
-                          </td>
-                          <td className="mono" style={{ textAlign: 'right' }}>-{Math.abs(r.metrics?.maxDrawdownPct ?? 0).toFixed(2)}%</td>
-                          <td className="mono" style={{ textAlign: 'right' }}>{(r.metrics?.sharpeRatio ?? 0).toFixed(2)}</td>
-                          <td className="mono" style={{ textAlign: 'right' }}>{r.tradeCount}</td>
-                          <td>
-                            <div style={{ display: 'flex', gap: 5 }}>
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                onClick={async () => {
-                                  try {
-                                    const full = await api.getQuantRun(r.runId);
-                                    setActiveRun(full);
-                                    setSubTab('report');
-                                  } catch (err: any) {
-                                    onToast(`加载报告失败：${err.message || err}`);
-                                  }
-                                }}
-                              >
-                                查看报告
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-sm"
-                                onClick={async () => {
-                                  await api.deleteQuantRun(r.runId);
-                                  setRuns((prev) => prev.filter((x) => x.runId !== r.runId));
-                                  setCompareIds((prev) => prev.filter((x) => x !== r.runId));
-                                  onToast('已删除该回测归档');
-                                }}
-                                title="删除归档"
-                              >
-                                <Trash2 size={12} color="var(--crimson)" />
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ==================== SUB-TAB 4: 本地数据仓管理 ==================== */}
-      {subTab === 'data' && (
-        <QuantDataManagerPanel
+    <div className="scroll-page">
+      <div className="cockpit-canvas" style={{ minWidth: 0 }}>
+        <LabHeaderAndBanners
+          loadingInit={loadingInit}
           env={env}
           summary={summary}
-          activeSyncJob={syncJob}
-          watchlistSymbols={watchlistSymbols}
-          onSyncJobStarted={(jid) => setSyncJobId(jid)}
+          strategiesCount={strategies.length}
+          pitRunsCount={pitRuns.length}
+          publishedStrategiesCount={publishedStrategies.length}
+          subTab={subTab}
+          setSubTab={setSubTab}
+          activeRun={activeRun}
+          isActiveRunVisible={isActiveRunVisible}
+          isReplaying={isReplaying}
+          asOfDate={asOfDate}
+          holdoutBlocked={holdoutBlocked}
+          liveScreening={liveScreening}
+          launchingBt={launchingBt}
+          btJob={btJob}
+          btJobActive={btJobActive}
+          runningBtLabel={runningBtLabel}
+          syncJob={syncJob}
+          syncJobActive={isActiveJobStatus(syncJob?.status)}
+          setupJob={setupJob}
+          setupJobActive={setupJobActive}
+          showGuide={showGuide}
+          setShowGuide={setShowGuide}
+          customPythonDraft={customPythonDraft}
+          setCustomPythonDraft={setCustomPythonDraft}
+          sanitizeUiJobText={sanitizeUiJobText}
+          onRunLiveScreener={handleRunLiveScreener}
+          onRunBacktest={() => handleRunBacktest()}
           onCancelJob={handleCancelJob}
-          onDataDirSaved={(next) => setEnv(next)}
-          onRefresh={() => loadAllQuantState(false)}
-          onToast={onToast}
+          onRefresh={handleRefreshAll}
+          onStartSetup={handleStartSetup}
+          onSaveCustomPython={handleSaveCustomPython}
         />
-      )}
 
-      {/* 从方法论卡片库 AI 生成策略弹窗 */}
+        {subTab === 'workspace' && !isReplaying && (
+          <FamilyLedger
+            key={workspaceRoot}
+            family={family}
+            select={setFamily}
+            startFinal={() => handleRunBacktest(true)}
+            scopeMismatch={scopeMismatch}
+            canStartFinal={!scopeMismatch && !launchingBt && !!family && startDate >= family.holdoutStartDate && effectiveEndDate >= startDate}
+            runs={runs}
+            endDate={effectiveEndDate}
+            market={scopeMarket}
+            universe={scopeUniverse}
+          />
+        )}
+
+        {subTab === 'workspace' && (
+          <StrategyWorkspaceTab
+            workspaceRoot={workspaceRoot}
+            strategies={strategies}
+            selectedStrategyId={selectedStrategyId}
+            setSelectedStrategyId={setSelectedStrategyId}
+            strategyName={strategyName}
+            setStrategyName={setStrategyName}
+            strategyDesc={strategyDesc}
+            setStrategyDesc={setStrategyDesc}
+            strategyMode={strategyMode}
+            setStrategyMode={setStrategyMode}
+            strategyCode={strategyCode}
+            setStrategyCode={setStrategyCode}
+            setCardRefs={setCardRefs}
+            visualRule={visualRule}
+            setVisualRule={setVisualRule}
+            setCardModalOpen={setCardModalOpen}
+            market={market}
+            universeMode={universeMode}
+            setUniverseMode={setUniverseMode}
+            eventFullA={eventFullA}
+            setEventFullA={setEventFullA}
+            symbolsText={symbolsText}
+            setSymbolsText={setSymbolsText}
+            storedSymbolsForMarket={storedSymbolsForMarket}
+            screenerTopK={screenerTopK}
+            setScreenerTopK={setScreenerTopK}
+            screenerRebalDays={screenerRebalDays}
+            setScreenerRebalDays={setScreenerRebalDays}
+            screenerRankBy={screenerRankBy}
+            setScreenerRankBy={setScreenerRankBy}
+            screenerRequireMaBull={screenerRequireMaBull}
+            setScreenerRequireMaBull={setScreenerRequireMaBull}
+            screenerPureRotation={screenerPureRotation}
+            setScreenerPureRotation={setScreenerPureRotation}
+            screenerMinAmtWan={screenerMinAmtWan}
+            setScreenerMinAmtWan={setScreenerMinAmtWan}
+            startDate={startDate}
+            setStartDate={setStartDate}
+            effectiveEndDate={effectiveEndDate}
+            setEndDate={setEndDate}
+            initialCash={initialCash}
+            setInitialCash={setInitialCash}
+            benchmark={benchmark}
+            setBenchmark={setBenchmark}
+            matchMode={matchMode}
+            setMatchMode={setMatchMode}
+            freq={freq}
+            setFreq={setFreq}
+            adjust={adjust}
+            setAdjust={setAdjust}
+            maxPositionPct={maxPositionPct}
+            setMaxPositionPct={setMaxPositionPct}
+            maxTotalExposurePct={maxTotalExposurePct}
+            setMaxTotalExposurePct={setMaxTotalExposurePct}
+            maxSectorPct={maxSectorPct}
+            setMaxSectorPct={setMaxSectorPct}
+            maxDailyLossPct={maxDailyLossPct}
+            setMaxDailyLossPct={setMaxDailyLossPct}
+            rebalanceTolerancePct={rebalanceTolerancePct}
+            setRebalanceTolerancePct={setRebalanceTolerancePct}
+            stopLossPct={stopLossPct}
+            setStopLossPct={setStopLossPct}
+            takeProfitPct={takeProfitPct}
+            setTakeProfitPct={setTakeProfitPct}
+            trailingAtrMult={trailingAtrMult}
+            setTrailingAtrMult={setTrailingAtrMult}
+            enableCard174Guard={enableCard174Guard}
+            setEnableCard174Guard={setEnableCard174Guard}
+            enableSentimentCap={enableSentimentCap}
+            setEnableSentimentCap={setEnableSentimentCap}
+            publishingLive={publishingLive}
+            savingStrategy={savingStrategy}
+            pfTemplates={pfTemplates}
+            pfFactors={pfFactors}
+            factorMetaMap={factorMetaMap}
+            activePfTemplateId={activePfTemplateId}
+            panelQuant={panelQuant}
+            setPanelQuant={setPanelQuant}
+            factorToAdd={factorToAdd}
+            setFactorToAdd={setFactorToAdd}
+            universeStatsMap={universeStatsMap}
+            isReplaying={isReplaying}
+            asOfDate={asOfDate}
+            normalizedReplayCutoff={normalizedReplayCutoff}
+            holdoutBlocked={holdoutBlocked}
+            family={family}
+            familySpec={familySpec}
+            env={env}
+            icLoading={icLoading}
+            icResult={icResult}
+            setIcResult={setIcResult}
+            icForwardDays={icForwardDays}
+            setIcForwardDays={setIcForwardDays}
+            wfTrainDays={wfTrainDays}
+            setWfTrainDays={setWfTrainDays}
+            wfTestDays={wfTestDays}
+            setWfTestDays={setWfTestDays}
+            wfStepDays={wfStepDays}
+            setWfStepDays={setWfStepDays}
+            wfObjective={wfObjective}
+            setWfObjective={setWfObjective}
+            wfMinTrades={wfMinTrades}
+            setWfMinTrades={setWfMinTrades}
+            wfEnableCheckpoint={wfEnableCheckpoint}
+            setWfEnableCheckpoint={setWfEnableCheckpoint}
+            wfTarget={wfTarget}
+            wfPolling={wfPolling}
+            launchingWf={launchingWf}
+            wfStatus={wfStatus}
+            wfJob={wfJob}
+            wfResult={wfResult}
+            setWfResult={setWfResult}
+            launchingBt={launchingBt}
+            btJob={btJob}
+            btJobId={btJobId}
+            btJobActive={btJobActive}
+            btPollNotice={btPollNotice}
+            runningBtLabel={runningBtLabel}
+            setSubTab={setSubTab}
+            sanitizeUiJobText={sanitizeUiJobText}
+            onSelectStrategy={handleSelectStrategy}
+            onDeleteStrategy={handleDeleteStrategy}
+            onMarketSwitch={handleMarketSwitch}
+            onSyncSymbolsBatch={handleSyncSymbolsBatch}
+            onImportWatchlistForMarket={handleImportWatchlistForMarket}
+            onPublishCurrentStrategyToLive={handlePublishCurrentStrategyToLive}
+            onSaveStrategy={handleSaveStrategy}
+            onCancelJob={handleCancelJob}
+            onLoadPrivateFundTemplate={loadPrivateFundTemplate}
+            onRunFactorIc={handleRunFactorIc}
+            onRunWalkForward={handleRunWalkForward}
+            onRunBacktest={() => handleRunBacktest()}
+            buildPanelPayload={buildPanelQuantPayload}
+            onToast={onToast}
+          />
+        )}
+
+        {subTab === 'screener' && (
+          <ScreenerTab
+            workspaceRoot={workspaceRoot}
+            isReplaying={isReplaying}
+            isReplayingRef={isReplayingRef}
+            asOfDate={asOfDate}
+            asOfDateRef={asOfDateRef}
+            normalizedReplayCutoff={normalizedReplayCutoff}
+            researchInstaller={researchInstaller}
+            defaultCnLivePages={defaultCnLivePages}
+            scrMarket={scrMarket}
+            setScrMarket={setScrMarket}
+            scrSourceMode={scrSourceMode}
+            setScrSourceMode={setScrSourceMode}
+            effectiveScrSourceMode={effectiveScrSourceMode}
+            scrUniverseId={scrUniverseId}
+            setScrUniverseId={setScrUniverseId}
+            scrFactorWeights={scrFactorWeights}
+            setScrFactorWeights={setScrFactorWeights}
+            scrFactorToAdd={scrFactorToAdd}
+            setScrFactorToAdd={setScrFactorToAdd}
+            scrNeutralizeIndustry={scrNeutralizeIndustry}
+            setScrNeutralizeIndustry={setScrNeutralizeIndustry}
+            scrNeutralizeSize={scrNeutralizeSize}
+            setScrNeutralizeSize={setScrNeutralizeSize}
+            scrMaxPe={scrMaxPe}
+            setScrMaxPe={setScrMaxPe}
+            scrMaxPb={scrMaxPb}
+            setScrMaxPb={setScrMaxPb}
+            scrMinRoe={scrMinRoe}
+            setScrMinRoe={setScrMinRoe}
+            scrMinRevYoy={scrMinRevYoy}
+            setScrMinRevYoy={setScrMinRevYoy}
+            scrIndustry={scrIndustry}
+            setScrIndustry={setScrIndustry}
+            scrRequireMaBull={scrRequireMaBull}
+            setScrRequireMaBull={setScrRequireMaBull}
+            scrExcludeSt={scrExcludeSt}
+            setScrExcludeSt={setScrExcludeSt}
+            scrMinListDays={scrMinListDays}
+            setScrMinListDays={setScrMinListDays}
+            scrMinAmtWan={scrMinAmtWan}
+            setScrMinAmtWan={setScrMinAmtWan}
+            liveMinPrice={liveMinPrice}
+            setLiveMinPrice={setLiveMinPrice}
+            liveMaxPrice={liveMaxPrice}
+            setLiveMaxPrice={setLiveMaxPrice}
+            liveMinPct={liveMinPct}
+            setLiveMinPct={setLiveMinPct}
+            liveMaxPct={liveMaxPct}
+            setLiveMaxPct={setLiveMaxPct}
+            liveMinVolRatio={liveMinVolRatio}
+            setLiveMinVolRatio={setLiveMinVolRatio}
+            liveSortBy={liveSortBy}
+            setLiveSortBy={setLiveSortBy}
+            liveStrategyId={liveStrategyId}
+            setLiveStrategyId={setLiveStrategyId}
+            liveSignalFilter={liveSignalFilter}
+            setLiveSignalFilter={setLiveSignalFilter}
+            liveMaxPages={liveMaxPages}
+            setLiveMaxPages={setLiveMaxPages}
+            liveScreening={liveScreening}
+            setLiveScreening={setLiveScreening}
+            safeLiveScanMeta={safeLiveScanMeta}
+            setLiveScanMeta={setLiveScanMeta}
+            liveScreenedItems={liveScreenedItems}
+            publishedStrategies={publishedStrategies}
+            pfFactors={pfFactors}
+            factorMetaMap={factorMetaMap}
+            canComputeScreenerForwardReturns={canComputeScreenerForwardReturns}
+            showForwardReturnsEffective={showForwardReturnsEffective}
+            setShowScreenerForwardReturns={setShowScreenerForwardReturns}
+            loadingForwardReturns={loadingForwardReturns}
+            forwardReturnMap={forwardReturnMap}
+            screenReqIdRef={screenReqIdRef}
+            buildScreenerSharedSpec={() => buildScreenerSpec().shared}
+            sanitizeUiJobText={sanitizeUiJobText}
+            onRunLiveScreener={handleRunLiveScreener}
+            onTransferScreenerRulesToPanelBacktest={handleTransferScreenerRulesToPanelBacktest}
+            onOpenFullscreenStock={onOpenFullscreenStock}
+            onStartFundamentalsSync={handleStartFundamentalsSync}
+            onToast={onToast}
+          />
+        )}
+
+        {subTab === 'report' &&
+          (isReplaying && activeRun && !isRunAtOrBeforeCutoff(activeRun) ? (
+            <section className="cockpit-sheet" style={{ padding: 16 }}>
+              <ReplayMuteNotice moduleName={t('历史回测归档', 'Historical Backtest Archive')} />
+            </section>
+          ) : (
+            <BacktestReportView
+              run={activeRun}
+              onPromotedRun={async (id) => {
+                const root = workspaceRootRef.current;
+                try {
+                  const [report, list] = await Promise.all([api.getQuantRun(id), api.listQuantRuns()]);
+                  if (root !== workspaceRootRef.current || isReplayingRef.current) return;
+                  setRuns(list.runs);
+                  setActiveRun(report);
+                  setSubTab('report');
+                } catch (err) {
+                  onToast(String(err));
+                }
+              }}
+              onOpenEntity={onOpenEntity}
+              onToast={onToast}
+            />
+          ))}
+
+        {subTab === 'compare' && (
+          <CompareRunsTab
+            comparedRuns={comparedRuns}
+            pitRuns={pitRuns}
+            visibleCompareIds={visibleCompareIds}
+            loadingCompare={loadingCompare}
+            isReplaying={isReplaying}
+            onToggleCompareId={toggleCompareId}
+            onInspectRun={handleInspectRun}
+            onDeleteRun={handleDeleteRun}
+          />
+        )}
+
+        {subTab === 'sweep' && (
+          <ParamSweepPanel
+            basePayloadBuilder={() => buildPanelQuantPayload(familySpec)}
+            envAvailable={Boolean(env?.available)}
+            isReplaying={isReplaying}
+            onApplyAndRunCombo={handleApplySweepCombo}
+            onToast={onToast}
+          />
+        )}
+
+        {subTab === 'data' && (
+          <DataWarehouseTab
+            isReplaying={isReplaying}
+            env={env}
+            summary={summary}
+            syncJob={syncJob}
+            watchlistSymbols={watchlistSymbols}
+            onSyncJobStarted={(jid) => setSyncJobId(jid)}
+            onCancelJob={handleCancelJob}
+            onDataDirSaved={(next) => setEnv(next)}
+            onRefresh={handleRefreshAll}
+            onToast={onToast}
+          />
+        )}
+      </div>
+
       <CardToStrategyModal
         open={cardModalOpen}
         cards={workspace.methodology.cards}

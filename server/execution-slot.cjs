@@ -12,7 +12,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { execFile } = require('node:child_process');
 const { stateFile } = require('./app-paths.cjs');
 const { atomicWriteFileSync } = require('./lru-cache.cjs');
 const { encryptSecret, decryptSecret } = require('./secret-vault.cjs');
@@ -165,6 +165,244 @@ function calculateAShareTradePlan(input = {}) {
   };
 }
 
+function createMulberry32(seed) {
+  let a = (Number(seed) || 19) >>> 0;
+  return function nextRandom() {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function percentileSorted(sortedArr, p) {
+  if (!sortedArr.length) return null;
+  const idx = Math.min(sortedArr.length - 1, Math.max(0, Math.floor((sortedArr.length - 1) * p)));
+  return sortedArr[idx];
+}
+
+function normalizeCnSecidForBootstrap(rawCode) {
+  const s = String(rawCode || '').trim().toUpperCase();
+  if (!s) return '';
+  if (/^[01]\.\d{6}$/.test(s)) return s;
+  const digits = s.replace(/[^\d]/g, '');
+  if (digits.length === 6) {
+    const isSh = digits.startsWith('6') || digits.startsWith('5') || digits.startsWith('9');
+    return `${isSh ? '1' : '0'}.${digits}`;
+  }
+  return '';
+}
+
+/**
+ * 开仓前纯标准库 Bootstrap 路径概率体检（A 股 T+1 + 保守先止损 + 跳空穿损按开盘成交 + 双边佣金与印花税）
+ */
+function simulateTradePlanBootstrap(bars, plan, opts = {}) {
+  const list = Array.isArray(bars) ? bars : [];
+  const lookbackBars = Math.max(25, Math.min(240, Number(opts.lookbackBars || 90)));
+  const horizonDays = Math.max(2, Math.min(60, Number(opts.horizonDays || 10)));
+  const paths = Math.max(200, Math.min(10000, Number(opts.paths || 3000)));
+  const seed = Number.isFinite(Number(opts.seed)) ? Number(opts.seed) : 19;
+  const tPlusOne = opts.tPlusOne !== false;
+  const slippageRate = Math.max(0, Number(opts.slippageBps ?? 5)) / 10000;
+  const commissionRate = Math.max(0, Number(opts.commissionRate ?? 0.00025));
+  const sellStampDuty = Math.max(0, Number(opts.sellStampDuty ?? 0.0005));
+
+  const cleaned = list
+    .map((b) => ({
+      date: String(b?.date || b?.trade_date || ''),
+      open: Number(b?.open),
+      high: Number(b?.high),
+      low: Number(b?.low),
+      close: Number(b?.close),
+    }))
+    .filter((b) => [b.open, b.high, b.low, b.close].every((v) => Number.isFinite(v) && v > 0));
+
+  const recent = cleaned.slice(-(lookbackBars + 1));
+  const pool = [];
+  for (let i = 1; i < recent.length; i += 1) {
+    const pc = recent[i - 1].close;
+    const cur = recent[i];
+    if (pc > 0) {
+      pool.push([cur.open / pc, cur.high / pc, cur.low / pc, cur.close / pc]);
+    }
+  }
+  if (pool.length < 20) {
+    throw new Error(`历史有效 K 线不足 20 根（当前 ${pool.length} 根），无法执行 Bootstrap 路径体检`);
+  }
+
+  const entryPrice = Number(plan.entryPrice);
+  const stopLossPrice = Number(plan.stopLossPrice);
+  const targetPrice = plan.targetPrice != null && Number(plan.targetPrice) > entryPrice ? Number(plan.targetPrice) : null;
+  const shares = Math.max(100, Number(plan.suggestedShares || 100));
+  const riskPerShare = Math.max(1e-6, entryPrice - stopLossPrice);
+  const nominalRisk = shares * riskPerShare;
+  const buyFill = entryPrice * (1 + slippageRate);
+  const buyNotional = buyFill * shares;
+  const buyFee = Math.max(5, buyNotional * commissionRate);
+
+  const rand = createMulberry32(seed);
+  let targetHits = 0;
+  let stopHits = 0;
+  let neitherHits = 0;
+  let gapThroughStopHits = 0;
+  let positiveCount = 0;
+  const rValues = new Array(paths);
+  const endPrices = new Array(paths);
+
+  for (let p = 0; p < paths; p += 1) {
+    let prevClose = entryPrice;
+    let exitPrice = null;
+    let outcome = 'neither';
+
+    for (let day = 0; day < horizonDays; day += 1) {
+      const [ro, rh, rl, rc] = pool[Math.floor(rand() * pool.length)];
+      const barO = prevClose * ro;
+      const barH = Math.max(barO, prevClose * rh);
+      const barL = Math.min(barO, prevClose * rl);
+      const barC = prevClose * rc;
+      const canSell = !tPlusOne || day >= 1;
+
+      if (canSell) {
+        // Conservative ordering: gap-through stop -> intraday stop -> gap-above target -> intraday target
+        if (barO <= stopLossPrice) {
+          exitPrice = barO * (1 - slippageRate);
+          outcome = 'stop';
+          gapThroughStopHits += 1;
+          break;
+        }
+        if (barL <= stopLossPrice) {
+          exitPrice = stopLossPrice * (1 - slippageRate);
+          outcome = 'stop';
+          break;
+        }
+        if (targetPrice != null) {
+          if (barO >= targetPrice) {
+            exitPrice = barO * (1 - slippageRate);
+            outcome = 'target';
+            break;
+          }
+          if (barH >= targetPrice) {
+            exitPrice = targetPrice * (1 - slippageRate);
+            outcome = 'target';
+            break;
+          }
+        }
+      }
+      prevClose = barC;
+    }
+
+    if (exitPrice === null) {
+      exitPrice = prevClose * (1 - slippageRate);
+      neitherHits += 1;
+    } else if (outcome === 'target') {
+      targetHits += 1;
+    } else {
+      stopHits += 1;
+    }
+
+    const sellNotional = exitPrice * shares;
+    const sellFee = Math.max(5, sellNotional * commissionRate) + sellNotional * sellStampDuty;
+    const netPnl = sellNotional - buyNotional - buyFee - sellFee;
+    if (netPnl > 0) positiveCount += 1;
+    rValues[p] = netPnl / nominalRisk;
+    endPrices[p] = exitPrice;
+  }
+
+  rValues.sort((a, b) => a - b);
+  endPrices.sort((a, b) => a - b);
+
+  const avgR = rValues.reduce((s, v) => s + v, 0) / paths;
+  const medianR = percentileSorted(rValues, 0.5);
+  const pTargetPct = round2((targetHits / paths) * 100);
+  const pStopPct = round2((stopHits / paths) * 100);
+  const pNeitherPct = round2((neitherHits / paths) * 100);
+  const pPositivePct = round2((positiveCount / paths) * 100);
+  const gapThroughStopRatePct = round2((gapThroughStopHits / paths) * 100);
+  const resolvedCount = targetHits + stopHits;
+  const conditionalWinRatePct = resolvedCount > 0 && targetPrice != null ? round2((targetHits / resolvedCount) * 100) : null;
+  const rr = targetPrice != null ? (targetPrice - entryPrice) / riskPerShare : null;
+  const breakevenWinRatePct = rr != null && rr > 0 ? round2((1 / (1 + rr)) * 100) : null;
+
+  const expectedR = round2(avgR);
+  let verdict = 'coin_flip';
+  let verdictLabel = '期望接近硬币抛掷';
+  let verdictDetail = `扣除佣金、印花税与滑点后 ${horizonDays} 日净期望 ${expectedR >= 0 ? '+' : ''}${expectedR}R，赔率优势不明显，需额外结合主线强度与买点结构择时。`;
+  if (expectedR >= 0.15) {
+    verdict = 'favorable';
+    verdictLabel = '历史分布占优';
+    verdictDetail = `按近 ${pool.length} 个交易日波动分布重采样，${horizonDays} 日净期望 +${expectedR}R（先触止盈 ${pTargetPct}% vs 先触止损 ${pStopPct}%），赔率结构相对有利。`;
+  } else if (expectedR < -0.1) {
+    verdict = 'unfavorable';
+    verdictLabel = '止损距离偏紧或赔率偏弱';
+    verdictDetail = `按近 ${pool.length} 日波动重采样，${horizonDays} 日净期望 ${expectedR}R（先触止损 ${pStopPct}%，跳空穿损 ${gapThroughStopRatePct}%），建议复核止损位是否落在日常噪音区间内。`;
+  }
+
+  return {
+    ok: true,
+    paths,
+    seed,
+    horizonDays,
+    tPlusOne,
+    sampleBarsCount: pool.length,
+    sampleDateRange: [recent[0].date, recent[recent.length - 1].date],
+    pTargetPct,
+    pStopPct,
+    pNeitherPct,
+    pPositivePct,
+    gapThroughStopRatePct,
+    expectedR,
+    medianR: round2(medianR),
+    breakevenWinRatePct,
+    conditionalWinRatePct,
+    p05EndPrice: round2(percentileSorted(endPrices, 0.05)),
+    medianEndPrice: round2(percentileSorted(endPrices, 0.5)),
+    p95EndPrice: round2(percentileSorted(endPrices, 0.95)),
+    verdict,
+    verdictLabel,
+    verdictDetail,
+    note: '口径说明：基于该标的历史日 K 相对收益率自助重采样（独立日波动，不预测突发公告/财报事件），严格执行 A 股 T+1、先止损后止盈与跳空按开盘成交。',
+  };
+}
+
+async function runTradePlanBootstrapCheck(input = {}, deps = {}) {
+  const plan = calculateAShareTradePlan(input);
+  let bars = Array.isArray(input.bars) ? input.bars : null;
+  let dataSource = bars ? 'inline_bars' : '';
+
+  if (!bars) {
+    const secid = normalizeCnSecidForBootstrap(input.secid || plan.code);
+    if (!secid) {
+      throw new Error('请填写有效的 6 位 A 股代码（如 600519 或 000001.SZ）以拉取历史 K 线进行路径体检');
+    }
+    const fetchKlines =
+      typeof deps.fetchDailyKlinesRobust === 'function'
+        ? deps.fetchDailyKlinesRobust
+        : require('./watchlist-service.cjs').fetchDailyKlinesRobust;
+    const lookback = Math.max(40, Math.min(240, Number(input.lookbackBars || 90))) + 15;
+    const klineRes = await fetchKlines(secid, lookback);
+    bars = Array.isArray(klineRes) ? klineRes : Array.isArray(klineRes?.bars) ? klineRes.bars : Array.isArray(klineRes?.klines) ? klineRes.klines : [];
+    dataSource = klineRes?.source || 'watchlist_daily';
+  }
+
+  const bootstrap = simulateTradePlanBootstrap(bars, plan, {
+    horizonDays: input.horizonDays,
+    paths: input.paths,
+    seed: input.seed,
+    lookbackBars: input.lookbackBars,
+    slippageBps: input.slippageBps,
+    commissionRate: input.commissionRate,
+    tPlusOne: input.tPlusOne,
+  });
+
+  return {
+    ok: true,
+    dataSource,
+    plan,
+    bootstrap,
+  };
+}
+
 function createDefaultSlotConfig() {
   return {
     version: 1,
@@ -293,7 +531,24 @@ function saveExecutionSlotConfig(patch = {}) {
   return getSafeExecutionSlotState();
 }
 
-function probeMiniQmtSlot(draft = {}) {
+function probeXtquantModuleAsync(pythonExe) {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        pythonExe,
+        ['-B', '-c', 'import importlib.util; print("OK" if importlib.util.find_spec("xtquant") else "NO")'],
+        { encoding: 'utf8', timeout: 4000, windowsHide: true },
+        (err, stdout) => {
+          resolve(!err && String(stdout || '').trim() === 'OK');
+        }
+      );
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+async function probeMiniQmtSlot(draft = {}) {
   const cur = loadRawSlotConfig();
   const mq = draft && typeof draft.miniqmt === 'object' ? draft.miniqmt : draft || {};
   const enabled = typeof mq.enabled === 'boolean' ? mq.enabled : cur.miniqmt.enabled;
@@ -319,12 +574,7 @@ function probeMiniQmtSlot(draft = {}) {
     const py = resolvePythonExecutable();
     if (py && py.found) {
       pythonReady = true;
-      const r = spawnSync(py.executable, ['-c', 'import importlib.util; print("OK" if importlib.util.find_spec("xtquant") else "NO")'], {
-        encoding: 'utf8',
-        timeout: 4000,
-        windowsHide: true,
-      });
-      xtquantInstalled = r.status === 0 && String(r.stdout || '').trim() === 'OK';
+      xtquantInstalled = await probeXtquantModuleAsync(py.executable);
     }
   } catch {
     xtquantInstalled = false;
@@ -352,6 +602,8 @@ module.exports = {
   SLOT_CONFIG_PATH,
   inferAShareBoard,
   calculateAShareTradePlan,
+  simulateTradePlanBootstrap,
+  runTradePlanBootstrapCheck,
   getSafeExecutionSlotState,
   saveExecutionSlotConfig,
   probeMiniQmtSlot,

@@ -1,17 +1,20 @@
 {
-  "productName": "TradeResearchOS (Open-Source)",
-  "appVersion": "2.0.0",
+  "productName": "TradeResearchOS",
+  "appVersion": "2.1.0",
+  "sourceRevision": "05cd324a9a6092106d5f68f2b00aed3256101fe5",
   "edition": "open_source",
-  "editionLabel": "开源社区版 (Open Source)",
+  "editionLabel": "开源投研精简版 (Apache-2.0)",
+  "distribution": "oss_research_lite",
   "license": "Apache-2.0",
-  "buildDate": "2026-11-25",
-  "enforcementMode": "open_source",
+  "buildDate": "2026-12-14",
+  "enforcementMode": "permissive",
   "features": {
     "crypto": false,
     "liveCryptoExecution": false,
     "allowCommunityScrapers": false,
     "showDisclaimerBanner": true,
-    "lockBrandDisclaimer": false
+    "lockBrandDisclaimer": false,
+    "shortTermMode": false
   },
-  "builtAt": "2026-11-25T09:40:26.921Z"
+  "builtAt": "2026-12-14T16:40:21.139Z"
 }

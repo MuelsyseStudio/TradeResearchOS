@@ -364,116 +364,132 @@ async function stopChild(child) {
     assert.equal(addDup.alreadyExists, true);
     assert.equal(addDup.items.length, 2, '重复添加同一 secid 必须幂等不产生重复项');
 
-    // 13. 切换至空白工作空间后，自选列表必须与原空间隔离为空；切回原空间后原自选完好无损
+    // 13. 多工作空间隔离回归（Open-Core 开源版门控 402；完整版测试真实空间切换与双标签防误覆盖）
+    const appProf = await (await fetch(`${base}/api/app/profile`)).json();
+    const isOpenCoreOss = appProf?.edition === 'open_source';
     const createBlankRes = await fetch(`${base}/api/app/workspace/create`, {
       method: 'POST',
       headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
       body: JSON.stringify({ name: 'isolated-blank-ws', template: 'blank' }),
     });
-    assert.equal(createBlankRes.status, 200, '创建空白子工作空间必须成功');
-    const blankWl = await (await fetch(`${base}/api/watchlist`)).json();
-    assert.deepEqual(blankWl.items, [], '切换到新建空白工作空间后，自选列表必须为空，不得沿用上一空间自选');
-    assert.equal(blankWl.configured, false);
+    if (isOpenCoreOss) {
+      assert.equal(createBlankRes.status, 402, 'Open-Core 开源版创建多工作空间必须返回 402 UPGRADE_REQUIRED');
+      const deniedJson = await createBlankRes.json();
+      assert.equal(deniedJson.code, 'UPGRADE_REQUIRED');
+      const swDenied = await fetch(`${base}/api/app/workspace/switch`, {
+        method: 'POST',
+        headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
+        body: JSON.stringify({ targetDir: tmpDir }),
+      });
+      assert.equal(swDenied.status, 402, 'Open-Core 开源版切换多工作空间必须返回 402 UPGRADE_REQUIRED');
+      const apiTsSrc = fs.readFileSync(path.join(APP_ROOT, 'src', 'api.ts'), 'utf8');
+      assert.equal(apiTsSrc.includes("'X-SRW-Workspace'"), false, 'src/api.ts 不得再将原始中文工作空间路径放入 HTTP 请求头');
+    } else {
+      assert.equal(createBlankRes.status, 200, '创建空白子工作空间必须成功');
+      const blankWl = await (await fetch(`${base}/api/watchlist`)).json();
+      assert.deepEqual(blankWl.items, [], '切换到新建空白工作空间后，自选列表必须为空，不得沿用上一空间自选');
+      assert.equal(blankWl.configured, false);
 
-    // 切回默认空间，原自选应完整保留
-    const switchBackRes = await fetch(`${base}/api/app/workspace/switch`, {
-      method: 'POST',
-      headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
-      body: JSON.stringify({ targetDir: tmpDir }),
-    });
-    assert.equal(switchBackRes.status, 200);
-    const origWl = await (await fetch(`${base}/api/watchlist`)).json();
-    assert.equal((origWl.items || []).length, 2, '切回原工作空间后，原有自选列表必须完整保留');
+      // 切回默认空间，原自选应完整保留
+      const switchBackRes = await fetch(`${base}/api/app/workspace/switch`, {
+        method: 'POST',
+        headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
+        body: JSON.stringify({ targetDir: tmpDir }),
+      });
+      assert.equal(switchBackRes.status, 200);
+      const origWl = await (await fetch(`${base}/api/watchlist`)).json();
+      assert.equal((origWl.items || []).length, 2, '切回原工作空间后，原有自选列表必须完整保留');
 
-    // 13b. 双标签页跨工作空间防误覆盖回归：旧窗口持有的空间 A 自选试图在空间 B 激活时删除覆盖 -> 必须返回 409 且 B 自选完好
-    const origWorkspaceRoot = origWl.workspaceRoot;
-    assert.ok(origWorkspaceRoot, 'GET /api/watchlist 必须返回 workspaceRoot');
-    const switchToBlankAgain = await fetch(`${base}/api/app/workspace/switch`, {
-      method: 'POST',
-      headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
-      body: JSON.stringify({ targetDir: path.join(tmpDir, 'workspaces', 'isolated-blank-ws') }),
-    });
-    assert.equal(switchToBlankAgain.status, 200);
-    const blankRoot = (await (await fetch(`${base}/api/watchlist`)).json()).workspaceRoot;
-    assert.notEqual(blankRoot.toLowerCase(), origWorkspaceRoot.toLowerCase());
-    // 在新空间 B 中添加一只股票 0.000001
-    const addToB = await fetch(`${base}/api/watchlist/add`, {
-      method: 'POST',
-      headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
-      body: JSON.stringify({
-        workspaceRoot: blankRoot,
-        item: { secid: '0.000001', code: '000001', name: '平安银行', marketKind: 'CN' },
-      }),
-    });
-    assert.equal(addToB.status, 200);
-    // 模拟未刷新的旧标签页 A 试图在删除自选后用 A 的剩余列表覆盖写入 -> 携带 workspaceRoot=A 必须被 409 拒绝
-    const staleTabOverwrite = await fetch(`${base}/api/watchlist`, {
-      method: 'POST',
-      headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
-      body: JSON.stringify({
-        workspaceRoot: origWorkspaceRoot,
-        items: [{ secid: '1.600519', code: '600519', name: '贵州茅台', marketKind: 'CN' }],
-      }),
-    });
-    assert.equal(staleTabOverwrite.status, 409, '过期工作空间标签页的整表自选写操作必须返回 409 WORKSPACE_MISMATCH');
-    const staleBody = await staleTabOverwrite.json();
-    assert.equal(staleBody.code, 'WORKSPACE_MISMATCH');
-    // 确认空间 B 的自选列表完好无损（仍只有 0.000001，未被旧标签页 A 的列表覆盖）
-    const bAfterStale = await (await fetch(`${base}/api/watchlist`)).json();
-    assert.deepEqual(
-      (bAfterStale.items || []).map((x) => x.secid),
-      ['0.000001'],
-      '空间 B 自选列表绝不可被旧标签页 A 误覆盖'
-    );
-    // 切回默认空间
-    await fetch(`${base}/api/app/workspace/switch`, {
-      method: 'POST',
-      headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
-      body: JSON.stringify({ targetDir: tmpDir }),
-    });
+      // 13b. 双标签页跨工作空间防误覆盖回归：旧窗口持有的空间 A 自选试图在空间 B 激活时删除覆盖 -> 必须返回 409 且 B 自选完好
+      const origWorkspaceRoot = origWl.workspaceRoot;
+      assert.ok(origWorkspaceRoot, 'GET /api/watchlist 必须返回 workspaceRoot');
+      const switchToBlankAgain = await fetch(`${base}/api/app/workspace/switch`, {
+        method: 'POST',
+        headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
+        body: JSON.stringify({ targetDir: path.join(tmpDir, 'workspaces', 'isolated-blank-ws') }),
+      });
+      assert.equal(switchToBlankAgain.status, 200);
+      const blankRoot = (await (await fetch(`${base}/api/watchlist`)).json()).workspaceRoot;
+      assert.notEqual(blankRoot.toLowerCase(), origWorkspaceRoot.toLowerCase());
+      // 在新空间 B 中添加一只股票 0.000001
+      const addToB = await fetch(`${base}/api/watchlist/add`, {
+        method: 'POST',
+        headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
+        body: JSON.stringify({
+          workspaceRoot: blankRoot,
+          item: { secid: '0.000001', code: '000001', name: '平安银行', marketKind: 'CN' },
+        }),
+      });
+      assert.equal(addToB.status, 200);
+      // 模拟未刷新的旧标签页 A 试图在删除自选后用 A 的剩余列表覆盖写入 -> 携带 workspaceRoot=A 必须被 409 拒绝
+      const staleTabOverwrite = await fetch(`${base}/api/watchlist`, {
+        method: 'POST',
+        headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
+        body: JSON.stringify({
+          workspaceRoot: origWorkspaceRoot,
+          items: [{ secid: '1.600519', code: '600519', name: '贵州茅台', marketKind: 'CN' }],
+        }),
+      });
+      assert.equal(staleTabOverwrite.status, 409, '过期工作空间标签页的整表自选写操作必须返回 409 WORKSPACE_MISMATCH');
+      const staleBody = await staleTabOverwrite.json();
+      assert.equal(staleBody.code, 'WORKSPACE_MISMATCH');
+      // 确认空间 B 的自选列表完好无损（仍只有 0.000001，未被旧标签页 A 的列表覆盖）
+      const bAfterStale = await (await fetch(`${base}/api/watchlist`)).json();
+      assert.deepEqual(
+        (bAfterStale.items || []).map((x) => x.secid),
+        ['0.000001'],
+        '空间 B 自选列表绝不可被旧标签页 A 误覆盖'
+      );
+      // 切回默认空间
+      await fetch(`${base}/api/app/workspace/switch`, {
+        method: 'POST',
+        headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
+        body: JSON.stringify({ targetDir: tmpDir }),
+      });
 
-    // 13b. 中文路径工作空间下自选新增、删除、重置与 workspaceRoot 响应校验（无非法非 ASCII HTTP 头）
-    const cnDir = path.join(tmpDir, '中文投研空间_回归验证');
-    fs.mkdirSync(path.join(cnDir, '现行三库'), { recursive: true });
-    fs.writeFileSync(path.join(cnDir, '现行三库', '方法论卡片库.md'), '# 方法论卡片库\n', 'utf8');
-    fs.writeFileSync(path.join(cnDir, '现行三库', '行业前沿认知库.md'), '# 行业前沿认知库\n', 'utf8');
-    fs.writeFileSync(path.join(cnDir, '现行三库', '研判与复盘台账.md'), '# 研判与复盘台账\n', 'utf8');
-    const apiTsSrc = fs.readFileSync(path.join(APP_ROOT, 'src', 'api.ts'), 'utf8');
-    assert.equal(apiTsSrc.includes("'X-SRW-Workspace'"), false, 'src/api.ts 不得再将原始中文工作空间路径放入 HTTP 请求头');
-    const swCn = await fetch(`${base}/api/app/workspace/switch`, {
-      method: 'POST',
-      headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
-      body: JSON.stringify({ targetDir: cnDir }),
-    });
-    assert.equal(swCn.status, 200, '切换到中文路径工作空间应成功');
-    const cnAdd = await fetch(`${base}/api/watchlist/add`, {
-      method: 'POST',
-      headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
-      body: JSON.stringify({
-        workspaceRoot: cnDir,
-        item: { secid: '1.600519', code: '600519', name: '贵州茅台', marketKind: 'CN' },
-      }),
-    });
-    assert.equal(cnAdd.status, 200, '中文路径下 POST /api/watchlist/add 必须返回 200');
-    const cnAddData = await cnAdd.json();
-    assert.equal(path.resolve(cnAddData.workspaceRoot).toLowerCase(), path.resolve(cnDir).toLowerCase());
-    const cnDel = await fetch(`${base}/api/watchlist`, {
-      method: 'POST',
-      headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
-      body: JSON.stringify({ workspaceRoot: cnDir, items: [] }),
-    });
-    assert.equal(cnDel.status, 200, '中文路径下删除自选必须返回 200');
-    const cnReset = await fetch(`${base}/api/watchlist`, {
-      method: 'POST',
-      headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
-      body: JSON.stringify({ workspaceRoot: cnDir, reset: true, empty: true }),
-    });
-    assert.equal(cnReset.status, 200, '中文路径下重置自选必须返回 200');
-    await fetch(`${base}/api/app/workspace/switch`, {
-      method: 'POST',
-      headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
-      body: JSON.stringify({ targetDir: tmpDir }),
-    });
+      // 13b. 中文路径工作空间下自选新增、删除、重置与 workspaceRoot 响应校验（无非法非 ASCII HTTP 头）
+      const cnDir = path.join(tmpDir, '中文投研空间_回归验证');
+      fs.mkdirSync(path.join(cnDir, '现行三库'), { recursive: true });
+      fs.writeFileSync(path.join(cnDir, '现行三库', '方法论卡片库.md'), '# 方法论卡片库\n', 'utf8');
+      fs.writeFileSync(path.join(cnDir, '现行三库', '行业前沿认知库.md'), '# 行业前沿认知库\n', 'utf8');
+      fs.writeFileSync(path.join(cnDir, '现行三库', '研判与复盘台账.md'), '# 研判与复盘台账\n', 'utf8');
+      const apiTsSrc = fs.readFileSync(path.join(APP_ROOT, 'src', 'api.ts'), 'utf8');
+      assert.equal(apiTsSrc.includes("'X-SRW-Workspace'"), false, 'src/api.ts 不得再将原始中文工作空间路径放入 HTTP 请求头');
+      const swCn = await fetch(`${base}/api/app/workspace/switch`, {
+        method: 'POST',
+        headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
+        body: JSON.stringify({ targetDir: cnDir }),
+      });
+      assert.equal(swCn.status, 200, '切换到中文路径工作空间应成功');
+      const cnAdd = await fetch(`${base}/api/watchlist/add`, {
+        method: 'POST',
+        headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
+        body: JSON.stringify({
+          workspaceRoot: cnDir,
+          item: { secid: '1.600519', code: '600519', name: '贵州茅台', marketKind: 'CN' },
+        }),
+      });
+      assert.equal(cnAdd.status, 200, '中文路径下 POST /api/watchlist/add 必须返回 200');
+      const cnAddData = await cnAdd.json();
+      assert.equal(path.resolve(cnAddData.workspaceRoot).toLowerCase(), path.resolve(cnDir).toLowerCase());
+      const cnDel = await fetch(`${base}/api/watchlist`, {
+        method: 'POST',
+        headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
+        body: JSON.stringify({ workspaceRoot: cnDir, items: [] }),
+      });
+      assert.equal(cnDel.status, 200, '中文路径下删除自选必须返回 200');
+      const cnReset = await fetch(`${base}/api/watchlist`, {
+        method: 'POST',
+        headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
+        body: JSON.stringify({ workspaceRoot: cnDir, reset: true, empty: true }),
+      });
+      assert.equal(cnReset.status, 200, '中文路径下重置自选必须返回 200');
+      await fetch(`${base}/api/app/workspace/switch`, {
+        method: 'POST',
+        headers: { Origin: base, 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
+        body: JSON.stringify({ targetDir: tmpDir }),
+      });
+    }
 
     // 14. 桌宠制品与本地配置/对话写操作兼容性验证（桌面史莱姆团子.exe 必须内嵌 workbench 头且不含旧 desktop-pet）
     const petExePath = path.join(APP_ROOT, '桌面史莱姆团子.exe');

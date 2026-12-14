@@ -26,16 +26,16 @@ export const ComplianceDisclaimerBanner: React.FC<ComplianceDisclaimerBannerProp
     return (
       <div
         style={{
-          padding: compact ? '7px 11px' : '9px 13px',
-          borderRadius: 9,
+          padding: compact ? '7px 12px' : '9px 14px',
+          borderRadius: 'var(--radius-xs)',
           border: '1px solid var(--border)',
-          background: IS_COMMERCIAL_EDITION ? 'rgba(30, 58, 138, 0.06)' : 'var(--bg-subtle)',
+          background: IS_COMMERCIAL_EDITION ? 'var(--navy-soft)' : 'var(--bg-subtle)',
           display: 'flex',
           alignItems: 'flex-start',
           justifyContent: 'space-between',
           gap: 10,
-          fontSize: 11.5,
-          lineHeight: 1.55,
+          fontSize: 13,
+          lineHeight: 1.5,
           color: 'var(--text-secondary)',
         }}
       >
@@ -47,7 +47,7 @@ export const ComplianceDisclaimerBanner: React.FC<ComplianceDisclaimerBannerProp
             </strong>
             <span>{LOCAL_TOOL_DISCLAIMER}</span>
             {showExecutionBoundary && (
-              <div style={{ marginTop: 3, color: 'var(--text-muted)', fontSize: 11 }}>
+              <div style={{ marginTop: 3, color: 'var(--text-muted)', fontSize: 13 }}>
                 {EXECUTION_BOUNDARY_NOTICE}
               </div>
             )}
@@ -78,8 +78,8 @@ export const ComplianceDisclaimerBanner: React.FC<ComplianceDisclaimerBannerProp
           display: 'flex',
           flexDirection: 'column',
           gap: 6,
-          fontSize: 11.5,
-          lineHeight: 1.6,
+          fontSize: 13,
+          lineHeight: 1.55,
           color: 'var(--text-secondary)',
         }}
       >
@@ -101,17 +101,17 @@ export const ComplianceDisclaimerBanner: React.FC<ComplianceDisclaimerBannerProp
     <div
       style={{
         marginTop: 10,
-        padding: '8px 11px',
-        borderRadius: 7,
-        border: '1px dashed var(--border)',
+        padding: '9px 12px',
+        borderRadius: 'var(--radius-xs)',
+        border: '1px solid var(--border)',
         background: 'var(--bg-subtle)',
-        fontSize: 11,
+        fontSize: 13,
         lineHeight: 1.55,
         color: 'var(--text-muted)',
       }}
     >
       <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
-        <ShieldCheck size={13} style={{ marginTop: 2, flexShrink: 0, color: 'var(--navy)' }} />
+        <ShieldCheck size={14} style={{ marginTop: 3, flexShrink: 0, color: 'var(--navy)' }} />
         <div>
           <span>{LOCAL_TOOL_DISCLAIMER}</span>
           {showExecutionBoundary && <div style={{ marginTop: 3 }}>{EXECUTION_BOUNDARY_NOTICE}</div>}

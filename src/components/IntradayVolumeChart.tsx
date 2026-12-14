@@ -132,6 +132,7 @@ export const IntradayVolumeChart: React.FC<IntradayVolumeChartProps> = ({
         height: fillHeight ? '100%' : height,
         minHeight: fillHeight ? 110 : height,
         overflow: 'hidden',
+        ...(interactive ? { background: 'var(--bg)', borderRadius: 6 } : {}),
       }}
     >
       {interactive && activePoint && (

@@ -1,0 +1,521 @@
+/* ============================================================================
+   Neural Taxonomy Mesh & HLG-Inspired Citation Traceability Styles
+   4-theme safe (paper_light / tv_light / tv_dark / midnight_dark), zero AI-slop boxes
+   ============================================================================ */
+
+/* ---------- 1. Compact Sidebar Neural Mesh (Top-Left of MethodologyPage) ---------- */
+.neural-sidebar-box {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.neural-sidebar-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.neural-sidebar-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--teal);
+  background: transparent;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+
+.neural-sidebar-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.neural-mini-toggle {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.neural-mini-toggle button {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  cursor: pointer;
+  line-height: 1.35;
+  transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.neural-mini-toggle button:hover {
+  color: var(--text);
+}
+
+.neural-mini-toggle button.active {
+  background: var(--navy-soft);
+  color: var(--navy);
+}
+
+.neural-svg-frame {
+  position: relative;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--bg) 72%, var(--bg-elev));
+  overflow: hidden;
+}
+
+.neural-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  user-select: none;
+}
+
+.neural-layer-band {
+  fill: color-mix(in srgb, var(--bg-soft) 52%, transparent);
+  stroke: var(--border);
+  stroke-width: 0.75;
+  stroke-dasharray: 2 3;
+  pointer-events: none;
+}
+
+.neural-layer-caption {
+  font-size: 8.5px;
+  font-weight: 700;
+  fill: var(--text-muted);
+  letter-spacing: 0.04em;
+  pointer-events: none;
+}
+
+.neural-axon {
+  fill: none;
+  cursor: pointer;
+  transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1), stroke-width 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.neural-axon:hover {
+  opacity: 1 !important;
+}
+
+.neural-node {
+  cursor: pointer;
+  transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.neural-node-core {
+  transition: fill 150ms cubic-bezier(0.22, 1, 0.36, 1), stroke 150ms cubic-bezier(0.22, 1, 0.36, 1), stroke-width 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.neural-node-halo {
+  fill: none;
+  opacity: 0;
+  transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.neural-node:hover .neural-node-halo,
+.neural-node.active .neural-node-halo {
+  opacity: 0.35;
+}
+
+.neural-node-text {
+  font-size: 9.5px;
+  font-weight: 600;
+  fill: var(--text);
+  pointer-events: none;
+}
+
+.neural-node-count {
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  fill: var(--text-muted);
+  pointer-events: none;
+}
+
+.neural-readout-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elev);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  min-height: 24px;
+}
+
+.neural-readout-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+/* ---------- 2. Full-Width HLG Neural Graph Workbench (Sub-View Tab) ---------- */
+.neural-wb-matrix {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--border);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+}
+
+.neural-wb-matrix > * {
+  min-width: 0;
+}
+
+.neural-wb-matrix .neural-dom-cell {
+  border-right: none !important;
+}
+
+.neural-wb-domain-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 176px), 1fr));
+  gap: 1px;
+  background: var(--border);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+}
+
+.neural-dom-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 12px;
+  background: var(--bg-elev);
+  border: none;
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  min-width: 0;
+}
+
+.neural-dom-cell:focus-visible {
+  outline: 2px solid var(--navy);
+  outline-offset: -2px;
+}
+
+.neural-dom-cell:hover {
+  background: var(--bg-hover);
+}
+
+.neural-dom-cell.active {
+  background: var(--navy-soft);
+}
+
+.neural-dom-cell.empty {
+  background: color-mix(in srgb, var(--bg-soft) 55%, var(--bg-elev));
+  opacity: 0.72;
+}
+
+.neural-dom-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.neural-dom-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.neural-dom-cell.active .neural-dom-name {
+  color: var(--navy);
+}
+
+.neural-dom-sub {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.neural-wb-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+}
+
+.neural-wb-left {
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--border);
+  min-width: 0;
+}
+
+.neural-wb-right {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.neural-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-soft) 45%, var(--bg-elev));
+}
+
+.neural-rel-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.neural-rel-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.neural-rel-btn.active {
+  background: var(--bg-elev);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+/* ---------- 3. Evidence Chain & Citation Verification Rows ---------- */
+.evidence-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  transition: background 0.12s ease;
+}
+
+.evidence-row:last-child {
+  border-bottom: none;
+}
+
+.evidence-row:hover {
+  background: var(--bg-hover);
+}
+
+.evidence-row.highlighted {
+  background: var(--navy-soft);
+}
+
+.evidence-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.evidence-row-chain {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.45;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.evidence-row-snippet {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.55;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.evidence-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.evidence-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.evidence-mini-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.evidence-mini-btn.verified {
+  border-color: color-mix(in srgb, var(--emerald) 45%, var(--border));
+  color: var(--emerald);
+  background: color-mix(in srgb, var(--emerald) 8%, transparent);
+}
+
+.evidence-mini-btn.disputed {
+  border-color: color-mix(in srgb, var(--crimson) 45%, var(--border));
+  color: var(--crimson);
+  background: color-mix(in srgb, var(--crimson) 8%, transparent);
+}
+
+/* ---------- 4. 3-Stage Slide-Over Grounding Drawer ---------- */
+.drawer-trail {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  padding: 7px 20px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-soft) 50%, var(--bg-elev));
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.drawer-trail-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 1px 4px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.drawer-trail-btn:hover {
+  background: var(--bg-hover);
+  color: var(--navy);
+}
+
+.drawer-stage {
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.drawer-stage:first-child {
+  padding-top: 2px;
+}
+
+.drawer-stage:last-child {
+  border-bottom: none;
+  padding-bottom: 4px;
+}
+
+.drawer-stage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.drawer-stage-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: 0.01em;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.drawer-tension-note {
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--crimson) 38%, var(--border));
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--crimson) 6%, var(--bg-elev));
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.drawer-honest-empty {
+  padding: 10px 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--bg-soft) 45%, transparent);
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.55;
+}
+
+@media (max-width: 1180px) {
+  .neural-wb-matrix {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .neural-wb-matrix .neural-dom-cell:last-child {
+    grid-column: 1 / -1;
+  }
+  .neural-wb-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .neural-wb-left {
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .neural-axon,
+  .neural-node,
+  .neural-node-core,
+  .neural-node-halo {
+    transition: none;
+  }
+}

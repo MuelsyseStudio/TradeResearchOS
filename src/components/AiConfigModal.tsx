@@ -83,7 +83,7 @@ const QUICK_RECOMMENDED_CARDS: {
 ];
 
 const QUICK_PROVIDER_IDS: AiProvider[] = ['deepseek', 'qwen', 'moonshot'];
-const ADVANCED_PROVIDER_IDS: AiProvider[] = ['zhipu', 'gemini', 'openai', 'custom', 'codex_cli', 'gemini_cli'];
+const ADVANCED_PROVIDER_IDS: AiProvider[] = ['zhipu', 'gemini', 'openai', 'custom', 'codex_cli', 'agy_cli', 'gemini_cli'];
 
 const PROVIDER_CARDS: {
   id: AiProvider;
@@ -101,6 +101,7 @@ const PROVIDER_CARDS: {
   { id: 'openai', titleZh: 'OpenAI / GPT API', titleEn: 'OpenAI / GPT API', subZh: 'GPT-4.1 / o3 / GPT-5', subEn: 'GPT-4.1 / o3 / GPT-5', kind: 'api' },
   { id: 'custom', titleZh: '自定义兼容接口', titleEn: 'Custom OpenAI-Compatible', subZh: '硅基流动 / OpenRouter / Ollama', subEn: 'SiliconFlow / OpenRouter / Ollama', kind: 'api' },
   { id: 'codex_cli', titleZh: '本机 Codex CLI', titleEn: 'Local Codex CLI', subZh: 'ChatGPT 官方套餐', subEn: 'ChatGPT CLI subscription', kind: 'cli' },
+  { id: 'agy_cli', titleZh: '本机 Antigravity CLI', titleEn: 'Local Antigravity CLI', subZh: 'agy 官方订阅 (Neon/Flash)', subEn: 'Antigravity CLI (Neon/Flash)', kind: 'cli' },
   { id: 'gemini_cli', titleZh: '本机 Gemini CLI', titleEn: 'Local Gemini CLI', subZh: 'Google 官方授权', subEn: 'Google CLI login', kind: 'cli' },
 ];
 
@@ -189,6 +190,10 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
   const [codexModel, setCodexModel] = useState('');
   const [codexEffort, setCodexEffort] = useState('medium');
 
+  const [agyCmd, setAgyCmd] = useState('agy');
+  const [agyModel, setAgyModel] = useState('gemini-4-neon-xhigh');
+  const [agyEffort, setAgyEffort] = useState('');
+
   const [geminiCliCmd, setGeminiCliCmd] = useState('gemini');
   const [geminiCliModel, setGeminiCliModel] = useState('');
 
@@ -205,8 +210,21 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [refreshingCli, setRefreshingCli] = useState(false);
+  const [cliStatus, setCliStatus] = useState<AiSafeConfig | null>(null);
+  const statusConfig = config && cliStatus && config.codex_cli.command === cliStatus.codex_cli.command && (config.agy_cli?.command || 'agy') === (cliStatus.agy_cli?.command || 'agy')
+    ? { ...config, cliProbePending: cliStatus.cliProbePending, codex_cli: cliStatus.codex_cli, agy_cli: cliStatus.agy_cli, gemini_cli: cliStatus.gemini_cli }
+    : config;
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
+
+  useEffect(() => {
+    if (!open || !config?.cliProbePending) return;
+    let active = true;
+    api.getAiConfig(true)
+      .then(({ config: fresh }) => { if (active) setCliStatus(fresh); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [open, config?.cliProbePending, config?.codex_cli.command]);
 
   useEffect(() => {
     let alive = true;
@@ -245,6 +263,9 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
       setCodexCmd(config.codex_cli.command || 'codex');
       setCodexModel(config.codex_cli.model || '');
       setCodexEffort(config.codex_cli.reasoningEffort ?? 'medium');
+      setAgyCmd(config.agy_cli?.command || 'agy');
+      setAgyModel(config.agy_cli?.model ?? 'gemini-4-neon-xhigh');
+      setAgyEffort(config.agy_cli?.reasoningEffort ?? '');
       setGeminiCliCmd(config.gemini_cli.command || 'gemini');
       setGeminiCliModel(config.gemini_cli.model || '');
       setApiDrafts({
@@ -266,7 +287,6 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
           model: config.custom.model,
         },
       });
-      setTestResult(null);
     }
     return () => {
       alive = false;
@@ -276,6 +296,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
   if (!open) return null;
 
   const updateApiDraft = (key: ApiProviderKey, patch: Partial<ApiDraftState>) => {
+    setTestResult(null);
     setApiDrafts((prev) => ({ ...prev, [key]: { ...prev[key], ...patch } }));
   };
 
@@ -306,6 +327,11 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
         model: codexModel.trim(),
         reasoningEffort: codexEffort.trim(),
       },
+      agy_cli: {
+        command: agyCmd.trim() || 'agy',
+        model: agyModel.trim(),
+        reasoningEffort: agyEffort.trim(),
+      },
       gemini_cli: {
         command: geminiCliCmd.trim() || 'gemini',
         model: geminiCliModel.trim(),
@@ -324,7 +350,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
     setRefreshingCli(true);
     try {
       const res = await api.getAiConfig(true);
-      onSaved(res.config);
+      setCliStatus(res.config);
       onToast(t('已重新探测本机 Codex / Gemini CLI 授权状态', 'Re-probed local Codex / Gemini CLI status'), 'info');
     } catch (err: any) {
       onToast(`${t('探测失败：', 'Probe failed: ')}${err.message}`, 'error');
@@ -351,14 +377,15 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
     setTesting(true);
     setTestResult(null);
     try {
-      const saved = await api.saveAiConfig(buildPatch());
-      onSaved(saved.config);
-      const res = await api.testAiConnection(provider);
+      const res = await api.testAndSaveAiConfig(buildPatch());
+      onSaved(res.config);
+      const runtime = res.codexRuntime;
+      const model = runtime ? [res.model, runtime.reasoningEffort, 'CLI v' + runtime.version].filter(Boolean).join(' · ') : res.model;
       setTestResult({
         ok: true,
         msg: t(
-          `连通成功！引擎 ${res.provider} (${res.model})，耗时 ${(res.latencyMs / 1000).toFixed(1)}s`,
-          `Connected! Provider ${res.provider} (${res.model}) in ${(res.latencyMs / 1000).toFixed(1)}s`
+          `连通成功！引擎 ${res.provider} (${model})，耗时 ${(res.latencyMs / 1000).toFixed(1)}s`,
+          `Connected! Provider ${res.provider} (${model}) in ${(res.latencyMs / 1000).toFixed(1)}s`
         ),
       });
     } catch (err: any) {
@@ -370,7 +397,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
 
   const isQuickProvider = QUICK_PROVIDER_IDS.includes(provider);
   const isAdvancedProvider = ADVANCED_PROVIDER_IDS.includes(provider);
-  const isApiProvider = provider !== 'codex_cli' && provider !== 'gemini_cli';
+  const isApiProvider = provider !== 'codex_cli' && provider !== 'agy_cli' && provider !== 'gemini_cli';
   const activeApiKey = isApiProvider ? (provider as ApiProviderKey) : null;
   const activeQuickCard = QUICK_RECOMMENDED_CARDS.find((c) => c.id === provider) || null;
   const activeProviderCard = PROVIDER_CARDS.find((c) => c.id === provider);
@@ -393,8 +420,8 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                 {t(
-                  '仅存本机 · 统一驱动每日复盘、标的研判与文献/认知文档提纯（BYOAI）',
-                  'Stored locally only · Powers daily reviews, thesis drafts & document ingestion (BYOAI)'
+                  '仅存本机 · 统一驱动每日复盘、标的研判与文献/认知文档提纯',
+                  'Stored locally only · Powers daily reviews, thesis drafts & document ingestion'
                 )}
               </div>
             </div>
@@ -432,8 +459,8 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
                   {t('当前激活高级引擎：', 'Active advanced engine: ')}
                   <strong>{t(activeProviderCard.titleZh, activeProviderCard.titleEn)}</strong>
                 </span>
-                <span className={`badge ${isAiProviderReady(config, provider) ? 'badge-emerald' : 'badge-amber'}`}>
-                  {isAiProviderReady(config, provider) ? t('已就绪', 'Ready') : t('待配置', 'Setup needed')}
+                <span className={`badge ${isAiProviderReady(statusConfig, provider) ? 'badge-emerald' : 'badge-amber'}`}>
+                  {statusConfig?.cliProbePending && provider.endsWith('_cli') ? t('探测中', 'Checking') : isAiProviderReady(statusConfig, provider) ? t('已就绪', 'Ready') : t('待配置', 'Setup needed')}
                 </span>
               </div>
               <button type="button" className="btn btn-sm" onClick={() => setShowAdvanced(true)}>
@@ -455,7 +482,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
             </div>
             <div className="grid-3" style={{ gap: 8 }}>
               {QUICK_RECOMMENDED_CARDS.map((card) => {
-                const ready = isAiProviderReady(config, card.id);
+                const ready = isAiProviderReady(statusConfig, card.id);
                 const selected = provider === card.id;
                 return (
                   <button
@@ -589,7 +616,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <div className="grid-3" style={{ gap: 7 }}>
                   {PROVIDER_CARDS.filter((c) => ADVANCED_PROVIDER_IDS.includes(c.id)).map((card) => {
-                    const ready = isAiProviderReady(config, card.id);
+                    const ready = isAiProviderReady(statusConfig, card.id);
                     const selected = provider === card.id;
                     return (
                       <button
@@ -628,7 +655,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
                           className={`badge ${ready ? 'badge-emerald' : 'badge-muted'}`}
                           style={{ fontSize: 10, padding: '1px 5px', flexShrink: 0 }}
                         >
-                          {ready ? t('就绪', 'Ready') : card.kind === 'cli' ? t('未就绪', 'Offline') : t('未配Key', 'No Key')}
+                          {card.kind === 'cli' && statusConfig?.cliProbePending ? t('探测中', 'Checking') : ready ? t('就绪', 'Ready') : card.kind === 'cli' ? t('未就绪', 'Offline') : t('未配Key', 'No Key')}
                         </span>
                       </button>
                     );
@@ -646,13 +673,15 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
                         borderRadius: 7,
                         marginBottom: 11,
                         fontSize: 12.5,
-                        background: config?.codex_cli.loggedIn ? 'var(--emerald-soft)' : 'var(--amber-soft)',
-                        color: config?.codex_cli.loggedIn ? 'var(--emerald)' : 'var(--amber)',
+                        background: statusConfig?.codex_cli.loggedIn ? 'var(--emerald-soft)' : 'var(--amber-soft)',
+                        color: statusConfig?.codex_cli.loggedIn ? 'var(--emerald)' : 'var(--amber)',
                       }}
                     >
                       <strong>{t('本机检测状态：', 'Local Status: ')}</strong>
-                      {config?.codex_cli.installed
-                        ? `${config.codex_cli.version} · ${config.codex_cli.authStatus}`
+                      {(codexCmd.trim() || 'codex') !== statusConfig?.codex_cli.command
+                        ? t('路径已更改，请测试新命令。', 'Path changed. Test the new command.')
+                        : statusConfig?.cliProbePending ? t('正在探测本机 CLI…', 'Checking local CLI…') : statusConfig?.codex_cli.installed
+                        ? `${statusConfig.codex_cli.version} · ${statusConfig.codex_cli.authStatus}`
                         : t(
                             '未检测到 codex 命令，请先安装 Codex CLI 并在终端执行 codex login 完成登录。',
                             'codex CLI not found. Install Codex CLI and run "codex login" in terminal.'
@@ -661,7 +690,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
                     <div className="grid-3">
                       <div className="field-group" style={{ marginBottom: 0 }}>
                         <label className="field-label">{t('CLI 命令名/路径', 'CLI Command / Path')}</label>
-                        <input className="input mono" value={codexCmd} onChange={(e) => setCodexCmd(e.target.value)} />
+                        <input className="input mono" value={codexCmd} onChange={(e) => { setTestResult(null); setCodexCmd(e.target.value); }} />
                       </div>
                       <div className="field-group" style={{ marginBottom: 0 }}>
                         <label className="field-label">{t('指定模型（留空默认）', 'Model Override (optional)')}</label>
@@ -669,18 +698,80 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
                           className="input mono"
                           placeholder={t('留空沿用 ~/.codex/config.toml', 'Default from ~/.codex/config.toml')}
                           value={codexModel}
-                          onChange={(e) => setCodexModel(e.target.value)}
+                          onChange={(e) => { setTestResult(null); setCodexModel(e.target.value); }}
                         />
                       </div>
                       <div className="field-group" style={{ marginBottom: 0 }}>
                         <label className="field-label">{t('推理深度', 'Reasoning Effort')}</label>
-                        <select className="select" value={codexEffort} onChange={(e) => setCodexEffort(e.target.value)}>
+                        <select className="select" value={codexEffort} onChange={(e) => { setTestResult(null); setCodexEffort(e.target.value); }}>
                           <option value="">{t('默认（不覆盖配置）', 'Default')}</option>
                           <option value="low">{t('low（最快）', 'low (Fast)')}</option>
                           <option value="medium">{t('medium（推荐均衡）', 'medium (Balanced)')}</option>
                           <option value="high">{t('high（深度分析）', 'high (Deep)')}</option>
+                          <option value="xhigh">xhigh</option>
+                          <option value="max">max</option>
+                          <option value="ultra">ultra</option>
                         </select>
                       </div>
+                    </div>
+                    <div style={{ marginTop: 8, fontSize: 12, color: 'var(--text-muted)' }}>
+                      {t('可用推理深度取决于 CLI 版本、账号和模型。请先测试，工作台不会自动降档。', 'Available efforts depend on the CLI version, account and model. Test first. The app never lowers the effort automatically.')}
+                    </div>
+                  </div>
+                )}
+
+                {provider === 'agy_cli' && (
+                  <div className="field-block" style={{ background: 'var(--bg-soft)', marginBottom: 0 }}>
+                    <div className="field-block-label" style={{ color: 'var(--navy)' }}>
+                      <Terminal size={13} /> {t('本机 Antigravity CLI · 官方订阅直连', 'Local Antigravity CLI · Official Subscription')}
+                    </div>
+                    <div
+                      style={{
+                        padding: '8px 11px',
+                        borderRadius: 7,
+                        marginBottom: 11,
+                        fontSize: 12.5,
+                        background: statusConfig?.agy_cli?.installed ? 'var(--emerald-soft)' : 'var(--amber-soft)',
+                        color: statusConfig?.agy_cli?.installed ? 'var(--emerald)' : 'var(--amber)',
+                      }}
+                    >
+                      <strong>{t('本机检测状态：', 'Local Status: ')}</strong>
+                      {(agyCmd.trim() || 'agy') !== (statusConfig?.agy_cli?.command || 'agy')
+                        ? t('路径已更改，请测试新命令。', 'Path changed. Test the new command.')
+                        : statusConfig?.cliProbePending ? t('正在探测本机 CLI…', 'Checking local CLI…') : statusConfig?.agy_cli?.installed
+                        ? `${statusConfig.agy_cli.version} · ${statusConfig.agy_cli.authStatus}`
+                        : t(
+                            '未检测到 agy 命令，请先安装 Antigravity CLI 并在终端执行 agy login 完成登录。',
+                            'agy CLI not found. Install Antigravity CLI and run "agy login" in terminal.'
+                          )}
+                    </div>
+                    <div className="grid-3">
+                      <div className="field-group" style={{ marginBottom: 0 }}>
+                        <label className="field-label">{t('CLI 命令名/路径', 'CLI Command / Path')}</label>
+                        <input className="input mono" value={agyCmd} onChange={(e) => { setTestResult(null); setAgyCmd(e.target.value); }} />
+                      </div>
+                      <div className="field-group" style={{ marginBottom: 0 }}>
+                        <label className="field-label">{t('指定模型（如 neon / gemini-4-neon-xhigh）', 'Model (e.g. neon / gemini-4-neon-xhigh)')}</label>
+                        <input
+                          className="input mono"
+                          placeholder="gemini-4-neon-xhigh"
+                          value={agyModel}
+                          onChange={(e) => { setTestResult(null); setAgyModel(e.target.value); }}
+                        />
+                      </div>
+                      <div className="field-group" style={{ marginBottom: 0 }}>
+                        <label className="field-label">{t('推理深度（可选）', 'Reasoning Effort (optional)')}</label>
+                        <select className="select" value={agyEffort} onChange={(e) => { setTestResult(null); setAgyEffort(e.target.value); }}>
+                          <option value="">{t('按模型名决定', 'From model name')}</option>
+                          <option value="low">{t('low（最快）', 'low (Fast)')}</option>
+                          <option value="medium">{t('medium（均衡）', 'medium (Balanced)')}</option>
+                          <option value="high">{t('high（深度分析）', 'high (Deep)')}</option>
+                          <option value="xhigh">xhigh</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div style={{ marginTop: 8, fontSize: 12, color: 'var(--text-muted)' }}>
+                      {t('支持简称（如 neon + xhigh 自动映射为 gemini-4-neon-xhigh）或完整模型 ID；答前核验与盲审隔离均与 Codex CLI 同口径启用。', 'Supports shortcuts (e.g. neon + xhigh → gemini-4-neon-xhigh) or explicit model IDs; runs full pre-answer review and sandbox isolation.')}
                     </div>
                   </div>
                 )}
@@ -696,13 +787,13 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
                         borderRadius: 7,
                         marginBottom: 11,
                         fontSize: 12.5,
-                        background: config?.gemini_cli.installed ? 'var(--emerald-soft)' : 'var(--amber-soft)',
-                        color: config?.gemini_cli.installed ? 'var(--emerald)' : 'var(--amber)',
+                        background: statusConfig?.gemini_cli.installed ? 'var(--emerald-soft)' : 'var(--amber-soft)',
+                        color: statusConfig?.gemini_cli.installed ? 'var(--emerald)' : 'var(--amber)',
                       }}
                     >
                       <strong>{t('本机检测状态：', 'Local Status: ')}</strong>
-                      {config?.gemini_cli.installed
-                        ? `${config.gemini_cli.version} · ${config.gemini_cli.authStatus}`
+                      {statusConfig?.cliProbePending ? t('正在探测本机 CLI…', 'Checking local CLI…') : statusConfig?.gemini_cli.installed
+                        ? `${statusConfig.gemini_cli.version} · ${statusConfig.gemini_cli.authStatus}`
                         : t(
                             '当前未检测到 gemini 命令；安装 @google/gemini-cli 并登录后即可启用。',
                             'gemini CLI not detected. Install @google/gemini-cli and sign in.'

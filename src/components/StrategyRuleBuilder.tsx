@@ -300,6 +300,7 @@ export const CardToStrategyModal: React.FC<{
 }> = ({ open, cards, market, provider, onClose, onGenerated, onToast }) => {
   const [search, setSearch] = useState('');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [strategyStyle, setStrategyStyle] = useState<'auto' | 'trend' | 'cross_section' | 'mean_reversion'>('auto');
   const [extraReq, setExtraReq] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -333,11 +334,15 @@ export const CardToStrategyModal: React.FC<{
       const res = await api.generateQuantStrategyFromCards({
         cardIds: selectedIds,
         market,
+        strategyStyle,
         extraRequirements: extraReq,
         provider,
       });
       onGenerated(res.draft);
-      onToast(`已基于卡片 ${res.draft.cardRefs.join(', ')} 生成原创策略代码 (${res.model})`);
+      const skillHint = res.skillContextMeta
+        ? ` · Skill:${res.skillContextMeta.resolvedStyleLabel}(${res.skillContextMeta.loadedRefs.length}份规范)`
+        : '';
+      onToast(`已基于卡片 ${res.draft.cardRefs.join(', ')} 生成原创策略代码 (${res.model}${skillHint})`);
       onClose();
     } catch (err: any) {
       onToast(`AI 策略生成失败：${err.message || err}`);
@@ -418,14 +423,29 @@ export const CardToStrategyModal: React.FC<{
           })}
         </div>
 
-        <div style={{ marginTop: 10 }}>
-          <label className="field-label">补充实现要求（选填）</label>
-          <input
-            className="input"
-            value={extraReq}
-            onChange={(e) => setExtraReq(e.target.value)}
-            placeholder="例如：严格限制 MA5 乖离 < 8%，跌破 MA20 无条件清仓，带中文注释"
-          />
+        <div style={{ marginTop: 10, display: 'grid', gridTemplateColumns: '210px 1fr', gap: 8 }}>
+          <div>
+            <label className="field-label">策略范式（渐进式 Skill）</label>
+            <select
+              className="input"
+              value={strategyStyle}
+              onChange={(e) => setStrategyStyle(e.target.value as 'auto' | 'trend' | 'cross_section' | 'mean_reversion')}
+            >
+              <option value="auto">自动推断范式</option>
+              <option value="trend">趋势跟踪与突破</option>
+              <option value="cross_section">横截面多标的轮动</option>
+              <option value="mean_reversion">均值回归与波段反抽</option>
+            </select>
+          </div>
+          <div>
+            <label className="field-label">补充实现要求（选填）</label>
+            <input
+              className="input"
+              value={extraReq}
+              onChange={(e) => setExtraReq(e.target.value)}
+              placeholder="例如：严格限制 MA5 乖离 < 8%，跌破 MA20 无条件清仓，带中文注释"
+            />
+          </div>
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>

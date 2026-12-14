@@ -12,10 +12,25 @@
  */
 
 const fs = require('node:fs');
+const { renameSyncWithRetry } = require('../atomic-rename.cjs');
+const edits = require('./kb-edits.cjs');
+const { projectReviewEvent } = require('./kb-review.cjs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { parseFrontmatter, stringifyFrontmatter } = require('./kb-yaml.cjs');
+const { parseFrontmatter } = require('./kb-yaml.cjs');
 const { tokenizeForFts } = require('./kb-taxonomy.cjs');
+const { atomicWriteFileSync } = require('../lru-cache.cjs');
+const { getLocalClockParts } = require('../equity-session-calendar.cjs');
+
+function todayCnDate(now = new Date()) {
+  return getLocalClockParts(now, 'CN').dateStr;
+}
+
+function resolveAsOfCnDate(asOfDate, now = new Date()) {
+  if (typeof asOfDate === 'string' && asOfDate.trim()) return asOfDate.trim();
+  if (asOfDate instanceof Date || typeof asOfDate === 'number') return todayCnDate(asOfDate);
+  return todayCnDate(now);
+}
 
 let _sqliteChecked = false;
 let _sqliteMod = null;
@@ -29,7 +44,7 @@ function getNativeSqliteModule() {
     if (mod && typeof mod.DatabaseSync === 'function') {
       _sqliteMod = mod;
     } else {
-      _sqliteProbeError = 'node:sqlite DatabaseSync unavailable';
+      _sqliteProbeError = '本地全文索引内核不可用';
     }
   } catch (err) {
     _sqliteProbeError = err?.message || String(err);
@@ -46,7 +61,7 @@ function getSqliteProbeInfo() {
   return {
     available,
     nodeVersion: process.version,
-    error: available ? null : _sqliteProbeError || 'node:sqlite requires Node >= 22.13',
+    error: available ? null : _sqliteProbeError || '本地全文索引引擎需要 Node >= 22.13',
   };
 }
 
@@ -163,6 +178,7 @@ CREATE TABLE IF NOT EXISTS embeddings_cache (
   updated_at   TEXT NOT NULL
 );
 
+${require('./kb-projection.cjs').schema}
 CREATE TABLE IF NOT EXISTS sync_meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -199,19 +215,177 @@ function normalizeKbCardId(rawId, fallbackKind = 'M') {
   return s;
 }
 
-function openKbDatabase(kbDir) {
+const INDEXER_SCHEMA_VERSION = 'v2.5_claim_modality';
+const WORKBENCH_ROOT_DIR = path.resolve(__dirname, '..', '..');
+
+/**
+ * Resolve authoritative kbDir so stray workbench-local `kb/` (without `kb.manifest.yaml`)
+ * never silently creates/queries an empty `.index/knowledge.sqlite` when parent `../kb/` is authoritative.
+ */
+function resolveAuthoritativeKbDir(kbDir) {
+  const resolved = path.resolve(String(kbDir || ''));
+  if (!resolved) return resolved;
+  if (fs.existsSync(path.join(resolved, 'kb.manifest.yaml'))) {
+    return resolved;
+  }
+  const workbenchStrayKb = path.join(WORKBENCH_ROOT_DIR, 'kb');
+  const normResolved = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  const normStray = process.platform === 'win32' ? workbenchStrayKb.toLowerCase() : workbenchStrayKb;
+  if (normResolved === normStray) {
+    const parentKb = path.resolve(WORKBENCH_ROOT_DIR, '..', 'kb');
+    if (fs.existsSync(path.join(parentKb, 'kb.manifest.yaml')) && fs.existsSync(path.join(parentKb, 'cards'))) {
+      return parentKb;
+    }
+  }
+  return resolved;
+}
+
+function openKbDatabaseAtPath(dbPath) {
   const sqliteMod = getNativeSqliteModule();
   if (!sqliteMod) {
-    const err = new Error('当前 Node 运行环境不支持原生 node:sqlite（需 Node >= 22.13），已自动降级为内存模式。');
+    const err = new Error('当前运行环境不支持原生本地索引内核，已自动降级为内存检索模式。');
     err.code = 'SQLITE_UNAVAILABLE';
     throw err;
   }
-  const indexDir = path.join(kbDir, '.index');
-  fs.mkdirSync(indexDir, { recursive: true });
-  const dbPath = path.join(indexDir, 'knowledge.sqlite');
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new sqliteMod.DatabaseSync(dbPath);
+  db.exec('PRAGMA busy_timeout = 5000');
   db.exec(SCHEMA_SQL);
   return { db, dbPath };
+}
+
+function openKbDatabase(kbDir) {
+  const resolvedKbDir = resolveAuthoritativeKbDir(kbDir);
+  const indexDir = path.join(resolvedKbDir, '.index');
+  fs.mkdirSync(indexDir, { recursive: true });
+  const dbPath = path.join(indexDir, 'knowledge.sqlite');
+  return openKbDatabaseAtPath(dbPath);
+}
+
+/**
+ * Strictly read-only SQLite opener:
+ * - Never creates `.index/` or an empty `knowledge.sqlite`;
+ * - Never executes DDL (`SCHEMA_SQL`) or `PRAGMA journal_mode = WAL`;
+ * - Returns `{ db: null, dbPath, exists: false }` when the index does not exist yet.
+ */
+function openKbDatabaseReadOnly(kbDir) {
+  const resolvedKbDir = resolveAuthoritativeKbDir(kbDir);
+  const dbPath = path.join(resolvedKbDir, '.index', 'knowledge.sqlite');
+  const sqliteMod = getNativeSqliteModule();
+  if (!sqliteMod) {
+    return { db: null, dbPath, exists: false, sqliteAvailable: false };
+  }
+  try {
+    if (!fs.existsSync(dbPath)) {
+      return { db: null, dbPath, exists: false, sqliteAvailable: true };
+    }
+    const st = fs.statSync(dbPath);
+    if (!st.isFile() || st.size === 0) {
+      return { db: null, dbPath, exists: false, sqliteAvailable: true };
+    }
+    const db = new sqliteMod.DatabaseSync(dbPath, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout = 5000');
+    } catch {
+      // ignore if read-only driver rejects pragma
+    }
+    return { db, dbPath, exists: true, sqliteAvailable: true };
+  } catch {
+    return { db: null, dbPath, exists: false, sqliteAvailable: true };
+  }
+}
+
+// File contents, not system-specific mtimes, define the publication generation.
+// Cache hashes only while inode, size, nanosecond ctime and mtime all agree.
+const sourceHashes = new Map();
+function sourceHash(file) {
+  const st = fs.statSync(file,{bigint:true,throwIfNoEntry:false});
+  if (!st) return 'missing';
+  const key = [st.dev,st.ino,st.size,st.ctimeNs,st.mtimeNs].join(':');
+  const old = sourceHashes.get(file);
+  if (old?.key === key) return old.hash;
+  const hash = sha256(fs.readFileSync(file));
+  if (sourceHashes.size > 10000) sourceHashes.clear();
+  sourceHashes.set(file,{key,hash});
+  return hash;
+}
+function sourceGeneration(kbDir) {
+  const rows = [];
+  for (const sub of ['cards/methodology','cards/cognition','cards/conflicts','topics']) {
+    for (const file of listMdFiles(path.join(kbDir,sub))) {
+      rows.push([sub + '/' + path.basename(file),sourceHash(file)]);
+    }
+  }
+  rows.push(['events/review-log.jsonl',sourceHash(path.join(kbDir,'events','review-log.jsonl'))]);
+  return sha256(JSON.stringify(rows.sort()));
+}
+function indexedGeneration(db) {
+  const rows = db.prepare('SELECT file_path, file_sha256 FROM cards UNION ALL SELECT file_path, file_sha256 FROM topics')
+    .all().map(r=>[r.file_path,r.file_sha256]);
+  rows.push(['events/review-log.jsonl',db.prepare("SELECT value FROM sync_meta WHERE key='review_log_sha256'").get()?.value || 'missing']);
+  return sha256(JSON.stringify(rows.sort()));
+}
+function publishGeneration(db,kbDir) {
+  const generation = indexedGeneration(db);
+  if (generation !== sourceGeneration(kbDir)) throw new Error('索引生成期间原件发生变化，请重新同步。');
+  db.prepare("INSERT OR REPLACE INTO sync_meta (key,value) VALUES ('source_generation',?)").run(generation);
+}
+const verifiedIndexes = new Map();
+function verifyIndexProjection(db, file, generation) {
+  const signature = [file,file + '-wal'].map(name=>{
+    const st = fs.statSync(name,{bigint:true,throwIfNoEntry:false});
+    return st ? [st.dev,st.ino,st.size,st.ctimeNs,st.mtimeNs].join(':') : '-';
+  }).join('/') + '/' + generation;
+  if (verifiedIndexes.get(file) === signature) return true;
+  const valid = generation === indexedGeneration(db) && require('./kb-projection.cjs').complete(db) &&
+    !db.prepare('SELECT id FROM cards EXCEPT SELECT card_id FROM cards_fts LIMIT 1').get() &&
+    !db.prepare('SELECT card_id FROM cards_fts EXCEPT SELECT id FROM cards LIMIT 1').get();
+  if (valid) {
+    if (verifiedIndexes.size > 100) verifiedIndexes.clear();
+    verifiedIndexes.set(file,signature);
+  }
+  return valid;
+}
+function openReadyKbDatabaseReadOnly(kbDir) {
+  const dir = resolveAuthoritativeKbDir(kbDir);
+  const ro = openKbDatabaseReadOnly(dir);
+  if (!ro.db) return {...ro,ready:false,reason:'index_missing'};
+  let reason = 'index_not_ready';
+  try {
+    const db = ro.db;
+    const meta = Object.fromEntries(db.prepare('SELECT key,value FROM sync_meta').all().map(r=>[r.key,r.value]));
+    if (meta.indexer_schema_version !== INDEXER_SCHEMA_VERSION) reason = 'index_schema_mismatch';
+    else if (!meta.source_generation || meta.source_generation !== sourceGeneration(dir)) reason = 'index_stale';
+    else if (!verifyIndexProjection(db,ro.dbPath,meta.source_generation)) reason = 'index_incomplete';
+    else return {...ro,ready:true,generation:meta.source_generation};
+  } catch { reason = 'index_unreadable'; }
+  try { ro.db.close(); } catch {}
+  return {...ro,db:null,ready:false,reason};
+}
+
+function computeFileMtimeSizeSig(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return 'missing';
+    const st = fs.statSync(filePath);
+    return [Math.floor(st.mtimeMs),st.size,sourceHash(filePath)].join(':');
+  } catch {
+    return 'missing';
+  }
+}
+
+function computeTopicsDirSignature(kbDir) {
+  const topicFiles = listMdFiles(path.join(kbDir, 'topics'));
+  if (topicFiles.length === 0) return { topicFiles, sig: 'empty' };
+  const parts = [];
+  for (const tf of topicFiles) {
+    try {
+      const st = fs.statSync(tf);
+      parts.push([path.basename(tf),Math.floor(st.mtimeMs),st.size,sourceHash(tf)].join(':'));
+    } catch {
+      parts.push(`${path.basename(tf)}:missing`);
+    }
+  }
+  return { topicFiles, sig: parts.join('|') };
 }
 
 function extractBodySection(body, headingRegex) {
@@ -258,7 +432,7 @@ function readReviewLogJsonl(kbDir) {
     const t = line.trim();
     if (!t) continue;
     try {
-      out.push(JSON.parse(t));
+      out.push(projectReviewEvent(JSON.parse(t)));
     } catch {
       // skip malformed line
     }
@@ -267,10 +441,11 @@ function readReviewLogJsonl(kbDir) {
 }
 
 /**
- * 增量对账同步（mtime + SHA-256，支持 forceRebuild；Node < 22.13 优雅降级返回内存统计）
+ * 增量对账同步（mtime + SHA-256，支持 forceRebuild；零变动时纯只读短路零写事务）
  */
-function syncKbToSqlite(kbDir, { forceRebuild = false, refreshTopics = true } = {}) {
+function syncKbToSqlite(kbDirInput, { forceRebuild = false, refreshTopics = true, readOnly = false, now = new Date() } = {}) {
   const t0 = Date.now();
+  const kbDir = resolveAuthoritativeKbDir(kbDirInput);
   if (!isNativeSqliteAvailable()) {
     const mFiles = listMdFiles(path.join(kbDir, 'cards', 'methodology'));
     const cFiles = listMdFiles(path.join(kbDir, 'cards', 'cognition'));
@@ -303,23 +478,23 @@ function syncKbToSqlite(kbDir, { forceRebuild = false, refreshTopics = true } = 
   }
 
   const dbPath = path.join(kbDir, '.index', 'knowledge.sqlite');
-  if (forceRebuild && fs.existsSync(dbPath)) {
-    fs.unlinkSync(dbPath);
-    for (const suf of ['-wal', '-shm']) {
-      if (fs.existsSync(dbPath + suf)) {
-        try {
-          fs.unlinkSync(dbPath + suf);
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
-  const { db } = openKbDatabase(kbDir);
 
-  const existingFiles = new Map();
-  for (const row of db.prepare('SELECT id, file_path, file_sha256, file_mtime_ms FROM cards').all()) {
-    existingFiles.set(row.file_path, row);
+  // Guard: never create a stray empty knowledge.sqlite in a directory that is not a valid KB v2 root
+  if (!forceRebuild && !fs.existsSync(dbPath) && !fs.existsSync(path.join(kbDir, 'kb.manifest.yaml')) && !fs.existsSync(path.join(kbDir, 'cards')) && !fs.existsSync(path.join(kbDir, 'topics'))) {
+    return {
+      ok: true,
+      sqliteAvailable: false,
+      skippedSync: true,
+      wroteDb: false,
+      reason: 'not_a_kb_root',
+      elapsedMs: Date.now() - t0,
+      dbPath,
+      insertedOrUpdated: 0,
+      skippedUnchanged: 0,
+      removedCount: 0,
+      reviewEventsSynced: 0,
+      totals: { byKind: {}, edges: 0, tags: 0, entities: 0, reviewEvents: 0, topics: 0 },
+    };
   }
 
   const cardSources = [
@@ -327,6 +502,152 @@ function syncKbToSqlite(kbDir, { forceRebuild = false, refreshTopics = true } = 
     { kind: 'cognition', dir: path.join(kbDir, 'cards', 'cognition') },
     { kind: 'conflict', dir: path.join(kbDir, 'cards', 'conflicts') },
   ];
+  const reviewLogPath = path.join(kbDir, 'events', 'review-log.jsonl');
+  const reviewLogMtimeSize = computeFileMtimeSizeSig(reviewLogPath);
+  const { topicFiles, sig: topicsSig } = computeTopicsDirSignature(kbDir);
+
+  let repairIncompleteFts = false;
+  // Zero-write read-only fast-path check before touching SQLite write locks or WAL
+  if (!forceRebuild && fs.existsSync(dbPath)) {
+    const ro = openReadyKbDatabaseReadOnly(kbDir);
+    repairIncompleteFts = ro.reason === 'index_incomplete';
+    if (ro.db) {
+      try {
+        const schemaVerRow = ro.db.prepare("SELECT value FROM sync_meta WHERE key = 'indexer_schema_version'").get();
+        const revSigRow = ro.db.prepare("SELECT value FROM sync_meta WHERE key = 'review_log_mtime_size'").get();
+        const topicSigRow = ro.db.prepare("SELECT value FROM sync_meta WHERE key = 'topics_mtime_sig'").get();
+        const schemaOk = Boolean(schemaVerRow && schemaVerRow.value === INDEXER_SCHEMA_VERSION);
+        const reviewUnchanged = Boolean(revSigRow && revSigRow.value === reviewLogMtimeSize);
+        const topicsUnchanged = Boolean(topicSigRow && topicSigRow.value === topicsSig);
+
+        if (readOnly || (schemaOk && reviewUnchanged && topicsUnchanged)) {
+          let cardsUnchanged = true;
+          let cardCount = 0;
+          if (!readOnly) {
+            const existingRows = ro.db.prepare('SELECT file_path, file_mtime_ms FROM cards').all();
+            const existingMap = new Map();
+            for (const r of existingRows) existingMap.set(r.file_path, r.file_mtime_ms);
+            for (const src of cardSources) {
+              for (const absPath of listMdFiles(src.dir)) {
+                cardCount++;
+                const relPath = path.relative(kbDir, absPath).replace(/\\/g, '/');
+                const prevMtime = existingMap.get(relPath);
+                if (prevMtime === undefined) {
+                  cardsUnchanged = false;
+                  break;
+                }
+                const st = fs.statSync(absPath);
+                if (Math.floor(st.mtimeMs) !== prevMtime) {
+                  cardsUnchanged = false;
+                  break;
+                }
+              }
+              if (!cardsUnchanged) break;
+            }
+            if (cardsUnchanged && cardCount !== existingMap.size) {
+              cardsUnchanged = false;
+            }
+          }
+
+          if (readOnly || cardsUnchanged) {
+            const totalCards = ro.db.prepare('SELECT kind, COUNT(*) AS cnt FROM cards GROUP BY kind').all();
+            const totalEdges = ro.db.prepare('SELECT COUNT(*) AS cnt FROM edges').get().cnt;
+            const totalTags = ro.db.prepare('SELECT COUNT(*) AS cnt FROM card_tags').get().cnt;
+            const totalEntities = ro.db.prepare('SELECT COUNT(*) AS cnt FROM card_entities').get().cnt;
+            const totalReviewEvents = ro.db.prepare('SELECT COUNT(*) AS cnt FROM review_events').get().cnt;
+            const totalTopics = ro.db.prepare('SELECT COUNT(*) AS cnt FROM topics').get().cnt;
+            return {
+              ok: true,
+              sqliteAvailable: true,
+              skippedSync: true,
+              readOnlyChecked: true,
+              wroteDb: false,
+              rebuildMode: 'incremental',
+              elapsedMs: Date.now() - t0,
+              dbPath,
+              insertedOrUpdated: 0,
+              skippedUnchanged: readOnly ? totalCards.reduce((acc, r) => acc + Number(r.cnt || 0), 0) : cardCount,
+              removedCount: 0,
+              reviewEventsSynced: 0,
+              totals: {
+                byKind: Object.fromEntries(totalCards.map((r) => [r.kind, r.cnt])),
+                edges: totalEdges,
+                tags: totalTags,
+                entities: totalEntities,
+                reviewEvents: totalReviewEvents,
+                topics: totalTopics,
+              },
+            };
+          }
+        }
+      } catch {
+        if (readOnly) {
+          return {
+            ok: true,
+            sqliteAvailable: false,
+            skippedSync: true,
+            readOnlyChecked: true,
+            wroteDb: false,
+            elapsedMs: Date.now() - t0,
+            dbPath,
+            insertedOrUpdated: 0,
+            skippedUnchanged: 0,
+            removedCount: 0,
+            reviewEventsSynced: 0,
+            totals: { byKind: {}, edges: 0, tags: 0, entities: 0, reviewEvents: 0, topics: 0 },
+          };
+        }
+        // Fall through to full RW sync if schema/table missing or corrupt
+      } finally {
+        try { ro.db.close(); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  if (readOnly) {
+    return {
+      ok: true,
+      sqliteAvailable: false,
+      skippedSync: true,
+      readOnlyChecked: true,
+      wroteDb: false,
+      elapsedMs: Date.now() - t0,
+      dbPath,
+      insertedOrUpdated: 0,
+      skippedUnchanged: 0,
+      removedCount: 0,
+      reviewEventsSynced: 0,
+      totals: { byKind: {}, edges: 0, tags: 0, entities: 0, reviewEvents: 0, topics: 0 },
+    };
+  }
+
+  const useStagingRebuild = Boolean(forceRebuild && fs.existsSync(dbPath));
+  const stagingDbPath = useStagingRebuild
+    ? path.join(kbDir, '.index', `.knowledge.sqlite.rebuild-${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`)
+    : dbPath;
+
+  const cleanupStagingFiles = () => {
+    if (!useStagingRebuild) return;
+    for (const p of [stagingDbPath, `${stagingDbPath}-wal`, `${stagingDbPath}-shm`]) {
+      try {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const { db } = openKbDatabaseAtPath(stagingDbPath);
+
+  const schemaVerRow = db.prepare("SELECT value FROM sync_meta WHERE key = 'indexer_schema_version'").get();
+  const needsSchemaBackfill = repairIncompleteFts || !schemaVerRow || schemaVerRow.value !== INDEXER_SCHEMA_VERSION;
+  const prevReviewSigRow = db.prepare("SELECT value FROM sync_meta WHERE key = 'review_log_mtime_size'").get();
+  const prevTopicsSigRow = db.prepare("SELECT value FROM sync_meta WHERE key = 'topics_mtime_sig'").get();
+
+  const existingFiles = new Map();
+  for (const row of db.prepare('SELECT id, file_path, file_sha256, file_mtime_ms FROM cards').all()) {
+    existingFiles.set(row.file_path, row);
+  }
 
   const seenPaths = new Set();
   let insertedOrUpdated = 0;
@@ -365,6 +686,9 @@ function syncKbToSqlite(kbDir, { forceRebuild = false, refreshTopics = true } = 
   try {
     db.exec('BEGIN');
     inTx = true;
+    if (repairIncompleteFts) db.exec('DELETE FROM cards_fts');
+    const claimProjection = require('./kb-projection.cjs').projection(db);
+    if (needsSchemaBackfill) db.exec('DELETE FROM claim_versions; DELETE FROM source_versions');
 
     for (const src of cardSources) {
       for (const absPath of listMdFiles(src.dir)) {
@@ -374,14 +698,10 @@ function syncKbToSqlite(kbDir, { forceRebuild = false, refreshTopics = true } = 
         const mtimeMs = Math.floor(stat.mtimeMs);
         const prev = existingFiles.get(relPath);
 
-        if (prev && prev.file_mtime_ms === mtimeMs) {
-          skippedUnchanged++;
-          continue;
-        }
         const buf = fs.readFileSync(absPath);
         const hash = sha256(buf);
-        if (prev && prev.file_sha256 === hash) {
-          db.prepare('UPDATE cards SET file_mtime_ms = ? WHERE id = ?').run(mtimeMs, prev.id);
+        if (!needsSchemaBackfill && prev && prev.file_sha256 === hash) {
+          if (mtimeMs !== prev.file_mtime_ms) db.prepare('UPDATE cards SET file_mtime_ms = ? WHERE id = ?').run(mtimeMs, prev.id);
           skippedUnchanged++;
           continue;
         }
@@ -403,7 +723,7 @@ function syncKbToSqlite(kbDir, { forceRebuild = false, refreshTopics = true } = 
           invalidationText = extractBodySection(body, /^## 失效与更新条件/);
         } else {
           coreSummary = extractBodySection(body, /^## 冲突点/);
-          invalidationText = extractBodySection(body, /^## 折中思路/);
+          invalidationText = conflictDecision(body);
         }
 
         const primaryGrade = fm.primary_grade || null;
@@ -426,6 +746,14 @@ function syncKbToSqlite(kbDir, { forceRebuild = false, refreshTopics = true } = 
           legacy_meta: fm.legacy_meta || {},
           parameters: fm.parameters || null,
           claims: fm.claims || null,
+          subsystem: fm.subsystem || null,
+          secondary_subsystems: Array.isArray(fm.secondary_subsystems) ? fm.secondary_subsystems : [],
+          market_regime: fm.market_regime ?? null,
+          timeframe: fm.timeframe || null,
+          a_share_adaptation: fm.a_share_adaptation || null,
+          playbook_refs: Array.isArray(fm.playbook_refs) ? fm.playbook_refs : [],
+          hlg_rationale: fm.hlg_rationale || null,
+          hlg_meta: fm.hlg_meta || null,
         };
 
         upsertCardStmt.run(
@@ -467,6 +795,14 @@ function syncKbToSqlite(kbDir, { forceRebuild = false, refreshTopics = true } = 
           if (!Array.isArray(arr)) continue;
           for (const tag of arr) insTagStmt.run(id, axis, String(tag));
         }
+        if (fm.subsystem) {
+          insTagStmt.run(id, 'subsystem', String(fm.subsystem));
+        }
+        if (Array.isArray(fm.secondary_subsystems)) {
+          for (const secSub of fm.secondary_subsystems) {
+            if (secSub) insTagStmt.run(id, 'secondary_subsystem', String(secSub));
+          }
+        }
 
         delEntitiesStmt.run(id);
         const entityTokensList = [];
@@ -495,6 +831,7 @@ function syncKbToSqlite(kbDir, { forceRebuild = false, refreshTopics = true } = 
           tokenizeForFts(entityTokensList.join(' '))
         );
 
+        claimProjection.replace(id,buf.toString('utf8'));
         insertedOrUpdated++;
       }
     }
@@ -502,6 +839,7 @@ function syncKbToSqlite(kbDir, { forceRebuild = false, refreshTopics = true } = 
     for (const [oldPath, row] of existingFiles.entries()) {
       if (!seenPaths.has(oldPath)) {
         delFtsStmt.run(row.id);
+        claimProjection.remove(row.id);
         db.prepare('DELETE FROM cards WHERE id = ?').run(row.id);
         removedCount++;
       }
@@ -509,113 +847,139 @@ function syncKbToSqlite(kbDir, { forceRebuild = false, refreshTopics = true } = 
 
     const validCardIds = new Set(db.prepare('SELECT id FROM cards').all().map((r) => r.id));
 
-    // 同步 events/review-log.jsonl
-    const reviewLogPath = path.join(kbDir, 'events', 'review-log.jsonl');
+    // 同步 events/review-log.jsonl（mtime+size 短路，避免未改动时重复读取并哈希 1.47 MB 文件）
     let reviewEventsSynced = 0;
-    if (fs.existsSync(reviewLogPath)) {
-      const rBuf = fs.readFileSync(reviewLogPath);
-      const rHash = sha256(rBuf);
-      const prevHashRow = db.prepare("SELECT value FROM sync_meta WHERE key = 'review_log_sha256'").get();
-      if (!prevHashRow || prevHashRow.value !== rHash) {
-        db.exec('DELETE FROM review_events');
-        const insEv = db.prepare(`
-          INSERT OR REPLACE INTO review_events (
-            event_id, date, card_id, ledger_ref, evidence_chain_id,
-            regime, verdict, legacy_delta, legacy_score_after, note
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-        const lines = rBuf.toString('utf8').split(/\r?\n/).filter((l) => l.trim());
-        for (const line of lines) {
-          let ev = null;
-          try {
-            ev = JSON.parse(line);
-          } catch {
-            continue;
+    const reviewNeedsCheck =
+      needsSchemaBackfill ||
+      forceRebuild ||
+      !prevReviewSigRow ||
+      prevReviewSigRow.value !== reviewLogMtimeSize;
+    if (reviewNeedsCheck) {
+      if (fs.existsSync(reviewLogPath)) {
+        const rBuf = fs.readFileSync(reviewLogPath);
+        const rHash = sha256(rBuf);
+        const prevHashRow = db.prepare("SELECT value FROM sync_meta WHERE key = 'review_log_sha256'").get();
+        if (needsSchemaBackfill || forceRebuild || !prevHashRow || prevHashRow.value !== rHash) {
+          db.exec('DELETE FROM review_events');
+          const insEv = db.prepare(`
+            INSERT OR REPLACE INTO review_events (
+              event_id, date, card_id, ledger_ref, evidence_chain_id,
+              regime, verdict, legacy_delta, legacy_score_after, note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          const lines = rBuf.toString('utf8').split(/\r?\n/).filter((l) => l.trim());
+          for (const line of lines) {
+            let ev = null;
+            try {
+              ev = projectReviewEvent(JSON.parse(line));
+            } catch {
+              continue;
+            }
+            if (!ev || !ev.event_id || !validCardIds.has(ev.card_id)) continue;
+            insEv.run(
+              ev.event_id,
+              ev.date || '',
+              ev.card_id,
+              ev.ledger_ref || '',
+              ev.evidence_chain_id || '',
+              ev.regime || '',
+              ev.verdict || 'hold_boundary',
+              Number(ev.legacy_delta || 0),
+              ev.legacy_score_after ?? null,
+              ev.note || ''
+            );
+            reviewEventsSynced++;
           }
-          if (!ev || !ev.event_id || !validCardIds.has(ev.card_id)) continue;
-          insEv.run(
-            ev.event_id,
-            ev.date || '',
-            ev.card_id,
-            ev.ledger_ref || '',
-            ev.evidence_chain_id || 'EC-DEFAULT',
-            ev.regime || '',
-            ev.verdict || 'hold_boundary',
-            Number(ev.legacy_delta || 0),
-            ev.legacy_score_after ?? null,
-            ev.note || ''
-          );
-          reviewEventsSynced++;
+          // S4-06: cards.independent_chains 严格以卡片 Frontmatter epistemic.independent_chains 为唯一真源，不再基于 review_events 覆写
+          db.prepare("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('review_log_sha256', ?)").run(rHash);
         }
-        db.exec(`
-          UPDATE cards SET independent_chains = (
-            SELECT COUNT(DISTINCT evidence_chain_id) FROM review_events WHERE review_events.card_id = cards.id
-          ) WHERE kind = 'methodology'
-        `);
-        db.prepare("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('review_log_sha256', ?)").run(rHash);
+      } else {
+        db.exec('DELETE FROM review_events');
+        db.prepare("DELETE FROM sync_meta WHERE key = 'review_log_sha256'").run();
       }
+      db.prepare("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('review_log_mtime_size', ?)").run(reviewLogMtimeSize);
     }
 
-    // 同步 topics/T-*.md 与 topic_members
-    const topicFiles = listMdFiles(path.join(kbDir, 'topics'));
-    db.exec('DELETE FROM topic_members');
-    const upsertTopicStmt = db.prepare(`
-      INSERT INTO topics (id, title, chain_prefix, status, file_path, file_sha256, last_synthesized_at, last_card_event_at, consensus_summary)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        title=excluded.title, chain_prefix=excluded.chain_prefix, status=excluded.status,
-        file_path=excluded.file_path, file_sha256=excluded.file_sha256,
-        last_synthesized_at=excluded.last_synthesized_at, last_card_event_at=excluded.last_card_event_at,
-        consensus_summary=excluded.consensus_summary
-    `);
-    const insMemberStmt = db.prepare('INSERT OR IGNORE INTO topic_members (topic_id, card_id) VALUES (?, ?)');
+    // 同步 topics/T-*.md 与 topic_members（仅在 topics 或卡片有变化时更新，避免无条件 DELETE FROM topic_members）
+    const topicsNeedSync =
+      needsSchemaBackfill ||
+      forceRebuild ||
+      insertedOrUpdated > 0 ||
+      removedCount > 0 ||
+      !prevTopicsSigRow ||
+      prevTopicsSigRow.value !== topicsSig;
 
     const topicInfoList = [];
-    const seenTopicIds = new Set();
-    for (const tf of topicFiles) {
-      const buf = fs.readFileSync(tf);
-      const { frontmatter: fm, body } = parseFrontmatter(buf.toString('utf8'));
-      const tid = String(fm.id || path.basename(tf, '.md'));
-      const consensus = extractTopicConsensusText(body);
-      seenTopicIds.add(tid);
-      upsertTopicStmt.run(
-        tid,
-        String(fm.title || tid),
-        String(fm.chain_prefix || ''),
-        String(fm.status || 'dirty'),
-        path.relative(kbDir, tf).replace(/\\/g, '/'),
-        sha256(buf),
-        fm.last_synthesized_at || null,
-        fm.last_card_event_at || null,
-        consensus
-      );
-      topicInfoList.push({ id: tid, absPath: tf });
-    }
-    for (const row of db.prepare('SELECT id FROM topics').all()) {
-      if (!seenTopicIds.has(row.id)) {
-        db.prepare('DELETE FROM topics WHERE id = ?').run(row.id);
+    let topicCountFinal = topicFiles.length;
+    if (topicsNeedSync) {
+      db.exec('DELETE FROM topic_members');
+      const upsertTopicStmt = db.prepare(`
+        INSERT INTO topics (id, title, chain_prefix, status, file_path, file_sha256, last_synthesized_at, last_card_event_at, consensus_summary)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          title=excluded.title, chain_prefix=excluded.chain_prefix, status=excluded.status,
+          file_path=excluded.file_path, file_sha256=excluded.file_sha256,
+          last_synthesized_at=excluded.last_synthesized_at, last_card_event_at=excluded.last_card_event_at,
+          consensus_summary=excluded.consensus_summary
+      `);
+      const insMemberStmt = db.prepare('INSERT OR IGNORE INTO topic_members (topic_id, card_id) VALUES (?, ?)');
+
+      const seenTopicIds = new Set();
+      for (const tf of topicFiles) {
+        const buf = fs.readFileSync(tf);
+        const { frontmatter: fm, body } = parseFrontmatter(buf.toString('utf8'));
+        const tid = String(fm.id || path.basename(tf, '.md'));
+        const consensus = extractTopicConsensusText(body);
+        seenTopicIds.add(tid);
+        upsertTopicStmt.run(
+          tid,
+          String(fm.title || tid),
+          String(fm.chain_prefix || ''),
+          String(fm.status || 'dirty'),
+          path.relative(kbDir, tf).replace(/\\/g, '/'),
+          sha256(buf),
+          fm.last_synthesized_at || null,
+          fm.last_card_event_at || null,
+          consensus
+        );
+        topicInfoList.push({ id: tid, absPath: tf, topicKind: String(fm.topic_kind || 'industry') });
       }
+      for (const row of db.prepare('SELECT id FROM topics').all()) {
+        if (!seenTopicIds.has(row.id)) {
+          db.prepare('DELETE FROM topics WHERE id = ?').run(row.id);
+        }
+      }
+
+      const cogCards = db.prepare("SELECT id, extra_json FROM cards WHERE kind = 'cognition'").all();
+      for (const c of cogCards) {
+        let parsedExtra = {};
+        try {
+          parsedExtra = JSON.parse(c.extra_json || '{}');
+        } catch {
+          // ignore
+        }
+        for (const tid of parsedExtra.topics || []) {
+          if (seenTopicIds.has(tid)) insMemberStmt.run(tid, c.id);
+        }
+      }
+      topicCountFinal = topicInfoList.length;
+      db.prepare("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('topics_mtime_sig', ?)").run(topicsSig);
+    } else {
+      topicCountFinal = db.prepare('SELECT COUNT(*) AS cnt FROM topics').get().cnt;
     }
 
-    const cogCards = db.prepare("SELECT id, extra_json FROM cards WHERE kind = 'cognition'").all();
-    for (const c of cogCards) {
-      let parsedExtra = {};
-      try {
-        parsedExtra = JSON.parse(c.extra_json || '{}');
-      } catch {
-        // ignore
-      }
-      for (const tid of parsedExtra.topics || []) {
-        if (seenTopicIds.has(tid)) insMemberStmt.run(tid, c.id);
-      }
-    }
-
+    db.prepare("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('indexer_schema_version', ?)").run(INDEXER_SCHEMA_VERSION);
     db.prepare("INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('last_sync_at', ?)").run(new Date().toISOString());
+    publishGeneration(db,kbDir);
     db.exec('COMMIT');
     inTx = false;
 
-    if (refreshTopics && (insertedOrUpdated > 0 || removedCount > 0 || forceRebuild)) {
-      refreshTopicAutoSections(db, kbDir, topicInfoList, { markDirtyOnChange: !forceRebuild });
+    const shouldRefreshTopics =
+      refreshTopics && topicInfoList.length > 0 && (insertedOrUpdated > 0 || removedCount > 0 || forceRebuild);
+
+    // S4-06: T-*.md 写盘移出核心 SQLite 写事务，增量模式直接以独立原子写+短事务完成；staging 重建延后至切换成功后再写盘
+    if (shouldRefreshTopics && !useStagingRebuild) {
+      refreshTopicAutoSections(db, kbDir, topicInfoList, { markDirtyOnChange: !forceRebuild, now });
     }
 
     const totalCards = db.prepare('SELECT kind, COUNT(*) AS cnt FROM cards GROUP BY kind').all();
@@ -624,10 +988,109 @@ function syncKbToSqlite(kbDir, { forceRebuild = false, refreshTopics = true } = 
     const totalEntities = db.prepare('SELECT COUNT(*) AS cnt FROM card_entities').get().cnt;
     const totalReviewEvents = db.prepare('SELECT COUNT(*) AS cnt FROM review_events').get().cnt;
 
+    // Checkpoint cleanly after write so read-only readers see fresh state immediately
+    try {
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      // non-fatal if another reader holds snapshot
+    }
+
+    if (useStagingRebuild) {
+      db.exec('PRAGMA journal_mode = DELETE');
+    }
     db.close();
+
+    if (useStagingRebuild) {
+      // Acquire exclusive write lock on live DB and switch off WAL cleanly before atomic swap (fails closed if busy/locked)
+      const sqliteMod = getNativeSqliteModule();
+      let liveDb = null;
+      let switchedLiveToDelete = false;
+      let swappedOk = false;
+      try {
+        try {
+          liveDb = new sqliteMod.DatabaseSync(dbPath);
+          liveDb.exec('PRAGMA busy_timeout = 5000');
+          liveDb.exec('BEGIN IMMEDIATE');
+          liveDb.exec('COMMIT');
+          liveDb.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+          liveDb.exec('PRAGMA journal_mode = DELETE');
+          switchedLiveToDelete = true;
+          liveDb.close();
+          liveDb = null;
+        } catch (probeErr) {
+          if (liveDb) {
+            try { liveDb.close(); } catch {}
+            liveDb = null;
+          }
+          const msg = String(probeErr?.message || '');
+          const isCorrupt = /not a database|malformed/i.test(msg);
+          if (!isCorrupt) throw probeErr;
+          // Corrupted derived SQLite file cannot enter a transaction; clean sidecars before atomic swap
+          for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
+            if (fs.existsSync(sidecar)) fs.unlinkSync(sidecar);
+          }
+        }
+        // Only retry the atomic swap. A reopened live database can have new
+        // journal contents even when the main file's timestamps are unchanged.
+        renameSyncWithRetry(stagingDbPath, dbPath, () => {
+          if (['-wal', '-shm', '-journal'].some(suffix => fs.existsSync(dbPath + suffix))) {
+            throw Object.assign(new Error('索引等待切换时出现 SQLite 日志，需重新检查当前索引。'),
+              {code:'TARGET_CHANGED_DURING_RETRY', statusCode:409});
+          }
+        });
+        swappedOk = true;
+        // Re-enable WAL mode on swapped database cleanly
+        const swapped = openKbDatabaseAtPath(dbPath);
+        swapped.db.close();
+      } catch (swapErr) {
+        if (liveDb) {
+          try { liveDb.close(); } catch {}
+          liveDb = null;
+        }
+        // A different writer may now own the path. Do not reopen it to change journal mode.
+        if (swapErr.code === 'TARGET_CHANGED_DURING_RETRY') throw swapErr;
+        // If renameSync failed on Windows after switching liveDb to DELETE, restore WAL mode on liveDb
+        if (switchedLiveToDelete && !swappedOk && fs.existsSync(dbPath)) {
+          let restoreDb = null;
+          try {
+            restoreDb = new sqliteMod.DatabaseSync(dbPath);
+            restoreDb.exec('PRAGMA busy_timeout = 5000');
+            restoreDb.exec('PRAGMA journal_mode = WAL');
+          } catch {
+            // best-effort WAL restoration
+          } finally {
+            if (restoreDb) {
+              try { restoreDb.close(); } catch {}
+            }
+          }
+        }
+        cleanupStagingFiles();
+        throw new Error(`知识库临时索引重建切换已安全中止（现有索引未受影响）：${swapErr.message}`);
+      } finally {
+        cleanupStagingFiles();
+      }
+
+      if (shouldRefreshTopics) {
+        const postSwap = openKbDatabaseAtPath(dbPath);
+        try {
+          refreshTopicAutoSections(postSwap.db, kbDir, topicInfoList, { markDirtyOnChange: !forceRebuild, now });
+          try {
+            postSwap.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+          } catch {
+            // non-fatal
+          }
+        } finally {
+          postSwap.db.close();
+        }
+      }
+    }
+
     return {
       ok: true,
       sqliteAvailable: true,
+      skippedSync: false,
+      wroteDb: true,
+      rebuildMode: useStagingRebuild ? 'staging_swap' : 'incremental',
       elapsedMs: Date.now() - t0,
       dbPath,
       insertedOrUpdated,
@@ -640,7 +1103,7 @@ function syncKbToSqlite(kbDir, { forceRebuild = false, refreshTopics = true } = 
         tags: totalTags,
         entities: totalEntities,
         reviewEvents: totalReviewEvents,
-        topics: topicInfoList.length,
+        topics: topicCountFinal,
       },
     };
   } catch (err) {
@@ -656,16 +1119,35 @@ function syncKbToSqlite(kbDir, { forceRebuild = false, refreshTopics = true } = 
     } catch {
       // ignore
     }
+    cleanupStagingFiles();
     throw err;
   }
 }
 
 /**
  * 刷新所有活视图 topics/T-*.md 中的 <!-- AUTO-GENERATED:START/END --> 区块
+ * S4-06：严格分离三阶段（只读计算 -> 事务外原子落盘 -> 独立短事务更新 topics 与 sync_meta）
  */
-function refreshTopicAutoSections(db, kbDir, topicInfoList, { markDirtyOnChange = true } = {}) {
+function conflictDecision(body) {
+  const amendments = extractBodySection(body, /^## 增订记录/);
+  const original = extractBodySection(body, /^## 折中思路/);
+  return amendments ? ['增订记录', amendments, '原折中思路与判别变量', original].join('\n') : original;
+}
+
+function topicDisputesStmt(db) {
+  return db.prepare([
+    'WITH related AS (SELECT card_id FROM topic_members WHERE topic_id = ?),',
+    'opposite AS (SELECT e.target_id AS id FROM edges e JOIN related r ON r.card_id=e.source_id',
+    " WHERE e.edge_type='conflicts_with' UNION SELECT e.source_id FROM edges e",
+    " JOIN related r ON r.card_id=e.target_id WHERE e.edge_type='conflicts_with')",
+    'SELECT c.id,c.id AS target_id,c.title,c.kind,c.num,c.invalidation_text AS currentDecision,c.file_sha256',
+    'FROM opposite JOIN cards c ON c.id=opposite.id ORDER BY c.id',
+  ].join(' '));
+}
+
+function refreshTopicAutoSections(db, kbDir, topicInfoList, { markDirtyOnChange = true, now = new Date() } = {}) {
   const getMembersStmt = db.prepare(`
-    SELECT c.id, c.num, c.title, c.status, c.primary_grade, c.sub_kind, c.ingested_at, c.updated_at, c.valid_until
+    SELECT c.id, c.num, c.title, c.file_sha256, c.status, c.primary_grade, c.sub_kind, c.ingested_at, c.updated_at, c.valid_until
     FROM topic_members tm
     JOIN cards c ON c.id = tm.card_id
     WHERE tm.topic_id = ?
@@ -679,26 +1161,21 @@ function refreshTopicAutoSections(db, kbDir, topicInfoList, { markDirtyOnChange 
     WHERE tm.topic_id = ?
     ORDER BY e.target_id
   `);
-  const getLinkedConflictsStmt = db.prepare(`
-    SELECT DISTINCT e.target_id, cf.title
-    FROM topic_members tm
-    JOIN edges e ON e.source_id = tm.card_id AND e.edge_type = 'conflicts_with'
-    LEFT JOIN cards cf ON cf.id = e.target_id
-    WHERE tm.topic_id = ?
-    ORDER BY e.target_id
-  `);
-  const updateTopicMetaStmt = db.prepare(
-    'UPDATE topics SET status = ?, last_card_event_at = ?, file_sha256 = ? WHERE id = ?'
-  );
+  const getDisputes = topicDisputesStmt(db);
 
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayCnDate(now);
+  const pendingWrites = [];
 
   for (const t of topicInfoList) {
+    if (t.topicKind === 'meta_router') continue;
     const members = getMembersStmt.all(t.id);
     const active = members.filter((m) => m.status === 'active');
     const inactive = members.filter((m) => m.status !== 'active');
     const methods = getLinkedMethodsStmt.all(t.id);
-    const conflicts = getLinkedConflictsStmt.all(t.id);
+    const disputes = getDisputes.all(t.id);
+    const conflicts = disputes.filter(r => r.kind === 'conflict');
+    const disagreements = disputes.filter(r => r.kind !== 'conflict');
+    const memberVersion = sha256(JSON.stringify([...members,...disputes].map(m => [m.id,m.file_sha256]).sort()));
 
     const lines = [
       '<!-- AUTO-GENERATED:START -->',
@@ -728,7 +1205,6 @@ function refreshTopicAutoSections(db, kbDir, topicInfoList, { markDirtyOnChange 
     if (methods.length > 0) {
       lines.push(
         `- **关联方法论（${methods.length} 张）**：${methods
-          .slice(0, 15)
           .map((m) => `${m.target_id}（${(m.title || '').slice(0, 18)}）`)
           .join(' / ')}`
       );
@@ -738,42 +1214,92 @@ function refreshTopicAutoSections(db, kbDir, topicInfoList, { markDirtyOnChange 
     if (conflicts.length > 0) {
       lines.push(`- **关联冲突矩阵**：${conflicts.map((cf) => `${cf.target_id}（${cf.title || ''}）`).join(' / ')}`);
     }
+    if (disagreements.length > 0) {
+      lines.push('- **卡间分歧**：' + disagreements.map(c => c.id + '（' + c.title + '）').join(' / '));
+    }
     lines.push('<!-- AUTO-GENERATED:END -->');
 
     const raw = fs.readFileSync(t.absPath, 'utf8');
-    const autoBlock = lines.join('\n');
-    const replaced = /<!-- AUTO-GENERATED:START -->[\s\S]*?<!-- AUTO-GENERATED:END -->/.test(raw)
-      ? raw.replace(/<!-- AUTO-GENERATED:START -->[\s\S]*?<!-- AUTO-GENERATED:END -->/, autoBlock)
-      : `${raw.trimEnd()}\n\n${autoBlock}\n`;
-
-    if (replaced !== raw) {
-      const { frontmatter: fm, body } = parseFrontmatter(replaced);
-      fm.member_count_snapshot = members.length;
-      if (markDirtyOnChange && fm.status === 'synced') {
-        fm.status = 'dirty';
-        fm.last_card_event_at = today;
+    const autoBlock = lines.join(raw.includes('\r\n') ? '\r\n' : '\n');
+    const starts = [...raw.matchAll(/^<!-- AUTO-GENERATED:START -->\r?$/gm)];
+    const ends = [...raw.matchAll(/^<!-- AUTO-GENERATED:END -->\r?$/gm)];
+    if (starts.length !== 1 || ends.length !== 1 || starts[0].index >= ends[0].index) continue;
+    const replaced = raw.slice(0,starts[0].index) + autoBlock + raw.slice(ends[0].index + '<!-- AUTO-GENERATED:END -->'.length);
+    const { frontmatter: fm } = parseFrontmatter(raw);
+    const latest = members.map(m => m.updated_at || m.ingested_at || '').sort().at(-1)?.slice(0,10) || '';
+    const changed = fm.member_version_hash ? fm.member_version_hash !== memberVersion :
+      latest > String(fm.last_card_event_at || '') || (markDirtyOnChange && raw !== replaced);
+    if (replaced !== raw || fm.member_version_hash !== memberVersion) {
+      const fields = {member_count_snapshot:members.length,member_version_hash:memberVersion};
+      if (changed) {
+        const previous = fm.last_card_event_at || '';
+        const date = !fm.member_version_hash && !markDirtyOnChange ? (latest || today) : today;
+        fields.dirty_since = fm.status === 'dirty' ? fm.dirty_since || previous || date : date;
+        fields.status = fm.status = 'dirty';
+        fields.last_card_event_at = fm.last_card_event_at = previous > date ? previous : date;
       }
-      const finalText = stringifyFrontmatter(fm, body);
-      fs.writeFileSync(t.absPath, finalText, 'utf8');
-      updateTopicMetaStmt.run(
-        String(fm.status || 'dirty'),
-        fm.last_card_event_at || null,
-        sha256(Buffer.from(finalText, 'utf8')),
-        t.id
-      );
+      const finalText = edits.patchScalars(replaced, fields);
+      pendingWrites.push({
+        id: t.id,
+        absPath: t.absPath,
+        beforeHash:sha256(raw),
+        finalText,
+        status: String(fm.status || 'dirty'),
+        lastCardEventAt: fm.last_card_event_at || null,
+        fileSha256: sha256(Buffer.from(finalText, 'utf8')),
+      });
     }
   }
+
+  if (pendingWrites.length === 0) {
+    return { updatedCount: 0 };
+  }
+
+  // 在 SQLite 写事务之外原子落盘所有 T-*.md
+  for (const item of pendingWrites) {
+    if (sha256(fs.readFileSync(item.absPath)) !== item.beforeHash) throw edits.conflict('专题发生变化，请重新同步。');
+    atomicWriteFileSync(item.absPath, item.finalText, 'utf8');
+  }
+
+  // 落盘完成后，以独立短事务同步写回 topics 元数据与 topics_mtime_sig
+  const { sig: updatedTopicsSig } = computeTopicsDirSignature(kbDir);
+  const updateTopicMetaStmt = db.prepare(
+    'UPDATE topics SET status = ?, last_card_event_at = ?, file_sha256 = ? WHERE id = ?'
+  );
+  const updateTopicsSigStmt = db.prepare(
+    "INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('topics_mtime_sig', ?)"
+  );
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const item of pendingWrites) {
+      updateTopicMetaStmt.run(item.status, item.lastCardEventAt, item.fileSha256, item.id);
+    }
+    updateTopicsSigStmt.run(updatedTopicsSig);
+    publishGeneration(db,kbDir);
+    db.exec('COMMIT');
+  } catch (txErr) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw txErr;
+  }
+
+  return { updatedCount: pendingWrites.length };
 }
 
 /**
  * 列出所有产业链活视图及其成员卡/关联方法论与冲突（支持 SQLite 与内存双模）
  */
-function listTopics(kbDir) {
+function listTopics(kbDirInput) {
+  const kbDir = resolveAuthoritativeKbDir(kbDirInput);
   const topicsDir = path.join(kbDir, 'topics');
   if (!fs.existsSync(topicsDir)) return [];
 
-  if (isNativeSqliteAvailable()) {
-    const { db } = openKbDatabase(kbDir);
+  const ro = openReadyKbDatabaseReadOnly(kbDir);
+  if (ro.db) {
+    const db = ro.db;
     try {
       const topicRows = db.prepare('SELECT * FROM topics ORDER BY id ASC').all();
       const getMembersStmt = db.prepare(`
@@ -791,14 +1317,7 @@ function listTopics(kbDir) {
         WHERE tm.topic_id = ?
         ORDER BY e.target_id
       `);
-      const getLinkedConflictsStmt = db.prepare(`
-        SELECT DISTINCT e.target_id AS id, cf.num, cf.title
-        FROM topic_members tm
-        JOIN edges e ON e.source_id = tm.card_id AND e.edge_type = 'conflicts_with'
-        LEFT JOIN cards cf ON cf.id = e.target_id
-        WHERE tm.topic_id = ?
-        ORDER BY e.target_id
-      `);
+      const getDisputes = topicDisputesStmt(db);
 
       return topicRows.map((tr) => {
         const members = getMembersStmt.all(tr.id).map((m) => ({
@@ -807,7 +1326,7 @@ function listTopics(kbDir) {
           num: m.num,
           title: m.title,
           status: m.status,
-          primaryGrade: m.primary_grade || 'C',
+          primaryGrade: m.primary_grade || 'U',
           subKind: m.sub_kind,
           ingestedAt: m.ingested_at || '',
           updatedAt: m.updated_at || '',
@@ -823,7 +1342,10 @@ function listTopics(kbDir) {
           legacyScore: m.legacy_score ?? null,
           status: m.status || 'active',
         }));
-        const linkedConflicts = getLinkedConflictsStmt.all(tr.id).map((cf) => ({
+        const disputes = getDisputes.all(tr.id);
+        const linkedDisagreements = disputes.filter(r=>r.kind !== 'conflict').map(({id,title})=>({id,title}));
+        const linkedConflicts = disputes.filter(r=>r.kind === 'conflict').map((cf) => ({
+          currentDecision:cf.currentDecision,
           id: cf.id,
           legacyId: toLegacyId(cf.id, cf.num),
           title: cf.title || '',
@@ -839,6 +1361,7 @@ function listTopics(kbDir) {
           lastSynthesizedAt: tr.last_synthesized_at || null,
           lastCardEventAt: tr.last_card_event_at || null,
           consensusSummary: tr.consensus_summary || '',
+          ...edits.topicDetails(fs.readFileSync(path.join(kbDir, tr.file_path), 'utf8')),
           memberCount: members.length,
           activeCount: activeMembers.length,
           inactiveCount: inactiveMembers.length,
@@ -846,6 +1369,7 @@ function listTopics(kbDir) {
           inactiveMembers,
           linkedMethods,
           linkedConflicts,
+          linkedDisagreements,
         };
       });
     } finally {
@@ -856,6 +1380,13 @@ function listTopics(kbDir) {
   // 无原生 SQLite 时的内存降级实现
   const cogFiles = listMdFiles(path.join(kbDir, 'cards', 'cognition'));
   const cogCards = cogFiles.map((f) => parseFrontmatter(fs.readFileSync(f, 'utf8')).frontmatter);
+  const cardInfo = new Map(cogCards.map(c=>[c.id,c]));
+  for (const folder of ['methodology','conflicts']) {
+    for (const file of listMdFiles(path.join(kbDir,'cards',folder))) {
+      const {frontmatter:fm,body} = parseFrontmatter(fs.readFileSync(file,'utf8'));
+      cardInfo.set(fm.id,{...fm,currentDecision:folder==='conflicts' ? conflictDecision(body) : undefined});
+    }
+  }
   return listMdFiles(topicsDir).map((tf) => {
     const { frontmatter: fm, body } = parseFrontmatter(fs.readFileSync(tf, 'utf8'));
     const tid = String(fm.id || path.basename(tf, '.md'));
@@ -867,7 +1398,7 @@ function listTopics(kbDir) {
         num: Number(c.num || 0),
         title: String(c.title || ''),
         status: String(c.status || 'active'),
-        primaryGrade: c.primary_grade || 'C',
+        primaryGrade: c.primary_grade || 'U',
         subKind: c.claim_type || 'mixed_fact_forecast',
         ingestedAt: c.ingested_at || '',
         updatedAt: c.updated_at || '',
@@ -876,6 +1407,20 @@ function listTopics(kbDir) {
       }));
     const activeMembers = members.filter((m) => m.status === 'active');
     const inactiveMembers = members.filter((m) => m.status !== 'active');
+    const ids = new Set(members.map(m=>m.id)), links = new Set(), methods = new Set();
+    for (const c of cardInfo.values()) {
+      for (const rel of c.relations || []) {
+        if (rel?.type === 'uses_method' && ids.has(c.id)) methods.add(rel.target);
+        if (rel?.type !== 'conflicts_with') continue;
+        if (ids.has(c.id)) links.add(rel.target);
+        if (ids.has(rel.target)) links.add(c.id);
+      }
+    }
+    const toRows = set => [...set].filter(id=>cardInfo.has(id)).sort().map(id=>{
+      const row = cardInfo.get(id);
+      return {id,legacyId:toLegacyId(id,row.num),title:row.title || '',currentDecision:row.currentDecision};
+    });
+    const disputes = toRows(links);
     return {
       id: tid,
       slug: path.basename(tf, '.md').replace(/^T[-:]/, ''),
@@ -886,21 +1431,23 @@ function listTopics(kbDir) {
       lastSynthesizedAt: fm.last_synthesized_at || null,
       lastCardEventAt: fm.last_card_event_at || null,
       consensusSummary: extractTopicConsensusText(body),
+      ...edits.topicDetails(fs.readFileSync(tf, 'utf8')),
       memberCount: members.length,
       activeCount: activeMembers.length,
       inactiveCount: inactiveMembers.length,
       activeMembers,
       inactiveMembers,
-      linkedMethods: [],
-      linkedConflicts: [],
+      linkedMethods: toRows(methods),
+      linkedConflicts: disputes.filter(r=>r.id.startsWith('CF:')),
+      linkedDisagreements: disputes.filter(r=>!r.id.startsWith('CF:')),
     };
   });
 }
 
 /**
- * 保存活视图共识摘要：替换 <!-- AUTO-GENERATED:START --> 上方内容，更新 YAML status: "synced" 与 last_synthesized_at，并重新同步 SQLite
+ * 只修订共识段，沿用统一写入事务和快照。
  */
-function saveTopicConsensusSummary(kbDir, topicId, summaryMarkdown) {
+function saveTopicConsensusSummary(kbDir, topicId, summaryMarkdown, options = {}) {
   const topicsDir = path.join(kbDir, 'topics');
   if (!fs.existsSync(topicsDir)) {
     throw new Error('未找到活视图目录 kb/topics/');
@@ -933,47 +1480,34 @@ function saveTopicConsensusSummary(kbDir, topicId, summaryMarkdown) {
     throw new Error(`未找到活视图专题：${rawId}`);
   }
 
-  const { frontmatter: fm, body } = targetParsed;
-  const marker = '<!-- AUTO-GENERATED:START -->';
-  const markerIdx = body.indexOf(marker);
-  const autoSection =
-    markerIdx >= 0
-      ? body.slice(markerIdx).trim()
-      : `${marker}\n（由 kb-sqlite 同步引擎自动填充）\n<!-- AUTO-GENERATED:END -->`;
-
-  const formattedTop = /^##\s+一、/.test(cleanSummary)
-    ? cleanSummary
-    : /^##\s+/.test(cleanSummary)
-    ? cleanSummary
-    : `## 一、当前核心共识与多空张力\n\n${cleanSummary}`;
-
-  const nextBody = `${formattedTop}\n\n${autoSection}`;
-  const nowIso = new Date().toISOString();
-  fm.status = 'synced';
-  fm.last_synthesized_at = nowIso;
-
-  const finalContent = stringifyFrontmatter(fm, nextBody);
-  const tmpPath = `${targetFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmpPath, finalContent, 'utf8');
-  fs.renameSync(tmpPath, targetFile);
-
-  syncKbToSqlite(kbDir, { forceRebuild: false, refreshTopics: false });
-  const updatedTopic = listTopics(kbDir).find((t) => t.id === String(fm.id)) || null;
-
-  return {
-    ok: true,
-    topicId: String(fm.id),
-    filePath: path.relative(kbDir, targetFile).replace(/\\/g, '/'),
-    status: 'synced',
-    lastSynthesizedAt: nowIso,
-    topic: updatedTopic,
-  };
+  const { PATHS } = require('../app-paths.cjs');
+  if (path.relative(PATHS.kbDir, kbDir) !== '') throw edits.conflict('工作区已切换，请重新载入。');
+  const before = fs.readFileSync(targetFile, 'utf8');
+  const stamp = new Date().toISOString();
+  const fm = parseFrontmatter(before).frontmatter;
+  if (fm.id !== targetParsed.frontmatter.id || path.basename(targetFile).toLowerCase() === 't-regime-router.md') {
+    throw edits.conflict('总控路由或已变动专题禁止摘要覆盖。');
+  }
+  const after = edits.editTopic(before, cleanSummary, options.expectedTargetSha256, stamp);
+  const filePath = path.relative(kbDir, targetFile).replace(/\\/g, '/');
+  const result = after === before ? { committed: false } : require('../writer.cjs').commitMutationPlan({
+    ok: true, action: 'kb.topic.saveSummary', kbMode: 'v2', date: stamp.slice(0, 10),
+    targetIds: [fm.id], summaryBullets: ['修订共识摘要 ' + fm.id],
+    files: { kb_topic: { path: targetFile, label: 'kb/' + filePath, existedBefore: true, before, after,
+      preserveBytes: true, versionBefore: fm.last_synthesized_at, versionAfter: stamp } }
+  }, { expectedWorkspaceRoot: PATHS.projectRoot });
+  let topic;
+  try { topic = listTopics(kbDir).find(t => t.id === fm.id); } catch { /* projection pending */ }
+  return { ok: true, ...result, topicId: fm.id, filePath,
+    status: result.committed ? 'synced' : fm.status, lastSynthesizedAt: result.committed ? stamp : fm.last_synthesized_at,
+    topic: { ...topic, id: fm.id, ...edits.topicDetails(after) } };
 }
 
 /**
  * 读取单卡的逐日复盘实证时间轴（events/review-log.jsonl）+ SQLite 入/出有向图谱边
  */
-function getCardTimeline(kbDir, cardId) {
+function getCardTimeline(kbDirInput, cardId, { asOf = Date.now() } = {}) {
+  const kbDir = resolveAuthoritativeKbDir(kbDirInput);
   const rawInput = String(cardId || '').trim();
   if (!rawInput) {
     throw new Error('cardId 不能为空');
@@ -984,8 +1518,9 @@ function getCardTimeline(kbDir, cardId) {
   let outEdges = [];
   let inEdges = [];
 
-  if (isNativeSqliteAvailable()) {
-    const { db } = openKbDatabase(kbDir);
+  const ro = openReadyKbDatabaseReadOnly(kbDir);
+  if (ro.db) {
+    const db = ro.db;
     try {
       cardRow = db.prepare('SELECT * FROM cards WHERE id = ?').get(normalizedId);
       if (!cardRow && /^\d{1,3}$/.test(rawInput)) {
@@ -1129,7 +1664,9 @@ function getCardTimeline(kbDir, cardId) {
     .filter((ev) => ev && ev.card_id === normalizedId)
     .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || String(b.event_id || '').localeCompare(String(a.event_id || '')));
 
-  const events = allEvents.map((ev) => ({
+  const annotated = require('./kb-review-corrections.cjs').annotateHistory(kbDir, allEvents, asOf);
+  const events = annotated.map((ev) => ({
+    ...(ev.historicalCorrection ? { historicalCorrection:ev.historicalCorrection } : {}),
     eventId: ev.event_id || '',
     date: ev.date || '',
     cardId: ev.card_id,
@@ -1137,10 +1674,13 @@ function getCardTimeline(kbDir, cardId) {
     evidenceChainId: ev.evidence_chain_id || '',
     regime: ev.regime || '',
     verdict: ev.verdict || 'hold_boundary',
-    legacyDelta: Number(ev.legacy_delta || 0),
-    legacyScoreAfter: ev.legacy_score_after ?? null,
+    legacyDelta: ev.historicalCorrection?.delta ?? Number(ev.legacy_delta || 0),
+    legacyScoreAfter: ev.historicalCorrection?.after ?? ev.legacy_score_after ?? null,
     rawLabel: ev.raw_label || '',
-    note: ev.note || '',
+    note: (ev.historicalCorrection
+      ? '【历史更正 · '+ev.historicalCorrection.recordedAt.slice(0,10)+' 登记】'+
+        ev.historicalCorrection.before+' → '+ev.historicalCorrection.after+'。当前分数不变，不计新增验证。原记录　'
+      : '')+(ev.note || ''),
   }));
 
   const chains = new Set(events.map((e) => e.evidenceChainId).filter(Boolean));
@@ -1174,7 +1714,7 @@ function getCardTimeline(kbDir, cardId) {
     },
     summary: {
       eventCount: events.length,
-      independentChains: chains.size,
+      independentChains: cardRow?.independent_chains ?? chains.size,
       confirmedCount,
       falsifiedCount,
       holdCount,
@@ -1185,12 +1725,14 @@ function getCardTimeline(kbDir, cardId) {
 /**
  * 主动时效巡检：列出已到期或到复核日期的活跃认知卡（支持 SQLite 与内存双模）
  */
-function checkStaleCognition(kbDir, asOfDate = null) {
-  const today = asOfDate || new Date().toISOString().slice(0, 10);
+function checkStaleCognition(kbDirInput, asOfDate = null, options = {}) {
+  const kbDir = resolveAuthoritativeKbDir(kbDirInput);
+  const today = resolveAsOfCnDate(asOfDate, options?.now);
   let rows = [];
 
-  if (isNativeSqliteAvailable()) {
-    const { db } = openKbDatabase(kbDir);
+  const ro = openReadyKbDatabaseReadOnly(kbDir);
+  if (ro.db) {
+    const db = ro.db;
     try {
       rows = db
         .prepare(
@@ -1212,7 +1754,7 @@ function checkStaleCognition(kbDir, asOfDate = null) {
         num: Number(fm.num || 0),
         title: String(fm.title || ''),
         sub_kind: fm.claim_type || 'mixed_fact_forecast',
-        primary_grade: fm.primary_grade || 'C',
+        primary_grade: fm.primary_grade || 'U',
         ingested_at: fm.ingested_at || '',
         updated_at: fm.updated_at || '',
         valid_until: fm.valid_until || null,
@@ -1228,8 +1770,8 @@ function checkStaleCognition(kbDir, asOfDate = null) {
     title: r.title,
     subKind: r.sub_kind,
     sub_kind: r.sub_kind,
-    primaryGrade: r.primary_grade || 'C',
-    primary_grade: r.primary_grade || 'C',
+    primaryGrade: r.primary_grade || 'U',
+    primary_grade: r.primary_grade || 'U',
     ingestedAt: r.ingested_at || '',
     ingested_at: r.ingested_at || '',
     updatedAt: r.updated_at || '',
@@ -1261,8 +1803,15 @@ function checkStaleCognition(kbDir, asOfDate = null) {
 module.exports = {
   isNativeSqliteAvailable,
   getSqliteProbeInfo,
+  resolveAuthoritativeKbDir,
   openKbDatabase,
+  openKbDatabaseReadOnly,
+  openReadyKbDatabaseReadOnly,
+  conflictDecision,
+  sourceHash,
+  sourceGeneration,
   syncKbToSqlite,
+  refreshTopicAutoSections,
   listTopics,
   saveTopicConsensusSummary,
   getCardTimeline,
@@ -1270,4 +1819,5 @@ module.exports = {
   extractBodySection,
   toLegacyId,
   normalizeKbCardId,
+  todayCnDate,
 };

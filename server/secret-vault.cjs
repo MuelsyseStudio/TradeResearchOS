@@ -28,7 +28,7 @@ function getKeyStorePath() {
   return path.join(os.homedir(), '.config', 'ResearchWorkbench', '.srw-vault-key');
 }
 
-function getMasterKey() {
+function getMasterKeyReadOnly() {
   if (cachedMasterKey) return cachedMasterKey;
   const keyPath = getKeyStorePath();
   try {
@@ -39,6 +39,17 @@ function getMasterKey() {
         return cachedMasterKey;
       }
     }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function getMasterKey() {
+  const existing = getMasterKeyReadOnly();
+  if (existing) return existing;
+  const keyPath = getKeyStorePath();
+  try {
     fs.mkdirSync(path.dirname(keyPath), { recursive: true });
     const raw = crypto.randomBytes(32);
     fs.writeFileSync(keyPath, raw.toString('hex') + '\n', { encoding: 'utf8', mode: 0o600 });
@@ -84,7 +95,8 @@ function decryptSecret(stored) {
     const iv = Buffer.from(parts[0], 'base64');
     const tag = Buffer.from(parts[1], 'base64');
     const enc = Buffer.from(parts[2], 'base64');
-    const key = getMasterKey();
+    const key = getMasterKeyReadOnly();
+    if (!key) return '';
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
     decipher.setAuthTag(tag);
     return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');

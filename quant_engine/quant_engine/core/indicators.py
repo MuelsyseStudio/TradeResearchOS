@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import numpy as np
 
+from .accelerator import get_indicator_kernels
+
 
 def _as_float_array(values: list[float] | np.ndarray) -> np.ndarray:
-    return np.asarray(values, dtype=np.float64)
+    return np.ascontiguousarray(values, dtype=np.float64)
 
 
 def sma(values: list[float] | np.ndarray, period: int) -> np.ndarray:
@@ -21,9 +23,12 @@ def sma(values: list[float] | np.ndarray, period: int) -> np.ndarray:
 
 def ema(values: list[float] | np.ndarray, period: int) -> np.ndarray:
     arr = _as_float_array(values)
-    out = np.full(len(arr), np.nan, dtype=np.float64)
     if period <= 0 or len(arr) == 0:
-        return out
+        return np.full(len(arr), np.nan, dtype=np.float64)
+    kernels = get_indicator_kernels()
+    if kernels is not None and len(arr) >= 64:
+        return kernels["ema"](arr, int(period))
+    out = np.full(len(arr), np.nan, dtype=np.float64)
     alpha = 2.0 / (period + 1.0)
     out[0] = arr[0]
     for i in range(1, len(arr)):
@@ -33,15 +38,20 @@ def ema(values: list[float] | np.ndarray, period: int) -> np.ndarray:
 
 def boll(values: list[float] | np.ndarray, period: int = 20, k: float = 2.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     arr = _as_float_array(values)
+    if period <= 1 or len(arr) < period:
+        mid = sma(arr, period)
+        empty = np.full(len(arr), np.nan, dtype=np.float64)
+        return empty, mid, empty.copy()
+    kernels = get_indicator_kernels()
+    if kernels is not None and len(arr) >= 64:
+        return kernels["boll"](arr, int(period), float(k))
     mid = sma(arr, period)
     upper = np.full(len(arr), np.nan, dtype=np.float64)
     lower = np.full(len(arr), np.nan, dtype=np.float64)
-    if period <= 1 or len(arr) < period:
-        return upper, mid, lower
-    for i in range(period - 1, len(arr)):
-        std = float(np.std(arr[i - period + 1 : i + 1], ddof=0))
-        upper[i] = mid[i] + k * std
-        lower[i] = mid[i] - k * std
+    windows = np.lib.stride_tricks.sliding_window_view(arr, period)
+    std = np.std(windows, axis=-1, ddof=0)
+    upper[period - 1 :] = mid[period - 1 :] + k * std
+    lower[period - 1 :] = mid[period - 1 :] - k * std
     return upper, mid, lower
 
 
@@ -63,19 +73,22 @@ def macd(
 
 def rsi(values: list[float] | np.ndarray, period: int = 14) -> np.ndarray:
     arr = _as_float_array(values)
-    out = np.full(len(arr), np.nan, dtype=np.float64)
     if period <= 0 or len(arr) <= period:
-        return out
+        return np.full(len(arr), np.nan, dtype=np.float64)
+    kernels = get_indicator_kernels()
+    if kernels is not None and len(arr) >= 64:
+        return kernels["rsi_1d"](arr, int(period))
+    out = np.full(len(arr), np.nan, dtype=np.float64)
     deltas = np.diff(arr)
     gains = np.where(deltas > 0, deltas, 0.0)
     losses = np.where(deltas < 0, -deltas, 0.0)
     avg_gain = float(np.mean(gains[:period]))
     avg_loss = float(np.mean(losses[:period]))
-    out[period] = 100.0 if avg_loss == 0 else 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+    out[period] = 50.0 if avg_gain + avg_loss == 0 else 100.0 * avg_gain / (avg_gain + avg_loss)
     for i in range(period, len(deltas)):
         avg_gain = (avg_gain * (period - 1) + gains[i]) / period
         avg_loss = (avg_loss * (period - 1) + losses[i]) / period
-        out[i + 1] = 100.0 if avg_loss == 0 else 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+        out[i + 1] = 50.0 if avg_gain + avg_loss == 0 else 100.0 * avg_gain / (avg_gain + avg_loss)
     return out
 
 
@@ -91,6 +104,9 @@ def kdj(
     l = _as_float_array(lows)
     c = _as_float_array(closes)
     length = len(c)
+    kernels = get_indicator_kernels()
+    if kernels is not None and length >= 64:
+        return kernels["kdj"](h, l, c, int(n), int(m1), int(m2))
     k_arr = np.full(length, 50.0, dtype=np.float64)
     d_arr = np.full(length, 50.0, dtype=np.float64)
     j_arr = np.full(length, 50.0, dtype=np.float64)
@@ -117,13 +133,16 @@ def atr(
     l = _as_float_array(lows)
     c = _as_float_array(closes)
     length = len(c)
-    out = np.full(length, np.nan, dtype=np.float64)
     if length == 0:
-        return out
+        return np.full(0, np.nan, dtype=np.float64)
+    kernels = get_indicator_kernels()
+    if kernels is not None and length >= 64:
+        return kernels["atr"](h, l, c, int(period))
+    out = np.full(length, np.nan, dtype=np.float64)
     tr = np.zeros(length, dtype=np.float64)
     tr[0] = h[0] - l[0]
-    for i in range(1, length):
-        tr[i] = max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1]))
+    if length > 1:
+        tr[1:] = np.maximum(h[1:] - l[1:], np.maximum(np.abs(h[1:] - c[:-1]), np.abs(l[1:] - c[:-1])))
     if length < period:
         return out
     out[period - 1] = float(np.mean(tr[:period]))
@@ -147,11 +166,9 @@ def fractals(highs: list[float] | np.ndarray, lows: list[float] | np.ndarray) ->
     length = len(h)
     top = np.zeros(length, dtype=bool)
     bot = np.zeros(length, dtype=bool)
-    for i in range(2, length):
-        if h[i - 1] > h[i - 2] and h[i - 1] > h[i]:
-            top[i] = True
-        if l[i - 1] < l[i - 2] and l[i - 1] < l[i]:
-            bot[i] = True
+    if length > 2:
+        top[2:] = (h[1:-1] > h[:-2]) & (h[1:-1] > h[2:])
+        bot[2:] = (l[1:-1] < l[:-2]) & (l[1:-1] < l[2:])
     return top, bot
 
 

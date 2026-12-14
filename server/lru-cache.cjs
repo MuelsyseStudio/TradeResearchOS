@@ -15,6 +15,7 @@ class LruTtlCache {
     this._map = new Map();
     this._inflight = new Map();
     this._negUntil = new Map();
+    this._epoch = 0;
   }
 
   getMeta(key, ttlMs = this.defaultTtlMs) {
@@ -38,6 +39,10 @@ class LruTtlCache {
   get(key, ttlMs = this.defaultTtlMs) {
     const hit = this.getMeta(key, ttlMs);
     return hit ? hit.data : null;
+  }
+
+  keys() {
+    return this._map.keys();
   }
 
   getStale(key) {
@@ -68,12 +73,15 @@ class LruTtlCache {
   }
 
   clear() {
+    this._epoch += 1;
     this._map.clear();
     this._negUntil.clear();
+    this._inflight.clear();
   }
 
   /**
    * Singleflight 并发合并 + 失败短熔断（避免弱网/断网期间相同上游请求雪崩穿透）
+   * - `force: true` 强制绕过缓存、负缓存与旧在途 Promise 重新抓取，且旧在途 Promise 结算时绝不覆盖新结果或污染在途表。
    */
   async singleflight(key, ttlMs, fn, { force = false, negTtlMs = 20000 } = {}) {
     if (!force) {
@@ -85,25 +93,30 @@ class LruTtlCache {
         if (stale) return stale.data;
         throw new Error('上游数据源短时熔断保护中，请稍后重试');
       }
+      if (this._inflight.has(key)) {
+        return this._inflight.get(key);
+      }
     }
 
-    if (this._inflight.has(key)) {
-      return this._inflight.get(key);
-    }
-
-    const p = Promise.resolve()
+    const startEpoch = this._epoch;
+    let p;
+    p = Promise.resolve()
       .then(() => fn())
       .then((res) => {
-        this._inflight.delete(key);
-        if (res !== undefined && res !== null) {
-          this.set(key, res);
+        if (this._epoch === startEpoch && this._inflight.get(key) === p) {
+          this._inflight.delete(key);
+          if (res !== undefined && res !== null) {
+            this.set(key, res);
+          }
         }
         return res;
       })
       .catch((err) => {
-        this._inflight.delete(key);
-        if (negTtlMs > 0) {
-          this._negUntil.set(key, Date.now() + negTtlMs);
+        if (this._epoch === startEpoch && this._inflight.get(key) === p) {
+          this._inflight.delete(key);
+          if (negTtlMs > 0) {
+            this._negUntil.set(key, Date.now() + negTtlMs);
+          }
         }
         throw err;
       });
@@ -125,30 +138,11 @@ function atomicWriteFileSync(targetPath, content, encoding = 'utf8', opts = {}) 
   const tmpPath = `${targetPath}.${suffix}`;
   const writeOpts = opts.mode ? { encoding, mode: opts.mode } : encoding;
   fs.writeFileSync(tmpPath, content, writeOpts);
-  let lastErr = null;
-  for (let attempt = 0; attempt < 4; attempt++) {
-    try {
-      fs.renameSync(tmpPath, targetPath);
-      return;
-    } catch (err) {
-      lastErr = err;
-      if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES') && attempt < 3) {
-        // Brief sync spin (15ms * (attempt + 1)) to let AV/indexer release handle on Windows
-        const end = Date.now() + 15 * (attempt + 1);
-        while (Date.now() < end) {
-          // wait
-        }
-        continue;
-      }
-      break;
-    }
-  }
   try {
-    if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-  } catch {
-    // ignore cleanup failure
+    require('./atomic-rename.cjs').renameSyncWithRetry(tmpPath, targetPath);
+  } finally {
+    try { fs.unlinkSync(tmpPath); } catch {}
   }
-  throw lastErr;
 }
 
 module.exports = {

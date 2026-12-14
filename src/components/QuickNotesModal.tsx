@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ArrowRight, BookOpen, CalendarClock, Copy, Lightbulb, Plus, StickyNote, Trash2, X } from 'lucide-react';
 import { api } from '../api';
+import { quickNoteTime } from '../utils/quickNoteTime';
 import { useI18n } from '../i18n';
 
 export interface QuickNoteItem {
@@ -16,6 +17,7 @@ export interface QuickNoteItem {
 
 interface QuickNotesModalProps {
   open: boolean;
+  workspaceRoot: string;
   defaultSymbol?: string;
   defaultSymbolName?: string;
   onClose: () => void;
@@ -33,6 +35,7 @@ const NOTE_TAGS: { id: string; zh: string; en: string }[] = [
 
 export const QuickNotesModal: React.FC<QuickNotesModalProps> = ({
   open,
+  workspaceRoot,
   defaultSymbol = '',
   defaultSymbolName = '',
   onClose,
@@ -40,6 +43,7 @@ export const QuickNotesModal: React.FC<QuickNotesModalProps> = ({
   onToast,
 }) => {
   const { t } = useI18n();
+  const [formWorkspaceRoot] = useState(workspaceRoot);
   const [items, setItems] = useState<QuickNoteItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -50,14 +54,14 @@ export const QuickNotesModal: React.FC<QuickNotesModalProps> = ({
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await api.listQuickNotes();
+      const res = await api.listQuickNotes(formWorkspaceRoot);
       setItems(res.items || []);
     } catch (err: any) {
       onToast(`${t('加载速记失败：', 'Failed to load notes: ')}${err.message}`, 'error');
     } finally {
       setLoading(false);
     }
-  }, [onToast, t]);
+  }, [formWorkspaceRoot, onToast, t]);
 
   // 每次打开或当前盘内标的切换时同步最新活跃标的（不再锁死旧标的）
   useEffect(() => {
@@ -86,7 +90,7 @@ export const QuickNotesModal: React.FC<QuickNotesModalProps> = ({
         symbol: symbol.trim(),
         symbolName: defaultSymbolName || '',
         tag,
-      });
+      }, formWorkspaceRoot);
       setItems(res.items || []);
       setText('');
       onToast(t('已保存闪念速记至本机 quick-notes.local.json', 'Quick note saved locally'), 'success');
@@ -99,7 +103,7 @@ export const QuickNotesModal: React.FC<QuickNotesModalProps> = ({
 
   const handleDelete = async (id: string) => {
     try {
-      const res = await api.deleteQuickNote(id);
+      const res = await api.deleteQuickNote(id, formWorkspaceRoot);
       setItems(res.items || []);
       onToast(t('已删除该条速记', 'Note deleted'), 'info');
     } catch (err: any) {
@@ -109,7 +113,7 @@ export const QuickNotesModal: React.FC<QuickNotesModalProps> = ({
 
   const handleCopyOnly = async (note: QuickNoteItem) => {
     const formatted = [
-      `[${note.tag}]${note.symbol ? ` ${note.symbol}` : ''} (${note.createdAt.slice(0, 19).replace('T', ' ')})`,
+      `[${note.tag}]${note.symbol ? ` ${note.symbol}` : ''} (${quickNoteTime(note.createdAt)})`,
       note.text,
     ].join('\n');
     try {
@@ -122,6 +126,10 @@ export const QuickNotesModal: React.FC<QuickNotesModalProps> = ({
 
   // 直接把闪念标的与正文注入目标三库草稿表单；仅在目标草稿确认接收后由 App 登记 converted 状态
   const handleConvert = (note: QuickNoteItem, target: 'cognition' | 'method' | 'judgment') => {
+    if (formWorkspaceRoot !== workspaceRoot) {
+      onToast(t('工作空间已切换，请重新打开速记本。', 'The workspace changed. Reopen Quick Notes.'), 'warning');
+      return;
+    }
     onConvertToDraft(target, note);
     onClose();
   };
@@ -249,7 +257,7 @@ export const QuickNotesModal: React.FC<QuickNotesModalProps> = ({
                           </span>
                         )}
                         <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          {n.createdAt.slice(0, 16).replace('T', ' ')}
+                          {quickNoteTime(n.createdAt)}
                         </span>
                       </div>
                       <div style={{ display: 'flex', gap: 4 }}>

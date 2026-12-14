@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -54,27 +53,30 @@ _CRYPTO_EXT = load_market_extension("crypto")
 
 VALID_MARKETS = set(_BASE_MARKETS) | ({_CRYPTO_EXT.MARKET_CODE} if _CRYPTO_EXT else set())
 
-_QUOTE_SUFFIX_DIGESTS = {
-    "ca9006bd3fb03d35",
-    "8591ee9090c0c02c",
-    "bd4ef74463ac3c61",
-    "42e52be5cde97422",
-    "ed26f35d2079033b",
+_RESTRICTED_QUOTE_SUFFIXES = {
+    "USDT",
+    "USDC",
+    "BUSD",
+    "TUSD",
+    "FDUSD",
 }
 
 
-def _sha16(val: str) -> str:
-    return hashlib.sha256(val.encode("utf-8")).hexdigest()[:16]
+def _edition_name(edition):
+    return (edition or os.environ.get("SRW_EDITION") or "personal").strip().lower()
 
 
 def is_cn_commercial_edition(edition: str | None = None) -> bool:
-    raw = (edition or os.environ.get("SRW_EDITION") or "personal").strip().lower()
-    return raw == "cn_commercial"
+    return _edition_name(edition) == "cn_commercial"
+
+
+def is_crypto_restricted_edition(edition: str | None = None) -> bool:
+    return _edition_name(edition) in {"cn_commercial", "partner"}
 
 
 def is_unsupported_legacy_asset(raw_symbol: str, market_hint: str | None = None, edition: str | None = None) -> bool:
-    """Return True if raw_symbol or market_hint represents an unsupported asset class in CN commercial edition."""
-    if not is_cn_commercial_edition(edition):
+    """Return True if raw_symbol or market_hint represents an unsupported asset class in the selected edition."""
+    if not is_crypto_restricted_edition(edition):
         return False
     mh = str(market_hint or "").strip().upper()
     if mh and mh not in _BASE_MARKETS:
@@ -92,9 +94,9 @@ def is_unsupported_legacy_asset(raw_symbol: str, market_hint: str | None = None,
     if re.match(r"^[A-Z0-9]{2,12}-[A-Z]{3,6}$", up):
         return True
     if re.match(r"^[A-Z0-9]{6,14}$", up):
-        if _sha16(up[-4:]) in _QUOTE_SUFFIX_DIGESTS:
+        if up[-4:] in _RESTRICTED_QUOTE_SUFFIXES:
             return True
-        if len(up) >= 7 and _sha16(up[-5:]) in _QUOTE_SUFFIX_DIGESTS:
+        if len(up) >= 7 and up[-5:] in _RESTRICTED_QUOTE_SUFFIXES:
             return True
     return False
 
@@ -105,14 +107,14 @@ def validate_edition_asset_inputs(
     edition: str | None = None,
 ) -> str | None:
     """Validate raw market & symbol inputs BEFORE normalization, DB access, or importer dispatch."""
-    if not is_cn_commercial_edition(edition):
+    if not is_crypto_restricted_edition(edition):
         return None
     mh = str(market_hint or "").strip().upper()
     if mh and mh not in _BASE_MARKETS:
-        return f"当前国内版不支持该市场类型 ({mh})，仅支持 A 股及全球主流股市与期货"
+        return f"当前版本不支持该市场类型 ({mh})，仅支持 A 股及全球主流股市与期货"
     for raw in symbols:
         if is_unsupported_legacy_asset(str(raw or ""), market_hint=mh or None, edition=edition):
-            return f"当前国内版不支持该资产标识 ({raw})，已拒绝归一化与后续操作"
+            return f"当前版本不支持该资产标识 ({raw})，已拒绝归一化与后续操作"
     return None
 
 MARKET_DEFAULTS = {
@@ -197,7 +199,7 @@ def normalize_symbol(raw: str, market_hint: str | None = None) -> tuple[str, str
         if mkt_num == "1" and re.match(r"^\d{6}$", code):
             return f"{code}.SH", "CN"
         if mkt_num == "0" and re.match(r"^\d{6}$", code):
-            suffix = "BJ" if code.startswith(("4", "8", "92")) else "SZ"
+            suffix = "BJ" if code.startswith(_CN_BJ_CODE_PREFIXES) else "SZ"
             return f"{code}.{suffix}", "CN"
         if mkt_num in ("105", "106", "107", "100") and not code.isdigit():
             return f"{code}.US", "US"
@@ -240,10 +242,10 @@ def normalize_symbol(raw: str, market_hint: str | None = None) -> tuple[str, str
     mkt = infer_market(up, market_hint)
     if mkt == "CN":
         if re.match(r"^\d{6}$", up):
-            if up.startswith(("6", "9", "5")) or up in ("000001", "000300", "000688", "000905", "000852"):
-                return f"{up}.SH", "CN"
-            if up.startswith(("4", "8", "92")):
+            if up.startswith(_CN_BJ_CODE_PREFIXES):
                 return f"{up}.BJ", "CN"
+            if up.startswith(("6", "900", "5")) or up in ("000001", "000300", "000688", "000905", "000852"):
+                return f"{up}.SH", "CN"
             return f"{up}.SZ", "CN"
         return f"{up}.SH", "CN"
     if mkt == "HK":
@@ -355,14 +357,147 @@ def canonical_to_yfinance(symbol: str) -> str:
     return sym
 
 
+_CN_BSE_PREFIXES = ("43", "83", "87", "92")
+_CN_BJ_CODE_PREFIXES = ("43", "83", "87", "92", "899")
+_ST_NAME_RE = re.compile(r"(?<![A-Za-z])\*?S?ST(?![A-Za-z])", re.IGNORECASE)
+
+
+def _extract_cn_code(symbol: str) -> tuple[str, str]:
+    """Extract (6-digit code, explicit exchange suffix 'SH'|'SZ'|'BJ'|'') from CN symbol formats."""
+    s = str(symbol or "").strip().upper()
+    if not s:
+        return "", ""
+    m_canon = re.fullmatch(r"([0-9]{6})\.(SH|SZ|BJ)", s)
+    if m_canon:
+        return m_canon.group(1), m_canon.group(2)
+    m_pref = re.fullmatch(r"(SH|SZ|BJ)\.?([0-9]{6})", s)
+    if m_pref:
+        return m_pref.group(2), m_pref.group(1)
+    m_em = re.fullmatch(r"([01])\.([0-9]{6})", s)
+    if m_em:
+        mkt_num, digits = m_em.group(1), m_em.group(2)
+        if mkt_num == "1":
+            return digits, "SH"
+        return digits, ("BJ" if digits.startswith(_CN_BJ_CODE_PREFIXES) else "SZ")
+    if re.fullmatch(r"[0-9]{6}", s):
+        return s, ""
+    return "", ""
+
+
+def is_st_stock_name(name: str | None) -> bool:
+    """Return True when a CN stock name carries an ST / *ST / SST / S*ST marker (word-boundary safe)."""
+    s = str(name or "").strip()
+    if not s:
+        return False
+    return bool(_ST_NAME_RE.search(s))
+
+
+def is_cn_star_symbol(symbol: str, market: str = "CN") -> bool:
+    if str(market).upper() != "CN":
+        return False
+    return bool(re.fullmatch(r"(?:68[89][0-9]{3}(?:\.SH)?|(?:SH\.?|1\.)68[89][0-9]{3})",
+                             str(symbol).strip().upper()))
+
+
+def is_cn_chinext_symbol(symbol: str, market: str = "CN") -> bool:
+    if str(market).upper() != "CN":
+        return False
+    code, suffix = _extract_cn_code(symbol)
+    if not code or suffix in ("SH", "BJ"):
+        return False
+    return code.startswith(("300", "301"))
+
+
+def is_cn_bse_symbol(symbol: str, market: str = "CN") -> bool:
+    if str(market).upper() != "CN":
+        return False
+    code, suffix = _extract_cn_code(symbol)
+    if not code or suffix in ("SH", "SZ") or code.startswith("899"):
+        return False
+    return code.startswith(_CN_BSE_PREFIXES) or suffix == "BJ"
+
+
+def classify_cn_symbol(symbol: str) -> dict[str, Any]:
+    """Classify a CN 6-digit symbol into canonical market, secid, Tencent prefix, and board metadata."""
+    code, explicit_suffix = _extract_cn_code(symbol)
+    if not code:
+        raise ValueError(f"Invalid CN symbol: {symbol}")
+    if explicit_suffix:
+        market = explicit_suffix
+    elif code.startswith(_CN_BJ_CODE_PREFIXES):
+        market = "BJ"
+    elif code.startswith(("6", "900", "5")) or code in ("000001", "000300", "000688", "000905", "000852"):
+        market = "SH"
+    else:
+        market = "SZ"
+
+    is_bse = market == "BJ" and not code.startswith("899")
+    is_star = market == "SH" and code.startswith(("688", "689"))
+    is_chinext = market == "SZ" and code.startswith(("300", "301"))
+    if is_bse:
+        board = "BSE"
+    elif market == "SH" and code.startswith("688"):
+        board = "STAR"
+    elif market == "SH" and code.startswith("689"):
+        board = "STAR_CDR"
+    elif is_chinext:
+        board = "CHINEXT"
+    elif (market == "SH" and code.startswith("900")) or (market == "SZ" and code.startswith("200")):
+        board = "B_SHARE"
+    elif market == "SZ" and code.startswith("002"):
+        board = "SME"
+    else:
+        board = "MAIN"
+
+    em_market = 1 if market == "SH" else 0
+    return {
+        "code": code,
+        "market": market,
+        "suffix": f".{market}",
+        "canonical": f"{code}.{market}",
+        "em_market": em_market,
+        "em_secid": f"{em_market}.{code}",
+        "tx_prefix": market.lower(),
+        "tx_code": f"{market.lower()}{code}",
+        "board": board,
+        "is_bse": is_bse,
+        "is_star": is_star,
+        "is_chinext": is_chinext,
+        "is_20cm": is_star or is_chinext,
+        "is_30cm": is_bse,
+    }
+
+
 def infer_cn_board_type(symbol: str, is_st: bool = False) -> str:
-    code = symbol.split(".")[0]
     if is_st:
         return "ST"
-    if code.startswith("688"):
+    if is_cn_star_symbol(symbol):
         return "STAR"
-    if code.startswith("30"):
+    if is_cn_chinext_symbol(symbol):
         return "CHINEXT"
-    if code.startswith(("4", "8", "92")) or symbol.endswith(".BJ"):
+    if is_cn_bse_symbol(symbol):
         return "BSE"
     return "MAIN"
+
+
+def get_cn_board_price_limit_pct(symbol: str, name: str = "", is_st: bool = False) -> float:
+    """Return statutory CN daily price-limit percentage (30 / 20 / 5 / 10).
+
+    - BSE (43*/83*/87*/92*): 30% (including ST/*ST)
+    - STAR (688*, 689* CDR) & ChiNext (300*, 301*): 20% (including ST/*ST)
+    - Mainboard ST/*ST: 5%
+    - Mainboard normal: 10%
+    """
+    board = infer_cn_board_type(symbol, is_st=False)
+    if board == "BSE":
+        return 30.0
+    if board in ("STAR", "CHINEXT"):
+        return 20.0
+    if is_st or is_st_stock_name(name):
+        return 5.0
+    return 10.0
+
+
+def get_cn_price_limit_ratio(symbol: str, name: str = "", is_st: bool = False) -> float:
+    """Return statutory CN daily price-limit ratio (0.30 / 0.20 / 0.05 / 0.10)."""
+    return get_cn_board_price_limit_pct(symbol, name=name, is_st=is_st) / 100.0

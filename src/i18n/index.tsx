@@ -51,25 +51,43 @@ export function currencyPrefixStatic(currency?: string): string {
   }
 }
 
+function safeStorageGet(key: string): string | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(key, value);
+    }
+  } catch {
+    // ignore storage quota / privacy mode errors
+  }
+}
+
 export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [lang, setLangState] = useState<AppLang>(() => {
-    const saved = localStorage.getItem('srw-lang');
+    const saved = safeStorageGet('srw-lang');
     return saved === 'en' ? 'en' : 'zh';
   });
 
   const [colorConvention, setColorConventionState] = useState<ColorConvention>(() => {
-    const saved = localStorage.getItem('srw-color-convention');
+    const saved = safeStorageGet('srw-color-convention');
     if (saved === 'global_green_up' || saved === 'cn_red_up') return saved;
-    return localStorage.getItem('srw-lang') === 'en' ? 'global_green_up' : 'cn_red_up';
+    return safeStorageGet('srw-lang') === 'en' ? 'global_green_up' : 'cn_red_up';
   });
 
   const setLang = useCallback((next: AppLang) => {
     setLangState(next);
-    localStorage.setItem('srw-lang', next);
+    safeStorageSet('srw-lang', next);
     // 自动联动涨跌颜色惯例：中文默认红涨绿跌，英文默认国际绿涨红跌（用户仍可手动覆盖）
     const autoColor: ColorConvention = next === 'en' ? 'global_green_up' : 'cn_red_up';
     setColorConventionState(autoColor);
-    localStorage.setItem('srw-color-convention', autoColor);
+    safeStorageSet('srw-color-convention', autoColor);
   }, []);
 
   const toggleLang = useCallback(() => {
@@ -78,7 +96,7 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const setColorConvention = useCallback((next: ColorConvention) => {
     setColorConventionState(next);
-    localStorage.setItem('srw-color-convention', next);
+    safeStorageSet('srw-color-convention', next);
   }, []);
 
   const toggleColorConvention = useCallback(() => {

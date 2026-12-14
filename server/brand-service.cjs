@@ -9,6 +9,7 @@
 const fs = require('node:fs');
 const { stateFile } = require('./app-paths.cjs');
 const { invokeModel } = require('./ai-provider.cjs');
+const { atomicWriteFileSync } = require('./lru-cache.cjs');
 
 const BRAND_ICON_PRESETS = [
   { id: 'seal_yan', name: '古典印章「研」', tag: '经典默认', desc: '深海藏青鎏金双框，典雅投研印章' },
@@ -46,30 +47,231 @@ function brandFilePath() {
   return stateFile('brand-profile.local.json');
 }
 
+const ALLOWED_SVG_TAG_MAP = Object.freeze({
+  svg: 'svg',
+  g: 'g',
+  path: 'path',
+  rect: 'rect',
+  circle: 'circle',
+  ellipse: 'ellipse',
+  line: 'line',
+  polyline: 'polyline',
+  polygon: 'polygon',
+  defs: 'defs',
+  lineargradient: 'linearGradient',
+  radialgradient: 'radialGradient',
+  stop: 'stop',
+  clippath: 'clipPath',
+  text: 'text',
+  tspan: 'tspan',
+});
+
+const ALLOWED_SVG_ATTR_MAP = Object.freeze({
+  xmlns: 'xmlns',
+  viewbox: 'viewBox',
+  preserveaspectratio: 'preserveAspectRatio',
+  width: 'width',
+  height: 'height',
+  x: 'x',
+  y: 'y',
+  x1: 'x1',
+  y1: 'y1',
+  x2: 'x2',
+  y2: 'y2',
+  cx: 'cx',
+  cy: 'cy',
+  r: 'r',
+  rx: 'rx',
+  ry: 'ry',
+  d: 'd',
+  points: 'points',
+  fill: 'fill',
+  'fill-opacity': 'fill-opacity',
+  'fill-rule': 'fill-rule',
+  stroke: 'stroke',
+  'stroke-width': 'stroke-width',
+  'stroke-linecap': 'stroke-linecap',
+  'stroke-linejoin': 'stroke-linejoin',
+  'stroke-dasharray': 'stroke-dasharray',
+  'stroke-dashoffset': 'stroke-dashoffset',
+  'stroke-opacity': 'stroke-opacity',
+  'stroke-miterlimit': 'stroke-miterlimit',
+  opacity: 'opacity',
+  transform: 'transform',
+  gradientunits: 'gradientUnits',
+  gradienttransform: 'gradientTransform',
+  spreadmethod: 'spreadMethod',
+  fx: 'fx',
+  fy: 'fy',
+  offset: 'offset',
+  'stop-color': 'stop-color',
+  'stop-opacity': 'stop-opacity',
+  id: 'id',
+  'clip-path': 'clip-path',
+  clippathunits: 'clipPathUnits',
+  'text-anchor': 'text-anchor',
+  'dominant-baseline': 'dominant-baseline',
+  'font-size': 'font-size',
+  'font-weight': 'font-weight',
+  'font-family': 'font-family',
+  'letter-spacing': 'letter-spacing',
+  color: 'color',
+});
+
+function escapeXmlAttr(val) {
+  return String(val)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function escapeXmlText(val) {
+  return String(val)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function isSafeSvgAttrValue(attrLower, rawValue) {
+  const val = String(rawValue || '').trim();
+  if (!val || /[\0-\x08\x0B\x0C\x0E-\x1F]/.test(val)) return false;
+  if (attrLower === 'xmlns') {
+    return val === 'http://www.w3.org/2000/svg';
+  }
+  if (attrLower === 'id') {
+    return /^[a-zA-Z0-9_-]{1,64}$/.test(val);
+  }
+  // Forbid any external/script URI or CSS url(...) other than local `#id` gradient/clip references
+  if (/(?:javascript|vbscript|data)\s*:/i.test(val) || /&#/i.test(val)) return false;
+  if (/url\s*\(/i.test(val) && !/^url\(\s*#[a-zA-Z0-9_-]{1,64}\s*\)$/.test(val)) return false;
+  return true;
+}
+
+/**
+ * 白名单重构式 SVG 安全清洗：
+ * 仅重建受信任矢量几何标签与白名单静态属性，彻底阻断 `<rect/onload=...>`、
+ * `<set>`/`<animate>`/`<use>`/`<image>`/`<foreignObject>`/`style`/HTML 实体编码等 XSS 向量。
+ */
+function sanitizeRasterImageDataUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  // Strictly allow raster base64 data URLs only (forbid data:image/svg+xml, javascript:, remote URLs)
+  return /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[a-zA-Z0-9+/=\s]+$/i.test(s) ? s : '';
+}
+
 function sanitizeSvgMarkup(raw) {
   let s = String(raw || '').trim();
-  const match = s.match(/<svg[\s\S]*?<\/svg>/i);
+  const match = s.match(/<svg\b[\s\S]*<\/svg>/i);
   if (!match) return '';
-  s = match[0];
-  // 严格安全清洗：剥离 script / foreignObject / on* 事件 / javascript:
-  s = s.replace(/<script[\s\S]*?<\/script>/gi, '');
-  s = s.replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, '');
-  s = s.replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  s = s.replace(/javascript\s*:/gi, '');
-  if (!/viewBox=/i.test(s)) {
-    s = s.replace(/<svg\b/i, '<svg viewBox="0 0 64 64"');
+  s = match[0]
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '')
+    .replace(/<\?[\s\S]*?\?>/g, '')
+    .replace(/<(script|foreignObject|style|iframe|object|embed|image|feImage|use|set|animate|animateTransform|animateMotion|a)\b[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(script|foreignObject|style|iframe|object|embed|image|feImage|use|set|animate|animateTransform|animateMotion|a)\b[^>]*\/?>/gi, '');
+
+  const out = [];
+  const stack = [];
+  const tokenRe = /<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)([^>]*?)(\/?)>|([^<]+)/g;
+  let hasRootSvg = false;
+  let nestedSvgDepth = 0;
+  let m;
+  while ((m = tokenRe.exec(s)) !== null) {
+    if (m[5] !== undefined) {
+      const topTag = stack[stack.length - 1];
+      if (topTag === 'text' || topTag === 'tspan') {
+        const cleanTxt = m[5].replace(/[\0-\x08\x0B\x0C\x0E-\x1F]/g, '');
+        if (cleanTxt) out.push(escapeXmlText(cleanTxt));
+      }
+      continue;
+    }
+    const isClosing = m[1] === '/';
+    const tagLower = String(m[2] || '').toLowerCase();
+    const canonicalTag = ALLOWED_SVG_TAG_MAP[tagLower];
+    if (!canonicalTag) continue;
+
+    if (isClosing) {
+      if (canonicalTag === 'svg' && nestedSvgDepth > 0) {
+        nestedSvgDepth--;
+        continue;
+      }
+      const idx = stack.lastIndexOf(canonicalTag);
+      if (idx !== -1) {
+        while (stack.length > idx) {
+          const popped = stack.pop();
+          out.push(`</${popped}>`);
+        }
+      }
+      if (canonicalTag === 'svg' && stack.length === 0) break;
+      continue;
+    }
+
+    if (canonicalTag === 'svg') {
+      if (hasRootSvg) {
+        const attrPartCheck = m[3] || '';
+        const selfCloseInner = m[4] === '/' || attrPartCheck.trim().endsWith('/');
+        if (!selfCloseInner) nestedSvgDepth++;
+        continue; // forbid nested <svg>
+      }
+      hasRootSvg = true;
+    } else if (!hasRootSvg) {
+      continue;
+    }
+
+    const attrPart = m[3] || '';
+    const isSelfClosing = m[4] === '/' || attrPart.trim().endsWith('/');
+    const keptAttrs = new Map();
+    const attrRe = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`/]+))/g;
+    let am;
+    while ((am = attrRe.exec(attrPart)) !== null) {
+      const attrLower = am[1].toLowerCase();
+      const canonicalAttr = ALLOWED_SVG_ATTR_MAP[attrLower];
+      if (!canonicalAttr) continue;
+      const rawVal = am[2] ?? am[3] ?? am[4] ?? '';
+      if (!isSafeSvgAttrValue(attrLower, rawVal)) continue;
+      keptAttrs.set(canonicalAttr, escapeXmlAttr(rawVal.trim()));
+    }
+
+    if (canonicalTag === 'svg') {
+      if (!keptAttrs.has('xmlns')) keptAttrs.set('xmlns', 'http://www.w3.org/2000/svg');
+      if (!keptAttrs.has('viewBox')) keptAttrs.set('viewBox', '0 0 64 64');
+      keptAttrs.set('width', '100%');
+      keptAttrs.set('height', '100%');
+    }
+
+    const attrStr = [...keptAttrs.entries()].map(([k, v]) => ` ${k}="${v}"`).join('');
+    if (isSelfClosing && canonicalTag !== 'svg') {
+      out.push(`<${canonicalTag}${attrStr}/>`);
+    } else {
+      stack.push(canonicalTag);
+      out.push(`<${canonicalTag}${attrStr}>`);
+    }
   }
-  return s.slice(0, 12000);
+
+  while (stack.length > 0) {
+    out.push(`</${stack.pop()}>`);
+  }
+
+  const rebuilt = hasRootSvg ? out.join('').slice(0, 12000) : '';
+  return rebuilt.startsWith('<svg') && rebuilt.endsWith('</svg>') ? rebuilt : '';
 }
 
 function loadBrandProfile() {
   try {
     if (fs.existsSync(brandFilePath())) {
       const raw = JSON.parse(fs.readFileSync(brandFilePath(), 'utf8'));
-      return {
+      const merged = {
         ...DEFAULT_BRAND_PROFILE,
         ...(raw || {}),
       };
+      if (merged.customImageDataUrl) {
+        merged.customImageDataUrl = sanitizeRasterImageDataUrl(merged.customImageDataUrl);
+      }
+      if (merged.aiSvgMarkup) {
+        merged.aiSvgMarkup = sanitizeSvgMarkup(merged.aiSvgMarkup);
+      }
+      return merged;
     }
   } catch {
     // ignore
@@ -87,13 +289,20 @@ function saveBrandProfile(patch) {
   next.title = String(next.title || '二级投研工作台').trim().slice(0, 24) || '二级投研工作台';
   next.subtitle = String(next.subtitle || '').trim().slice(0, 36);
   next.monogramText = String(next.monogramText || '研').trim().slice(0, 2) || '研';
-  if (next.customImageDataUrl && next.customImageDataUrl.length > 1500000) {
-    throw new Error('自定义图标数据过大，请上传小于 1MB 的图片或使用自动压缩');
+  if (next.customImageDataUrl) {
+    if (next.customImageDataUrl.length > 1500000) {
+      throw new Error('自定义图标数据过大，请上传小于 1MB 的图片或使用自动压缩');
+    }
+    const cleanImg = sanitizeRasterImageDataUrl(next.customImageDataUrl);
+    if (!cleanImg) {
+      throw new Error('自定义图标仅支持 PNG / JPEG / WebP / GIF 格式的 Base64 图片数据');
+    }
+    next.customImageDataUrl = cleanImg;
   }
   if (next.aiSvgMarkup) {
     next.aiSvgMarkup = sanitizeSvgMarkup(next.aiSvgMarkup);
   }
-  fs.writeFileSync(brandFilePath(), JSON.stringify(next, null, 2) + '\n', 'utf8');
+  atomicWriteFileSync(brandFilePath(), JSON.stringify(next, null, 2) + '\n');
   return getBrandState();
 }
 
@@ -164,6 +373,7 @@ ${imageBase64 ? '参考用户上传的图片主体元素，提炼其最核心的
 module.exports = {
   BRAND_ICON_PRESETS,
   MONOGRAM_TONES,
+  sanitizeSvgMarkup,
   getBrandState,
   saveBrandProfile,
   resetBrandProfile,

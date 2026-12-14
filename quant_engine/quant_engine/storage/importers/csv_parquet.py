@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from ..calendar import build_default_meta
@@ -70,33 +71,95 @@ def import_csv_or_parquet(
     c_pre = _resolve_col(raw, "pre_close", col_map)
     c_turn = _resolve_col(raw, "turnover_pct", col_map)
 
-    if not all([c_date, c_open, c_high, c_low, c_close]):
+    action_fields = ("split_ratio", "cash_per_share", "pay_date", "recovery_per_share")
+    action_columns = {field: _resolve_col(raw, field, col_map) for field in action_fields}
+    has_actions = freq == "1d" and any(action_columns[k] for k in ("split_ratio", "cash_per_share", "recovery_per_share"))
+    st_column = _resolve_col(raw, "is_st", col_map) if freq == "1d" and market == "CN" else None
+    delist_column = _resolve_col(raw, "last_trade_date", col_map) if freq == "1d" else None
+    has_bars = all([c_open, c_high, c_low, c_close])
+    if not c_date or not (has_bars or has_actions or st_column or delist_column):
         raise ValueError(f"无法自动识别必需列 (date/open/high/low/close)，现有列: {list(raw.columns)}")
 
-    store.upsert_security_meta(build_default_meta(symbol, market, name=name or symbol))
-
+    day_bars = freq == "1d"
+    key = "trade_date" if day_bars else "bar_time"
     out = pd.DataFrame()
-    if freq == "1d":
-        out["trade_date"] = pd.to_datetime(raw[c_date]).dt.strftime("%Y-%m-%d")
-        out["open"] = pd.to_numeric(raw[c_open], errors="coerce")
-        out["high"] = pd.to_numeric(raw[c_high], errors="coerce")
-        out["low"] = pd.to_numeric(raw[c_low], errors="coerce")
-        out["close"] = pd.to_numeric(raw[c_close], errors="coerce")
-        out["pre_close"] = pd.to_numeric(raw[c_pre], errors="coerce") if c_pre else out["close"].shift(1)
-        out["volume"] = (pd.to_numeric(raw[c_vol], errors="coerce").fillna(0.0) * float(volume_multiplier)) if c_vol else 0.0
-        out["amount"] = pd.to_numeric(raw[c_amt], errors="coerce").fillna(0.0) if c_amt else (out["close"] * out["volume"])
+    dates = pd.to_datetime(raw[c_date].astype(str), errors="coerce", format="mixed")
+    out[key] = dates.dt.strftime("%Y-%m-%d" if day_bars else "%Y-%m-%d %H:%M:%S")
+    for target, column in [("open", c_open), ("high", c_high), ("low", c_low), ("close", c_close)]:
+        out[target] = pd.to_numeric(raw[column], errors="coerce") if has_bars else None
+    out["volume"] = pd.to_numeric(raw[c_vol], errors="coerce").fillna(0) * float(volume_multiplier) if c_vol else 0.0
+    out["amount"] = pd.to_numeric(raw[c_amt], errors="coerce") if c_amt else None
+    if day_bars:
+        out["pre_close"] = pd.to_numeric(raw[c_pre], errors="coerce") if c_pre else float("nan")
         out["turnover_pct"] = pd.to_numeric(raw[c_turn], errors="coerce") if c_turn else None
-        out = out.dropna(subset=["open", "high", "low", "close"])
-        count = store.upsert_daily_bars(out, symbol, market, "csv_import")
-        return {"symbol": symbol, "rows": count, "source": "csv_import"}
+    out = out.dropna(subset=[key, "open", "high", "low", "close"]).drop_duplicates(key, keep="last").sort_values(key)
+    actions = []
+    if has_actions:
+        for idx, row in raw.iterrows():
+            values = {k: row[v] for k, v in action_columns.items() if v and pd.notna(row[v])}
+            if not values:
+                continue
+            day = dates.loc[idx]
+            if pd.isna(day):
+                raise ValueError("公司行动需要有效生效日期")
+            for field in ("split_ratio", "cash_per_share", "recovery_per_share"):
+                if field in values:
+                    value = float(values[field])
+                    if not np.isfinite(value) or value < 0 or (field == "split_ratio" and value == 0):
+                        raise ValueError(f"无效公司行动 {field}: {value}")
+                    values[field] = value
+            pay = pd.Timestamp(str(values["pay_date"])).date() if "pay_date" in values else None
+            if values.get("cash_per_share") and (not pay or pay < day.date()):
+                raise ValueError("现金分红需提供不早于除息日的 pay_date 到账日")
+            actions.append([symbol, day.date(), values.get("split_ratio"), values.get("cash_per_share"),
+                            pay, values.get("recovery_per_share"), "csv_import"])
+    statuses = []
+    if st_column:
+        flags = {"true": True, "1": True, "1.0": True, "st": True, "是": True,
+                 "false": False, "0": False, "0.0": False, "正常": False, "否": False}
+        for idx, flag in raw[st_column].dropna().items():
+            key = str(flag).strip().lower()
+            if key not in flags or pd.isna(dates.loc[idx]):
+                raise ValueError("历史 is_st 需填写有效交易日与 1/0")
+            statuses.append({"trade_date": dates.loc[idx].date(), "is_st": flags[key]})
+    delist_days = set()
+    if delist_column:
+        delist_days = {pd.Timestamp(str(value)).date() for value in raw[delist_column].dropna()}
+        if len(delist_days) > 1:
+            raise ValueError("同一标的不能有多个最后交易日")
+    if out.empty and not (actions or statuses or delist_days):
+        return {"symbol": symbol, "rows": 0, "source": "csv_import"}
 
-    out["bar_time"] = pd.to_datetime(raw[c_date]).dt.strftime("%Y-%m-%d %H:%M:%S")
-    out["open"] = pd.to_numeric(raw[c_open], errors="coerce")
-    out["high"] = pd.to_numeric(raw[c_high], errors="coerce")
-    out["low"] = pd.to_numeric(raw[c_low], errors="coerce")
-    out["close"] = pd.to_numeric(raw[c_close], errors="coerce")
-    out["volume"] = (pd.to_numeric(raw[c_vol], errors="coerce").fillna(0.0) * float(volume_multiplier)) if c_vol else 0.0
-    out["amount"] = pd.to_numeric(raw[c_amt], errors="coerce").fillna(0.0) if c_amt else (out["close"] * out["volume"])
-    out = out.dropna(subset=["open", "high", "low", "close"])
-    count = store.upsert_minute_bars(out, symbol, market, freq, "csv_import")
-    return {"symbol": symbol, "rows": count, "source": "csv_import"}
+    with store.transaction():
+        if symbol not in store.query_security_meta([symbol]):
+            store.upsert_security_meta(build_default_meta(symbol, market, name=name or symbol))
+        if delist_days:
+            last_trade = next(iter(delist_days))
+            previous = store.query_security_meta([symbol])[symbol].get("delist_date")
+            if pd.notna(previous) and str(previous)[:10] != last_trade.isoformat():
+                raise ValueError("导入最后交易日与证券主档冲突，请核对资料")
+            store.conn.execute("UPDATE security_meta SET delist_date=? WHERE symbol=?", [last_trade, symbol])
+        if statuses:
+            store.upsert_daily_valuation(statuses, symbol, market, "csv_import")
+        if actions:
+            store.conn.executemany(
+                "INSERT INTO security_actions VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (symbol, trade_date) "
+                "DO UPDATE SET split_ratio=coalesce(excluded.split_ratio,security_actions.split_ratio), "
+                "cash_per_share=coalesce(excluded.cash_per_share,security_actions.cash_per_share), "
+                "pay_date=coalesce(excluded.pay_date,security_actions.pay_date), "
+                "recovery_per_share=coalesce(excluded.recovery_per_share,security_actions.recovery_per_share), source=excluded.source", actions)
+        if out.empty:
+            count = 0
+        elif day_bars:
+            # Existing observations between non-contiguous import dates are also valid prior closes.
+            history = store.query_daily_bars([symbol], end_date=out["trade_date"].iloc[-1])
+            prior = out.set_index("trade_date")["close"]
+            if not history.empty:
+                known = history.set_index(history.trade_date.astype(str).str[:10])["close"]
+                prior = prior.combine_first(known)
+            prior = prior.sort_index().shift(1)
+            out["pre_close"] = out["pre_close"].fillna(out["trade_date"].map(prior))
+            count = store.upsert_daily_bars(out, symbol, market, "csv_import")
+        else:
+            count = store.upsert_minute_bars(out, symbol, market, freq, "csv_import")
+    return {"symbol": symbol, "rows": count, "actionRows": len(actions), "statusRows": len(statuses), "source": "csv_import"}

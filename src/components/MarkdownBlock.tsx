@@ -5,12 +5,13 @@ import { CardLinkText } from './CardLinkText';
 interface MarkdownBlockProps {
   content: string;
   onOpenEntity?: (ref: EntityRef) => void;
+  compact?: boolean;
 }
 
 /**
  * 轻量干净的 Markdown 块渲染器（支持标题、表格、无序/有序列表、引用块、分隔线、双链）
  */
-export const MarkdownBlock: React.FC<MarkdownBlockProps> = ({ content, onOpenEntity }) => {
+export const MarkdownBlock: React.FC<MarkdownBlockProps> = ({ content, onOpenEntity, compact = false }) => {
   if (!content) return null;
 
   const lines = content.replace(/\r\n/g, '\n').split('\n');
@@ -28,7 +29,7 @@ export const MarkdownBlock: React.FC<MarkdownBlockProps> = ({ content, onOpenEnt
     }
 
     if (trimmed === '---') {
-      elements.push(<div key={key++} className="divider" />);
+      elements.push(<div key={key++} className="divider" style={compact ? { margin: '6px 0' } : undefined} />);
       i++;
       continue;
     }
@@ -37,17 +38,17 @@ export const MarkdownBlock: React.FC<MarkdownBlockProps> = ({ content, onOpenEnt
     const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
     if (hMatch) {
       const lvl = hMatch[1].length;
-      const sizes = [18, 16, 14.5, 13.5];
+      const sizes = compact ? [14.5, 13.5, 13, 12.5] : [18, 16, 14.5, 13.5];
       elements.push(
         <div
           key={key++}
           style={{
-            fontSize: sizes[lvl - 1] || 14,
+            fontSize: sizes[lvl - 1] || (compact ? 12.5 : 14),
             fontWeight: 700,
             color: 'var(--text)',
-            margin: '14px 0 6px',
-            borderBottom: lvl <= 2 ? '1px solid var(--border)' : undefined,
-            paddingBottom: lvl <= 2 ? 4 : undefined,
+            margin: compact ? '8px 0 4px' : '14px 0 6px',
+            borderBottom: !compact && lvl <= 2 ? '1px solid var(--border)' : undefined,
+            paddingBottom: !compact && lvl <= 2 ? 4 : undefined,
           }}
         >
           <CardLinkText text={hMatch[2]} onOpenEntity={onOpenEntity} />
@@ -75,8 +76,8 @@ export const MarkdownBlock: React.FC<MarkdownBlockProps> = ({ content, onOpenEnt
         i++;
       }
       elements.push(
-        <div key={key++} style={{ overflowX: 'auto', margin: '10px 0', border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)' }}>
-          <table className="data-table">
+        <div key={key++} style={{ overflowX: 'auto', margin: compact ? '6px 0' : '10px 0', border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)' }}>
+          <table className="data-table" style={compact ? { fontSize: 11.5 } : undefined}>
             <thead>
               <tr>
                 {headerCells.map((hc, ci) => (
@@ -114,12 +115,12 @@ export const MarkdownBlock: React.FC<MarkdownBlockProps> = ({ content, onOpenEnt
         <blockquote
           key={key++}
           style={{
-            margin: '8px 0',
-            padding: '8px 13px',
+            margin: compact ? '5px 0' : '8px 0',
+            padding: compact ? '5px 9px' : '8px 13px',
             borderLeft: '3px solid var(--navy)',
             background: 'var(--bg-soft)',
             borderRadius: '0 6px 6px 0',
-            fontSize: 13,
+            fontSize: compact ? 12 : 13,
             color: 'var(--text-secondary)',
           }}
         >
@@ -142,14 +143,14 @@ export const MarkdownBlock: React.FC<MarkdownBlockProps> = ({ content, onOpenEnt
         i++;
       }
       elements.push(
-        <ul key={key++} style={{ margin: '6px 0 10px', paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 5 }}>
+        <ul key={key++} style={{ margin: compact ? '4px 0 6px' : '6px 0 10px', paddingLeft: compact ? 16 : 18, display: 'flex', flexDirection: 'column', gap: compact ? 3 : 5 }}>
           {items.map((it, idx) => (
             <li
               key={idx}
               style={{
-                marginLeft: it.indent >= 2 ? 16 : 0,
-                color: 'var(--text-secondary)',
-                lineHeight: 1.65,
+                marginLeft: it.indent >= 2 ? 14 : 0,
+                color: compact ? 'var(--text)' : 'var(--text-secondary)',
+                lineHeight: compact ? 1.58 : 1.65,
               }}
             >
               <CardLinkText text={it.text} onOpenEntity={onOpenEntity} />
@@ -168,9 +169,9 @@ export const MarkdownBlock: React.FC<MarkdownBlockProps> = ({ content, onOpenEnt
         i++;
       }
       elements.push(
-        <ol key={key++} style={{ margin: '6px 0 10px', paddingLeft: 20, display: 'flex', flexDirection: 'column', gap: 5 }}>
+        <ol key={key++} style={{ margin: compact ? '4px 0 6px' : '6px 0 10px', paddingLeft: compact ? 18 : 20, display: 'flex', flexDirection: 'column', gap: compact ? 3 : 5 }}>
           {items.map((it, idx) => (
-            <li key={idx} style={{ color: 'var(--text-secondary)', lineHeight: 1.65 }}>
+            <li key={idx} style={{ color: compact ? 'var(--text)' : 'var(--text-secondary)', lineHeight: compact ? 1.58 : 1.65 }}>
               <CardLinkText text={it} onOpenEntity={onOpenEntity} />
             </li>
           ))}
@@ -181,12 +182,12 @@ export const MarkdownBlock: React.FC<MarkdownBlockProps> = ({ content, onOpenEnt
 
     // 普通段落
     elements.push(
-      <p key={key++} style={{ margin: '6px 0', color: 'var(--text-secondary)', lineHeight: 1.7 }}>
+      <p key={key++} style={{ margin: compact ? '4px 0' : '6px 0', color: compact ? 'var(--text)' : 'var(--text-secondary)', lineHeight: compact ? 1.6 : 1.7 }}>
         <CardLinkText text={trimmed} onOpenEntity={onOpenEntity} />
       </p>
     );
     i++;
   }
 
-  return <div>{elements}</div>;
+  return <div style={compact ? { fontSize: 12.5 } : undefined}>{elements}</div>;
 };

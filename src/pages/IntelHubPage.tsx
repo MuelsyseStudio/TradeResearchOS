@@ -1,37 +1,25 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
-  BookOpen,
-  CheckCircle2,
   Clock,
-  Copy,
-  ExternalLink,
   FolderInput,
-  FolderPlus,
   Globe,
   Inbox,
-  Layers,
-  Lightbulb,
-  Link2,
   Loader2,
-  MessageSquareText,
-  Play,
-  Plus,
+  Moon,
   Radio,
   RefreshCw,
-  Rss,
-  Save,
-  Search,
-  Sparkles,
-  Trash2,
-  XCircle,
 } from 'lucide-react';
 import { api } from '../api';
+import { XueqiuHubPanel } from '../components/XueqiuHubPanel';
+import { useEventStreamStatus, useSseEvent } from '../contexts/EventStreamContext';
+import { ReplayMuteNotice, useReplay } from '../contexts/ReplayContext';
 import { useI18n } from '../i18n';
 import type {
   AiProvider,
-  AiSafeConfig,
-  BackgroundJobSummary,
+  CatalystValuationEstimateResult,
+  CatalystValuationModelType,
+  EveningBoardResponse,
+  EveningEventCard,
   IntelBatchRecord,
   IntelCandidateItem,
   IntelHubConfig,
@@ -41,47 +29,61 @@ import type {
   IntelZsxqGroupConfig,
   VaultScanResponse,
 } from '../types';
-import { AiProviderPicker } from '../components/AiProviderPicker';
+import { toSafeExternalHref } from '../utils/safeUrl';
+import { sanitizeDisplayText } from '../utils/sanitizeDisplayText';
+import { EveningCatalystBoardPanel } from './intel-hub/EveningCatalystBoardPanel';
+import {
+  extractCommittedKbIdsFromReceipt,
+  filterEveningBoardForReplay,
+  filterOverviewBatchesForReplay,
+  IS_PERSONAL_COMPANION_ENABLED,
+  todayLocalIso,
+  VALUATION_MODEL_META,
+  type EveningDirectionFilter,
+  type ExtractMode,
+  type IntelHubPageProps,
+  type IntelSubTab,
+} from './intel-hub/intelHubHelpers';
+import { inlineCardPayload, inlineConflictPayload } from './intel-hub/inlineHandoff';
+import { IntelInboxPanel } from './intel-hub/IntelInboxPanel';
+import { IntelSourcesPanel } from './intel-hub/IntelSourcesPanel';
+import { IntelSchedulePanel, IntelVaultImportPanel } from './intel-hub/IntelVaultSchedulePanel';
 
-interface IntelHubPageProps {
-  aiConfig: AiSafeConfig | null;
-  recentIntelJob: BackgroundJobSummary | null;
-  onJobStarted: (job: BackgroundJobSummary) => void;
-  onJobFinished: () => void;
-  onOpenAiSettings: () => void;
-  onRequestMutation: (action: string, payload: Record<string, unknown>, onSuccess?: () => void) => void;
-  onPendingCountChange?: (count: number) => void;
-  onToast: (msg: string, level?: 'success' | 'error' | 'warning' | 'info') => void;
-}
-
-const ROUTE_LABELS: Record<IntelRoute, string> = {
-  cognition: '行业认知库',
-  methodology: '方法论库',
-  both: '双轨（认知+方法论）',
-  sentiment: '日度情绪参考',
-};
-
-const CHANNEL_LABELS: Record<string, string> = {
-  zsxq: '知识星球',
-  wechat: '微信公众号',
-  local_folder: '本地日报/研报',
-  public_feed: '7×24公开电报',
-  rss: '自定义RSS',
-  manual_url: '单篇快采',
-};
+export type { IntelHubPageProps };
 
 export const IntelHubPage: React.FC<IntelHubPageProps> = ({
   aiConfig,
   recentIntelJob,
+  eveningBoardNav,
+  onConsumeEveningBoardNav,
+  onJumpToDailyReview,
   onJobStarted,
   onJobFinished,
   onOpenAiSettings,
   onRequestMutation,
+  onImportToDailyReview,
   onPendingCountChange,
   onToast,
 }) => {
-  const { t } = useI18n();
-  const [subTab, setSubTab] = useState<'inbox' | 'sources' | 'vault' | 'schedule'>('inbox');
+  const { t, lang } = useI18n();
+  const { asOfDate, isReplaying } = useReplay();
+  const isReplayingRef = useRef(isReplaying);
+  isReplayingRef.current = isReplaying;
+  const asOfDateRef = useRef(asOfDate);
+  asOfDateRef.current = asOfDate;
+
+  const [subTab, setSubTab] = useState<IntelSubTab>(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        const sp = new URLSearchParams(window.location.search);
+        if (sp.get('xqClip') === '1') return 'xueqiu';
+        if (sp.get('sub') === 'evening_board') return 'evening_board';
+      }
+    } catch {
+      // ignore
+    }
+    return 'inbox';
+  });
   const [overview, setOverview] = useState<IntelHubOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -89,20 +91,38 @@ export const IntelHubPage: React.FC<IntelHubPageProps> = ({
   // Inbox controls + Multi-select Batch Diff Commit
   const [selectedBatchId, setSelectedBatchId] = useState<string>('');
   const [selectedCids, setSelectedCids] = useState<string[]>([]);
+  const [showPendingQueue, setShowPendingQueue] = useState(false);
+  const [focusCandidate, setFocusCandidate] = useState<string | null>(null);
+  useEffect(() => {
+    setSelectedCids([]);
+  }, [selectedBatchId]);
+  useEffect(() => {
+    const row = focusCandidate ? document.getElementById(focusCandidate) : null;
+    if (row) {
+      row.focus({ preventScroll: true });
+      row.scrollIntoView({ block: 'center' });
+      setFocusCandidate(null);
+    }
+  }, [focusCandidate, selectedBatchId]);
   const [candFilter, setCandFilter] = useState<'all' | 'pending' | 'cognition' | 'methodology'>('all');
+  const [candSearch, setCandSearch] = useState<string>('');
+  const deferredCandSearch = useDeferredValue(candSearch);
   const [rawChannelFilter, setRawChannelFilter] = useState<string>('all');
   const [showDiscarded, setShowDiscarded] = useState(false);
   const [showRawItems, setShowRawItems] = useState(false);
+  const [batchDismissing, setBatchDismissing] = useState(false);
 
   // Local Vault Batch Importer state
   const [vaultDirPath, setVaultDirPath] = useState('');
   const [vaultMode, setVaultMode] = useState<'auto' | 'cognition' | 'methodology' | 'both'>('auto');
+  const [vaultExtractMode, setVaultExtractMode] = useState<ExtractMode>('fast_ai');
   const [scanningVault, setScanningVault] = useState(false);
   const [vaultScan, setVaultScan] = useState<VaultScanResponse | null>(null);
   const [selectedVaultFiles, setSelectedVaultFiles] = useState<string[]>([]);
 
   // Run pipeline controls
   const [provider, setProvider] = useState<AiProvider>(aiConfig?.provider || 'codex_cli');
+  const [intelExtractMode, setIntelExtractMode] = useState<ExtractMode>('fast_ai');
   const [lookbackDays, setLookbackDays] = useState<number>(1);
   const [syncWechatFirst, setSyncWechatFirst] = useState(false);
   const [ignoreWatermarks, setIgnoreWatermarks] = useState(false);
@@ -127,38 +147,503 @@ export const IntelHubPage: React.FC<IntelHubPageProps> = ({
   // Add Custom RSS form
   const [newRssName, setNewRssName] = useState('');
   const [newRssUrl, setNewRssUrl] = useState('');
-  const [newRssRoute, setNewRssRoute] = useState<IntelRoute>('cognition');
+  const [newRssRoute] = useState<IntelRoute>('cognition');
 
   // Single URL Quick Fetch
   const [quickUrl, setQuickUrl] = useState('');
   const [quickUrlRoute, setQuickUrlRoute] = useState<IntelRoute>('cognition');
   const [fetchingUrl, setFetchingUrl] = useState(false);
 
+  // Inline HLG Handoff JSON paste-back import state
+  const [handoffTaskStateMap, setHandoffTaskStateMap] = useState<Record<string, any>>({});
+  const [expandedHandoffKey, setExpandedHandoffKey] = useState<string | null>(null);
+  const [handoffImportText, setHandoffImportText] = useState<string>('');
+  const [handoffSelectedBatchId, setHandoffSelectedBatchId] = useState<string>('');
+  const [handoffImportingKey, setHandoffImportingKey] = useState<string | null>(null);
+  const [handoffCommittedKeys, setHandoffCommittedKeys] = useState<Record<string, boolean>>({});
+
+  // Evening Pricing Board state
+  const [eveningDate, setEveningDate] = useState<string>(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        const d = new URLSearchParams(window.location.search).get('date');
+        if (d && /^\d{4}-\d{2}-\d{2}$/.test(d)) return d;
+      }
+    } catch {
+      // ignore
+    }
+    return todayLocalIso();
+  });
+  const eveningDateRef = useRef(eveningDate);
+  eveningDateRef.current = eveningDate;
+
+  const [eveningBoard, setEveningBoard] = useState<EveningBoardResponse | null>(null);
+  const [loadingEveningBoard, setLoadingEveningBoard] = useState(false);
+  const [refreshingCatalyst, setRefreshingCatalyst] = useState(false);
+  const [generatingEveningBoard, setGeneratingEveningBoard] = useState(false);
+  const [exportingEveningHtml, setExportingEveningHtml] = useState(false);
+  const [stagingCardId, setStagingCardId] = useState<string | null>(null);
+  const [eveningDirectionFilter, setEveningDirectionFilter] = useState<EveningDirectionFilter>('all');
+  const [sseCatalystNotice, setSseCatalystNotice] = useState<{ date: string; stage: string; ts?: string } | null>(null);
+  const lastHandledEveningNavRef = useRef<number>(0);
+
+  // S5-07: Request sequence & AbortController guards against cross-day/batch race conditions
+  const overviewSeqRef = useRef(0);
+  const eveningBoardSeqRef = useRef(0);
+  const eveningBoardAbortRef = useRef<AbortController | null>(null);
+  const catalystRefreshSeqRef = useRef(0);
+  const valuationSeqRef = useRef(0);
+  const valuationAbortRef = useRef<AbortController | null>(null);
+
+  // Interactive 4-Archetype 3-Scenario Valuation Calculator state
+  const [calcModelType, setCalcModelType] = useState<CatalystValuationModelType>('order_capacity');
+  const [calcStockName, setCalcStockName] = useState<string>(() => (lang === 'en' ? 'Sample Stock' : '示例标的'));
+  const [calcStockCode, setCalcStockCode] = useState<string>('');
+  const [calcBaseCapYi, setCalcBaseCapYi] = useState<number>(VALUATION_MODEL_META.order_capacity.defaultBaseCapYi);
+  const [calcParams, setCalcParams] = useState<Record<string, number>>({ ...VALUATION_MODEL_META.order_capacity.defaultParams });
+  const [calcDisclosedFacts, setCalcDisclosedFacts] = useState<string[]>(() => [
+    ...(lang === 'en' ? VALUATION_MODEL_META.order_capacity.defaultFactsEn : VALUATION_MODEL_META.order_capacity.defaultFactsZh),
+  ]);
+  const [newFactInput, setNewFactInput] = useState<string>('');
+  const [calcEstimate, setCalcEstimate] = useState<CatalystValuationEstimateResult | null>(null);
+  const [calcLoading, setCalcLoading] = useState<boolean>(false);
+  const [calcError, setCalcError] = useState<string | null>(null);
+  const calcContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // S5-08: Clamp eveningDate <= asOfDate & clear live SSE notices when entering/updating historical replay
+  useEffect(() => {
+    if (isReplaying && asOfDate) {
+      setSseCatalystNotice(null);
+      setSelectedCids([]);
+      setEveningDate((prev) => (prev > asOfDate ? asOfDate : prev));
+    }
+  }, [isReplaying, asOfDate]);
+
+  // Cross-page jump from LedgerPage to Evening Board
+  useEffect(() => {
+    if (eveningBoardNav && eveningBoardNav.nonce !== lastHandledEveningNavRef.current) {
+      lastHandledEveningNavRef.current = eveningBoardNav.nonce;
+      if (eveningBoardNav.date && /^\d{4}-\d{2}-\d{2}$/.test(eveningBoardNav.date)) {
+        const clamped = isReplayingRef.current && asOfDateRef.current && eveningBoardNav.date > asOfDateRef.current
+          ? asOfDateRef.current
+          : eveningBoardNav.date;
+        setEveningDate(clamped);
+      }
+      setSubTab('evening_board');
+      onConsumeEveningBoardNav?.();
+    }
+  }, [eveningBoardNav, onConsumeEveningBoardNav]);
+
+  const loadEveningBoard = useCallback(
+    async (targetDate: string) => {
+      eveningBoardAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      eveningBoardAbortRef.current = ctrl;
+      const seq = ++eveningBoardSeqRef.current;
+      const effectiveDate =
+        isReplayingRef.current && asOfDateRef.current && targetDate > asOfDateRef.current
+          ? asOfDateRef.current
+          : targetDate;
+      setLoadingEveningBoard(true);
+      try {
+        const res = await api.getEveningBoard(effectiveDate, undefined, ctrl.signal);
+        if (ctrl.signal.aborted || seq !== eveningBoardSeqRef.current) return;
+        setEveningBoard(filterEveningBoardForReplay(res, isReplayingRef.current, asOfDateRef.current));
+      } catch (err: any) {
+        if (ctrl.signal.aborted || err?.name === 'AbortError' || seq !== eveningBoardSeqRef.current) return;
+        onToast(
+          t(
+            `加载晚间定价看板失败：${sanitizeDisplayText(err.message)}`,
+            `Failed to load evening pricing board: ${sanitizeDisplayText(err.message)}`
+          ),
+          'error'
+        );
+      } finally {
+        if (seq === eveningBoardSeqRef.current) {
+          setLoadingEveningBoard(false);
+        }
+      }
+    },
+    [onToast, t]
+  );
+
+  useEffect(() => {
+    if (subTab === 'evening_board') {
+      const effectiveDate = isReplaying && asOfDate && eveningDate > asOfDate ? asOfDate : eveningDate;
+      void loadEveningBoard(effectiveDate);
+    }
+    return () => {
+      eveningBoardAbortRef.current?.abort();
+    };
+  }, [subTab, eveningDate, isReplaying, asOfDate, loadEveningBoard]);
+
+  // Listen for SSE catalyst_pool_ready notice (muted during historical replay)
+  useSseEvent(
+    'pipeline_update',
+    (payload) => {
+      if (isReplayingRef.current) return;
+      const ready = (payload?.summary as any)?.catalystPoolReady;
+      if (!ready || !ready.date) return;
+      const noticeDate = String(ready.date);
+      if (asOfDateRef.current && noticeDate > asOfDateRef.current) return;
+      setSseCatalystNotice({
+        date: noticeDate,
+        stage: String(ready.stage || 'evening_complete'),
+        ts: String(ready.ts || ''),
+      });
+    },
+    !isReplaying
+  );
+
+  // S5-07: Guarded against cross-day switches while catalyst refresh is in-flight
+  const handleRefreshEveningCatalyst = async () => {
+    if (isReplayingRef.current) {
+      onToast(
+        t(
+          `历史回溯态（${asOfDateRef.current || ''}）下禁止刷新实时催化池`,
+          `Live catalyst pool refresh is blocked during replay (${asOfDateRef.current || ''})`
+        ),
+        'warning'
+      );
+      return;
+    }
+    const targetDate = eveningDateRef.current;
+    const refreshSeq = ++catalystRefreshSeqRef.current;
+    eveningBoardAbortRef.current?.abort();
+    setRefreshingCatalyst(true);
+    try {
+      const poolRes = await api.refreshCatalystPool({ date: targetDate, force: true });
+      if (
+        refreshSeq !== catalystRefreshSeqRef.current ||
+        eveningDateRef.current !== targetDate ||
+        isReplayingRef.current
+      ) {
+        return;
+      }
+      setSseCatalystNotice(null);
+      await loadEveningBoard(targetDate);
+      if (refreshSeq !== catalystRefreshSeqRef.current || eveningDateRef.current !== targetDate) return;
+      const stageLabel =
+        poolRes.stage === 'evening_complete'
+          ? t('晚间完整版（含归档催化）', 'Evening Complete')
+          : t('盘后初版（实时电报+公告）', 'Post-Close Preliminary');
+      const cnt = poolRes.clusters?.length ?? poolRes.summary?.clusterCount ?? 0;
+      onToast(
+        t(
+          `催化池已增量刷新（${targetDate} · ${stageLabel} · ${cnt} 簇）`,
+          `Catalyst pool refreshed (${targetDate} · ${stageLabel} · ${cnt} clusters)`
+        ),
+        'success'
+      );
+    } catch (err: any) {
+      if (refreshSeq !== catalystRefreshSeqRef.current) return;
+      onToast(
+        t(
+          `刷新催化池失败：${sanitizeDisplayText(err.message)}`,
+          `Failed to refresh catalyst pool: ${sanitizeDisplayText(err.message)}`
+        ),
+        'error'
+      );
+    } finally {
+      if (refreshSeq === catalystRefreshSeqRef.current) {
+        setRefreshingCatalyst(false);
+      }
+    }
+  };
+
+  // S5-07: Guarded with eveningBoardSeqRef & targetDate check
+  const handleGenerateEveningBoard = async () => {
+    if (isReplayingRef.current) {
+      onToast(
+        t(
+          `历史回溯态（${asOfDateRef.current || ''}）下禁止生成实时晚间定价看板`,
+          `Live pricing board generation is blocked during replay (${asOfDateRef.current || ''})`
+        ),
+        'warning'
+      );
+      return;
+    }
+    const targetDate = eveningDateRef.current;
+    eveningBoardAbortRef.current?.abort();
+    const seq = ++eveningBoardSeqRef.current;
+    setGeneratingEveningBoard(true);
+    try {
+      const res = await api.generateEveningBoard({ date: targetDate, provider });
+      if (seq !== eveningBoardSeqRef.current || eveningDateRef.current !== targetDate || isReplayingRef.current) return;
+      setEveningBoard(filterEveningBoardForReplay(res, isReplayingRef.current, asOfDateRef.current));
+      setSseCatalystNotice(null);
+      onToast(
+        t(
+          `已生成 ${targetDate} 晚间定价看板（共 ${res.eventCards?.length || 0} 张事件卡）`,
+          `Generated ${targetDate} evening pricing board (${res.eventCards?.length || 0} event cards)`
+        ),
+        'success'
+      );
+    } catch (err: any) {
+      if (seq !== eveningBoardSeqRef.current) return;
+      onToast(
+        t(
+          `生成晚间定价看板失败：${sanitizeDisplayText(err.message)}`,
+          `Failed to generate evening pricing board: ${sanitizeDisplayText(err.message)}`
+        ),
+        'error'
+      );
+    } finally {
+      if (seq === eveningBoardSeqRef.current) {
+        setGeneratingEveningBoard(false);
+      }
+    }
+  };
+
+  const handleExportEveningHtml = async (saveToDisk = false) => {
+    if (!displayedEveningBoard) return;
+    setExportingEveningHtml(true);
+    try {
+      const isDarkUi =
+        typeof document !== 'undefined' &&
+        (document.documentElement.dataset.theme === 'dark' || document.documentElement.dataset.uiTheme === 'tv_dark');
+      const res = await api.exportBriefHtml({
+        kind: 'evening_sentiment',
+        payload: displayedEveningBoard,
+        saveToDisk,
+        theme: isDarkUi ? 'dark' : 'light',
+      });
+      if (saveToDisk) {
+        onToast(
+          t(
+            `已保存晚间看板 HTML 至本地：${res.fileName || '复盘简报HTML/'}`,
+            `Saved evening board HTML locally: ${res.fileName || 'BriefsHTML/'}`
+          ),
+          'success'
+        );
+      } else if (res.html) {
+        const blob = new Blob([res.html], { type: 'text/html;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = res.fileName || `${eveningDate}_evening_pricing_board.html`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+        onToast(
+          t(`已导出零外链独立 HTML：${a.download}`, `Exported standalone HTML: ${a.download}`),
+          'success'
+        );
+      }
+    } catch (err: any) {
+      onToast(
+        t(
+          `导出独立 HTML 失败：${sanitizeDisplayText(err.message)}`,
+          `Failed to export HTML: ${sanitizeDisplayText(err.message)}`
+        ),
+        'error'
+      );
+    } finally {
+      setExportingEveningHtml(false);
+    }
+  };
+
+  const handleStageEveningCardToCognition = async (card: EveningEventCard) => {
+    if (isReplayingRef.current) {
+      onToast(
+        t('历史回溯态下禁止推送暂存至认知库收件箱', 'Staging to cognition inbox is blocked during replay'),
+        'warning'
+      );
+      return;
+    }
+    const tierUpper = String(card.evidenceTier || card.tier || '').trim().toUpperCase();
+    if (!tierUpper.startsWith('A') && !tierUpper.startsWith('B')) {
+      onToast(
+        t(
+          'C类纯筹码博弈卡仅作盘面观察，不暂存至认知库收件箱（仅开放 A/B 类实证卡）',
+          'Tier-C flow-only cards are watch-only and cannot be staged to Cognition Inbox (Tier A/B only)'
+        ),
+        'warning'
+      );
+      return;
+    }
+    setStagingCardId(card.id);
+    try {
+      const res = await api.stageEveningCardToCognition({ date: eveningDate, cardId: card.id, card });
+      if (res?.ok) {
+        setEveningBoard((prev) =>
+          prev
+            ? {
+                ...prev,
+                eventCards: (prev.eventCards || []).map((c) =>
+                  c.id === card.id ? { ...c, stagedToInbox: true, stagedBatchId: res.batchId } : c
+                ),
+              }
+            : prev
+        );
+        await loadOverview();
+        onToast(
+          res.message ||
+            t(
+              `已将「${card.title}」推送至认知库候选收件箱（请前往收件箱走 Diff 确认门入库）`,
+              `Staged "${card.title}" to Cognition Candidate Inbox (commit via Diff Gate)`
+            ),
+          'success'
+        );
+      } else {
+        onToast(res?.error || t('推送失败', 'Failed to stage card'), 'error');
+      }
+    } catch (err: any) {
+      onToast(
+        t(
+          `推送至认知库候选收件箱失败：${sanitizeDisplayText(err.message)}`,
+          `Failed to stage card to inbox: ${sanitizeDisplayText(err.message)}`
+        ),
+        'error'
+      );
+    } finally {
+      setStagingCardId(null);
+    }
+  };
+
+  const runValuationEstimate = useCallback(async () => {
+    valuationAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    valuationAbortRef.current = ctrl;
+    const seq = ++valuationSeqRef.current;
+    setCalcLoading(true);
+    setCalcError(null);
+    try {
+      const res = await api.estimateCatalystValuation(
+        {
+          modelType: calcModelType,
+          stockCode: calcStockCode.trim() || undefined,
+          stockName: calcStockName.trim() || undefined,
+          baseMarketCapYi: Number.isFinite(calcBaseCapYi) && calcBaseCapYi > 0 ? calcBaseCapYi : null,
+          disclosedFacts: calcDisclosedFacts,
+          params: calcParams,
+        },
+        ctrl.signal
+      );
+      if (ctrl.signal.aborted || seq !== valuationSeqRef.current) return;
+      setCalcEstimate(res);
+    } catch (err: any) {
+      if (ctrl.signal.aborted || err?.name === 'AbortError' || seq !== valuationSeqRef.current) return;
+      setCalcError(sanitizeDisplayText(err.message) || t('估算计算异常', 'Valuation estimation error'));
+    } finally {
+      if (seq === valuationSeqRef.current) {
+        setCalcLoading(false);
+      }
+    }
+  }, [calcModelType, calcStockCode, calcStockName, calcBaseCapYi, calcDisclosedFacts, calcParams, t]);
+
+  // 180ms debounced deterministic recomputation
+  useEffect(() => {
+    if (subTab !== 'evening_board') return;
+    const timer = window.setTimeout(() => {
+      void runValuationEstimate();
+    }, 180);
+    return () => {
+      window.clearTimeout(timer);
+      valuationAbortRef.current?.abort();
+    };
+  }, [subTab, runValuationEstimate]);
+
+  const handleSwitchCalcModel = (nextModel: CatalystValuationModelType) => {
+    const meta = VALUATION_MODEL_META[nextModel];
+    setCalcModelType(nextModel);
+    setCalcParams({ ...meta.defaultParams });
+    setCalcBaseCapYi(meta.defaultBaseCapYi);
+    setCalcDisclosedFacts([...(lang === 'en' ? meta.defaultFactsEn : meta.defaultFactsZh)]);
+  };
+
+  const handleLoadCardIntoCalculator = (card: EveningEventCard) => {
+    const seed = card.valuationSeed;
+    const valRes = card.valuationResult || card.valuation;
+    const targetModel: CatalystValuationModelType =
+      seed?.modelType && VALUATION_MODEL_META[seed.modelType]
+        ? seed.modelType
+        : valRes?.modelType && VALUATION_MODEL_META[valRes.modelType]
+        ? valRes.modelType
+        : 'order_capacity';
+    const meta = VALUATION_MODEL_META[targetModel];
+    const firstStock = (card.relatedStocks || card.stocks)?.[0];
+    setCalcModelType(targetModel);
+    setCalcStockName(seed?.stockName || valRes?.stockName || firstStock?.name || card.title.slice(0, 12));
+    setCalcStockCode(seed?.stockCode || valRes?.stockCode || firstStock?.code || '');
+    const cap = Number(seed?.baseMarketCapYi ?? valRes?.baseMarketCapYi ?? (firstStock as any)?.marketCapYi ?? meta.defaultBaseCapYi);
+    setCalcBaseCapYi(Number.isFinite(cap) && cap > 0 ? cap : meta.defaultBaseCapYi);
+    const mergedParams: Record<string, number> = { ...meta.defaultParams };
+    const sourceParamBag =
+      (seed?.params && typeof seed.params === 'object' ? seed.params : null) ||
+      (valRes?.scenarios?.neutral?.inputs && typeof valRes.scenarios.neutral.inputs === 'object'
+        ? valRes.scenarios.neutral.inputs
+        : null);
+    if (sourceParamBag) {
+      for (const [k, v] of Object.entries(sourceParamBag)) {
+        if (typeof v === 'number' && Number.isFinite(v)) mergedParams[k] = v;
+      }
+    }
+    setCalcParams(mergedParams);
+    const rawFacts =
+      Array.isArray(seed?.disclosedFacts) && seed!.disclosedFacts!.length > 0
+        ? seed!.disclosedFacts!.map((f: any) =>
+            typeof f === 'string' ? f : [f.label, f.value, f.ref || f.sourceId ? `[${f.ref || f.sourceId}]` : ''].filter(Boolean).join('：')
+          )
+        : [card.materialSummary || card.title];
+    setCalcDisclosedFacts(rawFacts);
+    calcContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    onToast(
+      t(
+        `已将「${card.title.slice(0, 20)}」的公告事实与估值参数种子带入交互计算器`,
+        `Loaded disclosed facts & valuation seeds from "${card.title.slice(0, 24)}" into calculator`
+      ),
+      'info'
+    );
+  };
+
   useEffect(() => {
     if (aiConfig?.provider) setProvider(aiConfig.provider);
   }, [aiConfig?.provider]);
 
+  // S5-07: Sequence-guarded overview reload to prevent stale responses overwriting batch selection
   const loadOverview = useCallback(async () => {
+    const seq = ++overviewSeqRef.current;
     try {
       const data = await api.getIntelOverview();
+      if (seq !== overviewSeqRef.current) return;
       setOverview(data);
       setWechatDirInput(data.config.wechat.toolDir || '');
-      onPendingCountChange?.(data.pendingCandidatesCount || 0);
-      if (data.batches.length > 0) {
-        setSelectedBatchId((prev) => (prev && data.batches.some((b) => b.id === prev) ? prev : data.batches[0].id));
+      const visible = filterOverviewBatchesForReplay(data.batches, isReplayingRef.current, asOfDateRef.current);
+      const pendingCnt = isReplayingRef.current
+        ? visible.reduce((sum, b) => sum + (b.candidates || []).filter((c) => c.status === 'pending').length, 0)
+        : data.pendingCandidatesCount || 0;
+      onPendingCountChange?.(pendingCnt);
+      if (visible.length > 0) {
+        setSelectedBatchId((prev) => (prev && visible.some((b) => b.id === prev) ? prev : visible[0].id));
+      } else {
+        setSelectedBatchId('');
       }
     } catch (err: any) {
-      onToast(`加载情报中心失败：${err.message}`);
+      if (seq !== overviewSeqRef.current) return;
+      onToast(
+        t(`加载情报中心失败：${sanitizeDisplayText(err.message)}`, `Failed to load Intel Hub: ${sanitizeDisplayText(err.message)}`),
+        'error'
+      );
     } finally {
-      setLoading(false);
+      if (seq === overviewSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [onPendingCountChange, onToast]);
+  }, [onPendingCountChange, onToast, t]);
 
   useEffect(() => {
-    loadOverview();
+    void loadOverview();
+    return () => {
+      overviewSeqRef.current += 1;
+      eveningBoardSeqRef.current += 1;
+      catalystRefreshSeqRef.current += 1;
+      valuationSeqRef.current += 1;
+      eveningBoardAbortRef.current?.abort();
+      valuationAbortRef.current?.abort();
+    };
   }, [loadOverview]);
 
-  // 监听后台情报任务进度（切页不中断）
+  // Monitor background intel job progress
   const runningJob =
     recentIntelJob && recentIntelJob.status === 'running'
       ? recentIntelJob
@@ -166,16 +651,19 @@ export const IntelHubPage: React.FC<IntelHubPageProps> = ({
       ? recentIntelJob
       : null;
 
-  useEffect(() => {
-    const jid = activeJobId || (recentIntelJob?.status === 'running' ? recentIntelJob.id : null);
-    if (!jid) return;
-    const timer = setInterval(async () => {
+  const { connected: sseConnected } = useEventStreamStatus();
+  const sseConnectedRef = useRef(sseConnected);
+  sseConnectedRef.current = sseConnected;
+
+  const activeIntelJobId = activeJobId || (recentIntelJob?.status === 'running' ? recentIntelJob.id : null);
+
+  const inspectIntelJob = useCallback(
+    async (jid: string) => {
       try {
         const res = await api.getJob(jid);
         const j = res.job;
-        setJobStage(j.stage || '');
+        setJobStage(sanitizeDisplayText(j.stage || ''));
         if (j.status === 'completed') {
-          clearInterval(timer);
           setActiveJobId(null);
           setJobStage('');
           onJobFinished();
@@ -184,26 +672,59 @@ export const IntelHubPage: React.FC<IntelHubPageProps> = ({
           if (b) {
             setSelectedBatchId(b.id);
             onToast(
-              `情报采集完成：共拉取 ${b.stats.totalFetched} 条，产出 ${b.stats.candidateCount} 条待审阅候选！`
+              t(
+                `情报采集完成：共拉取 ${b.stats.totalFetched} 条，产出 ${b.stats.candidateCount} 条待审阅候选！`,
+                `Intel ingestion complete: fetched ${b.stats.totalFetched} items, produced ${b.stats.candidateCount} candidates.`
+              )
             );
           }
         } else if (j.status === 'failed' || j.status === 'cancelled') {
-          clearInterval(timer);
           setActiveJobId(null);
           setJobStage('');
           onJobFinished();
           onToast(
             j.status === 'cancelled'
-              ? '情报采集任务已取消'
-              : `情报采集任务失败：${j.error || '未知错误'}`
+              ? t('情报采集任务已取消', 'Intel ingestion job cancelled')
+              : t(
+                  `情报采集任务失败：${sanitizeDisplayText(j.error) || '未知错误'}`,
+                  `Intel ingestion failed: ${sanitizeDisplayText(j.error) || 'Unknown error'}`
+                )
           );
         }
       } catch {
         // retry next tick
       }
-    }, 1800);
+    },
+    [loadOverview, onJobFinished, onToast, t]
+  );
+
+  useSseEvent(
+    'job_update',
+    (payload) => {
+      if (!activeIntelJobId || !payload?.job || payload.job.id !== activeIntelJobId) return;
+      if (payload.job.stage) setJobStage(sanitizeDisplayText(payload.job.stage));
+      if (
+        payload.job.status === 'completed' ||
+        payload.job.status === 'failed' ||
+        payload.job.status === 'cancelled'
+      ) {
+        void inspectIntelJob(activeIntelJobId);
+      }
+    },
+    Boolean(activeIntelJobId)
+  );
+
+  useEffect(() => {
+    if (!activeIntelJobId) return;
+    void inspectIntelJob(activeIntelJobId);
+    if (sseConnected) return;
+    const timer = setInterval(() => {
+      if (sseConnectedRef.current) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void inspectIntelJob(activeIntelJobId);
+    }, 2200);
     return () => clearInterval(timer);
-  }, [activeJobId, recentIntelJob, loadOverview, onJobFinished, onToast]);
+  }, [activeIntelJobId, sseConnected, inspectIntelJob]);
 
   const persistConfig = async (patch: Partial<IntelHubConfig>, toastMsg?: string) => {
     setSaving(true);
@@ -212,35 +733,64 @@ export const IntelHubPage: React.FC<IntelHubPageProps> = ({
       setOverview((prev) => (prev ? { ...prev, config: res.config, wechatBridge: res.wechatBridge } : prev));
       if (toastMsg) onToast(toastMsg);
     } catch (err: any) {
-      onToast(`保存配置失败：${err.message}`);
+      onToast(
+        t(`保存配置失败：${sanitizeDisplayText(err.message)}`, `Failed to save config: ${sanitizeDisplayText(err.message)}`),
+        'error'
+      );
     } finally {
       setSaving(false);
     }
   };
 
   const handleStartPipeline = async (runAi: boolean, extraItems?: IntelRawItem[]) => {
+    if (isReplayingRef.current) {
+      onToast(
+        t(
+          `历史回溯态（${asOfDateRef.current || ''}）下禁止启动实时采集流水线`,
+          `Live ingestion pipeline is blocked during historical replay (${asOfDateRef.current || ''})`
+        ),
+        'warning'
+      );
+      return;
+    }
     try {
-      const res = await api.startIntelRunJob({
+      const payload = {
         runAi,
         lookbackDays,
-        syncWechatFirst: extraItems ? false : syncWechatFirst,
+        syncWechatFirst: !IS_PERSONAL_COMPANION_ENABLED || extraItems ? false : syncWechatFirst,
         ignoreWatermarks: extraItems ? true : ignoreWatermarks,
         channels: extraItems ? [] : undefined,
         extraItems,
         provider,
         pushSummary: false,
-      });
+        extractMode: intelExtractMode,
+      };
+      const res = await api.startIntelRunJob(payload as Parameters<typeof api.startIntelRunJob>[0]);
       setActiveJobId(res.job.id);
-      setJobStage(res.job.stage || '已启动后台采集与提纯任务...');
+      setJobStage(sanitizeDisplayText(res.job.stage) || t('已启动后台采集与提纯任务...', 'Started background ingestion job...'));
       onJobStarted(res.job);
       setSubTab('inbox');
-      onToast(runAi ? '已启动后台多信源采集 + AI 双轨提纯，切换页面不中断' : '已启动后台多信源原文拉取...');
+      const modeLabel =
+        intelExtractMode === 'hlg_deep'
+          ? t('深度拆解流水线', 'Deep Parse pipeline')
+          : intelExtractMode === 'hlg_handoff'
+          ? t('离线分析包', 'Offline analysis pack')
+          : t('AI 轻量双轨提纯', 'AI fast dual-track distillation');
+      onToast(
+        runAi
+          ? t(`已启动后台多信源采集 + ${modeLabel}，切换页面不中断`, `Started background ingestion + ${modeLabel} (continues in background)`)
+          : t('已启动后台多信源原文拉取...', 'Started background raw feed fetch...')
+      );
     } catch (err: any) {
-      onToast(`启动采集任务失败：${err.message}`);
+      onToast(
+        t(`启动采集任务失败：${sanitizeDisplayText(err.message)}`, `Failed to start ingestion job: ${sanitizeDisplayText(err.message)}`),
+        'error'
+      );
     }
   };
 
   const handleProbeZsxq = async () => {
+    if (isReplayingRef.current) return;
     setProbingZsxq(true);
     setZsxqProbeMsg('');
     try {
@@ -248,15 +798,18 @@ export const IntelHubPage: React.FC<IntelHubPageProps> = ({
       setAllProbedZsxq(res.groups || []);
       setOverview((prev) => (prev ? { ...prev, config: res.config } : prev));
       if (!res.installed || !res.authenticated) {
-        setZsxqProbeMsg(res.message || '未检测到已登录的 zsxq-cli');
+        setZsxqProbeMsg(res.message || t('未检测到已登录的 zsxq-cli', 'Authenticated zsxq-cli not detected'));
       } else {
         setZsxqProbeMsg(
-          `探测完成：当前账号共加入 ${res.totalCount} 个星球，其中 ${res.readableCount} 个已开通 Skill 读取权限（已自动勾选活跃星球，可自由调整路由）。`
+          t(
+            `探测完成：当前账号共加入 ${res.totalCount} 个星球，其中 ${res.readableCount} 个已开通 Skill 读取权限（已自动勾选活跃星球，可自由调整路由）。`,
+            `Probe complete: found ${res.totalCount} groups (${res.readableCount} Skill-readable). Active groups auto-checked.`
+          )
         );
-        onToast(`已发现 ${res.readableCount} 个可直连知识星球`);
+        onToast(t(`已发现 ${res.readableCount} 个可直连知识星球`, `Found ${res.readableCount} readable ZSXQ groups`));
       }
     } catch (err: any) {
-      setZsxqProbeMsg(`探测失败：${err.message}`);
+      setZsxqProbeMsg(t(`探测失败：${sanitizeDisplayText(err.message)}`, `Probe failed: ${sanitizeDisplayText(err.message)}`));
     } finally {
       setProbingZsxq(false);
     }
@@ -273,7 +826,7 @@ export const IntelHubPage: React.FC<IntelHubPageProps> = ({
     if (allProbedZsxq) {
       setAllProbedZsxq(allProbedZsxq.map((g) => (g.groupId === group.groupId ? updated : g)));
     }
-    persistConfig({ zsxq: { ...overview.config.zsxq, groups: curGroups } });
+    void persistConfig({ zsxq: { ...overview.config.zsxq, groups: curGroups } });
   };
 
   const handleWechatAccountUpdate = (bookId: string, patch: { enabled?: boolean; route?: IntelRoute }) => {
@@ -287,40 +840,55 @@ export const IntelHubPage: React.FC<IntelHubPageProps> = ({
       ...overview.config.wechat.accountRoutes,
       [bookId]: { ...cur, ...patch },
     };
-    persistConfig({ wechat: { ...overview.config.wechat, accountRoutes: nextRoutes } });
+    void persistConfig({ wechat: { ...overview.config.wechat, accountRoutes: nextRoutes } });
   };
 
   const handleWechatSyncNow = async (bookId = '') => {
+    if (!IS_PERSONAL_COMPANION_ENABLED || isReplayingRef.current) return;
     setSyncingWechat(true);
     try {
       const res = await api.syncWechatSubscriptions(bookId);
       setOverview((prev) => (prev ? { ...prev, wechatBridge: res.bridgeStatus } : prev));
       const sum = res.summary;
       if (sum?.stoppedEarly) {
-        onToast(`公众号增量同步已按合规策略暂停：${sum.stopReason || '触发频控冷却'}`);
+        onToast(
+          t(
+            `本地配套归档同步已按合规策略暂停：${sum.stopReason || '触发频控冷却'}`,
+            `Local companion sync paused: ${sum.stopReason || 'Rate-limit cooldown'}`
+          )
+        );
       } else {
         onToast(
-          `公众号增量追更完成（检查 ${sum?.accountsChecked ?? '-'} 号，新增 ${sum?.totalNewArticles ?? 0} 篇）`
+          t(
+            `本地配套归档增量同步完成（检查 ${sum?.accountsChecked ?? '-'} 源，新增 ${sum?.totalNewArticles ?? 0} 篇）`,
+            `Local companion sync complete (checked ${sum?.accountsChecked ?? '-'}, +${sum?.totalNewArticles ?? 0} docs)`
+          )
         );
       }
     } catch (err: any) {
-      onToast(`同步失败：${err.message}`);
+      onToast(t(`同步失败：${sanitizeDisplayText(err.message)}`, `Sync failed: ${sanitizeDisplayText(err.message)}`), 'error');
     } finally {
       setSyncingWechat(false);
     }
   };
 
   const handleLaunchWechatUi = async () => {
+    if (!IS_PERSONAL_COMPANION_ENABLED || isReplayingRef.current) return;
     setLaunchingWechatUi(true);
     try {
       const res = await api.launchWechatWebUi();
       setOverview((prev) =>
         prev ? { ...prev, wechatBridge: { ...prev.wechatBridge, webUiRunning: true, webUiUrl: res.webUiUrl } } : prev
       );
-      window.open(res.webUiUrl, '_blank', 'noopener,noreferrer');
-      onToast(`已打开公众号扫码与搜号工作台 (${res.webUiUrl})`, 'success');
+      const safeHref = toSafeExternalHref(res.webUiUrl);
+      if (safeHref) {
+        window.open(safeHref, '_blank', 'noopener,noreferrer');
+        onToast(t(`已打开本地配套工作台 (${safeHref})`, `Opened local companion UI (${safeHref})`), 'success');
+      } else {
+        onToast(t('配套工具返回了无效的本地链接地址', 'Companion tool returned an invalid URL'), 'warning');
+      }
     } catch (err: any) {
-      onToast(err.message || '打开公众号工作台失败', 'error');
+      onToast(sanitizeDisplayText(err.message) || t('打开本地配套工作台失败', 'Failed to launch local companion UI'), 'error');
     } finally {
       setLaunchingWechatUi(false);
     }
@@ -329,12 +897,12 @@ export const IntelHubPage: React.FC<IntelHubPageProps> = ({
   const handleAddLocalFolder = () => {
     if (!overview) return;
     if (!newFolderPath.trim()) {
-      onToast('请填写本地研报或日报文件夹路径');
+      onToast(t('请填写本地研报或日报文件夹路径', 'Please enter a local report/folder path'));
       return;
     }
     const entry = {
       id: `local-${Date.now().toString(36)}`,
-      name: newFolderName.trim() || newFolderPath.trim().split(/[\\/]/).pop() || '本地目录',
+      name: newFolderName.trim() || newFolderPath.trim().split(/[\\/]/).pop() || t('本地目录', 'Local Folder'),
       dirPath: newFolderPath.trim(),
       route: newFolderRoute,
       extensions: ['.md', '.txt', '.html', '.pdf', '.docx'],
@@ -342,7 +910,10 @@ export const IntelHubPage: React.FC<IntelHubPageProps> = ({
       maxAgeDays: 3,
       enabled: true,
     };
-    persistConfig({ localFolders: [...overview.config.localFolders, entry] }, `已挂载本地监听目录「${entry.name}」`);
+    void persistConfig(
+      { localFolders: [...overview.config.localFolders, entry] },
+      t(`已挂载本地监听目录「${entry.name}」`, `Mounted local folder watcher "${entry.name}"`)
+    );
     setNewFolderName('');
     setNewFolderPath('');
     setNewFolderKeyword('');
@@ -354,27 +925,52 @@ export const IntelHubPage: React.FC<IntelHubPageProps> = ({
     const name = (preset?.name || newRssName || url).trim();
     const route = preset?.route || newRssRoute;
     if (!/^https?:\/\//i.test(url)) {
-      onToast('请输入以 http:// 或 https:// 开头的有效 RSS/Atom 地址');
+      onToast(t('请输入以 http:// 或 https:// 开头的有效 RSS/Atom 地址', 'Enter a valid http:// or https:// RSS/Atom URL'));
       return;
     }
     if (overview.config.rssFeeds.some((r) => r.url === url)) {
-      onToast('该 RSS 订阅源已在列表中');
+      onToast(t('该 RSS 订阅源已在列表中', 'This RSS feed is already subscribed'));
       return;
     }
     const next = [
       ...overview.config.rssFeeds,
       { id: preset?.id || `rss-${Date.now().toString(36)}`, name, url, route, enabled: true },
     ];
-    persistConfig({ rssFeeds: next }, `已订阅 RSS「${name}」`);
+    void persistConfig({ rssFeeds: next }, t(`已订阅 RSS「${name}」`, `Subscribed to RSS "${name}"`));
     if (!preset) {
       setNewRssName('');
       setNewRssUrl('');
     }
   };
 
+  const handleAddRssBatch = (presets: Array<{ id: string; name: string; url: string; route: IntelRoute }>) => {
+    if (!overview || !presets.length) return;
+    const existingUrls = new Set(overview.config.rssFeeds.map((r) => r.url.trim()));
+    const toAdd = presets.filter((p) => /^https?:\/\//i.test(p.url.trim()) && !existingUrls.has(p.url.trim()));
+    if (!toAdd.length) {
+      onToast(t('精选 RSS 预设均已订阅', 'All preset RSS feeds are already subscribed'));
+      return;
+    }
+    const next = [
+      ...overview.config.rssFeeds,
+      ...toAdd.map((p) => ({
+        id: p.id || `rss-${Date.now().toString(36)}`,
+        name: p.name.trim(),
+        url: p.url.trim(),
+        route: p.route || 'cognition',
+        enabled: true,
+      })),
+    ];
+    void persistConfig(
+      { rssFeeds: next },
+      t(`已批量订阅 ${toAdd.length} 个精选 RSS 源`, `Subscribed to ${toAdd.length} preset RSS feeds`)
+    );
+  };
+
   const handleQuickUrlIngest = async () => {
+    if (isReplayingRef.current) return;
     if (!quickUrl.trim()) {
-      onToast('请粘贴文章链接');
+      onToast(t('请粘贴文章链接', 'Please paste an article URL'));
       return;
     }
     setFetchingUrl(true);
@@ -383,45 +979,332 @@ export const IntelHubPage: React.FC<IntelHubPageProps> = ({
       setQuickUrl('');
       await handleStartPipeline(true, [res.item]);
     } catch (err: any) {
-      onToast(err.message || '解析链接失败', 'error');
+      onToast(sanitizeDisplayText(err.message) || t('解析链接失败', 'Failed to fetch URL'), 'error');
     } finally {
       setFetchingUrl(false);
     }
   };
 
+  const handleResetWatermarks = async () => {
+    if (isReplayingRef.current) return;
+    try {
+      await api.resetIntelWatermarks();
+      await loadOverview();
+      onToast(t('已清空情报去重水印', 'Cleared deduplication watermarks'), 'success');
+    } catch (err: any) {
+      onToast(
+        t(`清空去重水印失败：${sanitizeDisplayText(err.message)}`, `Failed to clear watermarks: ${sanitizeDisplayText(err.message)}`),
+        'error'
+      );
+    }
+  };
+
+  const notifyHlgStagingCommitted = async (stagingIds: string[], commitRes?: any) => {
+    const cleanIds = [...new Set(stagingIds.map((x) => String(x || '').trim()).filter(Boolean))];
+    if (cleanIds.length === 0) return;
+    let proofIds = extractCommittedKbIdsFromReceipt(commitRes);
+    if (proofIds.length === 0) {
+      try {
+        const bk = await api.listBackups();
+        const latest = bk?.backups?.[0];
+        if (latest) {
+          const fromManifest = extractCommittedKbIdsFromReceipt({
+            backupId: latest.backupId,
+            files: (latest.files || []).map((f) => f.label || f.key),
+          });
+          if (fromManifest.length > 0) {
+            proofIds = fromManifest;
+          } else if (latest.backupId) {
+            proofIds = [String(latest.backupId)];
+          }
+        }
+      } catch {
+        // handled below
+      }
+    }
+    if (proofIds.length === 0) {
+      onToast(
+        t(
+          '卡片已落库，但未获取到落库回执编号，未能自动更新暂存已入库状态。',
+          'Card committed, but receipt ID was missing; staging status was not auto-updated.'
+        ),
+        'warning'
+      );
+      return;
+    }
+    try {
+      const res = await api.markHlgStagingCommitted(cleanIds, proofIds);
+      if (!res || res.ok === false) {
+        onToast(
+          t(
+            `暂存状态更新返回异常：${sanitizeDisplayText(res?.error) || '未知原因'}`,
+            `Staging status update failed: ${sanitizeDisplayText(res?.error) || 'Unknown error'}`
+          ),
+          'warning'
+        );
+      }
+    } catch (err: any) {
+      onToast(
+        t(
+          `卡片已落库，但更新暂存状态失败：${sanitizeDisplayText(err?.message || String(err))}`,
+          `Card committed, but failed to update staging status: ${sanitizeDisplayText(err?.message || String(err))}`
+        ),
+        'warning'
+      );
+    }
+  };
+
   const handleCommitCandidate = (batch: IntelBatchRecord, cand: IntelCandidateItem) => {
-    onRequestMutation(cand.action, cand.payload, async () => {
+    if (isReplayingRef.current) return;
+    const hlgStagingId = String((cand as any).hlgStagingId || (cand.payload as any)?.hlgStagingId || '').trim();
+    onRequestMutation(cand.action, cand.payload, async (commitRes?: any) => {
       try {
         await api.updateIntelCandidateStatus(batch.id, cand.cid, 'committed');
         setSelectedCids((prev) => prev.filter((id) => id !== cand.cid));
-        await loadOverview();
-      } catch {
-        // non-fatal
+      } catch (err: any) {
+        onToast(
+          t(
+            `卡片已落库，但更新收件箱状态失败：${sanitizeDisplayText(err?.message || String(err))}`,
+            `Card committed, but inbox status update failed: ${sanitizeDisplayText(err?.message || String(err))}`
+          ),
+          'warning'
+        );
       }
+      if (hlgStagingId) {
+        await notifyHlgStagingCommitted([hlgStagingId], commitRes);
+      }
+      await loadOverview();
     });
   };
 
+  const applyBatchCandidateStatus = useCallback(
+    async (batchId: string, cids: string[], status: 'committed' | 'dismissed' | 'pending'): Promise<number> => {
+      if (cids.length === 0) return 0;
+      const updates = cids.map((cid) => ({ batchId, cid, status }));
+      try {
+        const res = await api.batchUpdateIntelCandidateStatuses(updates);
+        if (res && res.ok) {
+          return Number(res.failedCount || 0);
+        }
+      } catch (err: any) {
+        if (err?.status && err.status !== 404 && err.status !== 405) {
+          // fall through to concurrent fallback
+        }
+      }
+      const settled = await Promise.allSettled(
+        cids.map((cid) => api.updateIntelCandidateStatus(batchId, cid, status))
+      );
+      return settled.filter((s) => s.status === 'rejected').length;
+    },
+    []
+  );
+
   const handleBatchCommitSelected = (batch: IntelBatchRecord) => {
+    if (isReplayingRef.current) return;
     const picked = (batch.candidates || []).filter(
       (c) => c.status === 'pending' && selectedCids.includes(c.cid)
     );
     if (picked.length === 0) {
-      onToast('请先勾选至少 1 条待审阅的候选卡片');
+      onToast(t('请先勾选至少 1 条待审阅的候选卡片', 'Please select at least 1 pending candidate card'));
       return;
     }
     const operations = picked.map((c) => ({ action: c.action, payload: c.payload }));
-    onRequestMutation('batch.commitOperations', { operations }, async () => {
-      for (const c of picked) {
-        await api.updateIntelCandidateStatus(batch.id, c.cid, 'committed').catch(() => {});
+    const hlgStagingIds = picked
+      .map((c) => String((c as any).hlgStagingId || (c.payload as any)?.hlgStagingId || '').trim())
+      .filter(Boolean);
+    onRequestMutation('batch.commitOperations', { operations }, async (commitRes?: any) => {
+      const statusFailCount = await applyBatchCandidateStatus(
+        batch.id,
+        picked.map((c) => c.cid),
+        'committed'
+      );
+      if (statusFailCount > 0) {
+        onToast(
+          t(
+            `批量落库已完成，但有 ${statusFailCount} 条收件箱状态回写失败，请刷新确认。`,
+            `Batch commit done, but ${statusFailCount} inbox statuses failed to update. Please refresh.`
+          ),
+          'warning'
+        );
+      }
+      if (hlgStagingIds.length > 0) {
+        await notifyHlgStagingCommitted(hlgStagingIds, commitRes);
       }
       setSelectedCids([]);
       await loadOverview();
     });
   };
 
+  const handleBatchDismissSelected = async (batch: IntelBatchRecord) => {
+    if (isReplayingRef.current) return;
+    const picked = (batch.candidates || []).filter(
+      (c) => c.status === 'pending' && selectedCids.includes(c.cid)
+    );
+    if (picked.length === 0) return;
+    setBatchDismissing(true);
+    try {
+      const failedCount = await applyBatchCandidateStatus(
+        batch.id,
+        picked.map((c) => c.cid),
+        'dismissed'
+      );
+      setSelectedCids([]);
+      await loadOverview();
+      if (failedCount > 0) {
+        onToast(
+          t(`批量忽略完成，但有 ${failedCount} 条更新失败`, `Batch dismiss finished with ${failedCount} failures`),
+          'warning'
+        );
+      } else {
+        onToast(
+          t(`已 1 次原子批量忽略 ${picked.length} 条候选卡片`, `Atomically dismissed ${picked.length} candidate cards`),
+          'success'
+        );
+      }
+    } catch (err: any) {
+      onToast(sanitizeDisplayText(err?.message) || t('批量忽略失败', 'Batch dismiss failed'), 'error');
+    } finally {
+      setBatchDismissing(false);
+    }
+  };
+
+  const handleImportInlineHandoff = async (taskKey: string, taskState: any) => {
+    if (isReplayingRef.current) return;
+    const raw = handoffImportText.trim();
+    if (!raw) {
+      onToast(t('请先粘贴外部工具针对当前离线分析包输出的结果内容', 'Please paste the JSON output from external workflow'), 'warning');
+      return;
+    }
+    setHandoffImportingKey(taskKey);
+    try {
+      const targetLibrary = taskState.targetLibrary === 'methodology' ? 'methodology' : 'cognition';
+      const activeBatchId = handoffSelectedBatchId || taskState.batchId || taskState.batches?.[0]?.batchId || '';
+      const data = await api.importHlgHandoff({
+        sourceId: taskState.sourceId,
+        stage: taskState.stage,
+        rawJson: raw,
+        targetLibrary,
+        batchId: activeBatchId,
+        graphHash: taskState.graphHash || '',
+        meta: {
+          sourceName: taskState.title?.trim() || undefined,
+          batchNote: activeBatch
+            ? t(`情报批次 ${activeBatch.date} (${activeBatch.id})`, `Intel Batch ${activeBatch.date} (${activeBatch.id})`)
+            : t('情报中心离线导入', 'Intel Hub Offline Import'),
+        },
+      });
+      if (data.completed && data.result) {
+        setHandoffTaskStateMap((prev) => ({
+          ...prev,
+          [taskKey]: {
+            ...taskState,
+            completed: true,
+            stage: 'completed',
+            result: data.result,
+            batches: data.batches || taskState.batches || [],
+          },
+        }));
+        setHandoffImportText('');
+        setExpandedHandoffKey(null);
+        const cardCount = data.result?.newCards?.length || 0;
+        const confCount = data.result?.conflicts?.length || 0;
+        onToast(
+          t(
+            `离线分析包已完成解析并产出 ${cardCount} 张候选卡、${confCount} 条冲突，请预览 Diff 入库！`,
+            `Offline pack compiled: ${cardCount} candidate cards, ${confCount} conflicts. Preview Diff to commit.`
+          ),
+          'success'
+        );
+      } else {
+        const nextBatches = Array.isArray(data.nextBatches)
+          ? data.nextBatches
+          : Array.isArray(data.batches)
+          ? data.batches
+          : taskState.batches || [];
+        const firstPending = nextBatches.find((b: any) => !b.imported);
+        const nextBatchId = data.nextBatchId || firstPending?.batchId || '';
+        setHandoffTaskStateMap((prev) => ({
+          ...prev,
+          [taskKey]: {
+            ...taskState,
+            stage: data.nextStage || taskState.stage,
+            taskFile: data.nextTaskFile || firstPending?.taskFile || taskState.taskFile,
+            batchId: nextBatchId,
+            graphHash: data.nextGraphHash ?? taskState.graphHash ?? '',
+            batches: nextBatches,
+            taskPreview: data.nextTaskPreview || firstPending?.taskPreview || null,
+          },
+        }));
+        setHandoffSelectedBatchId(nextBatchId);
+        setHandoffImportText('');
+        if (data.stageCompleted === false && typeof data.remainingBatchCount === 'number' && data.remainingBatchCount > 0) {
+          onToast(
+            t(
+              `已回导分片，当前阶段 (${sanitizeDisplayText(data.nextStage)}) 还剩 ${data.remainingBatchCount} 个分片待导入。`,
+              `Shard imported; ${data.remainingBatchCount} shards remaining in stage (${sanitizeDisplayText(data.nextStage)}).`
+            ),
+            'info'
+          );
+        } else {
+          onToast(
+            t(
+              `阶段导入成功！已自动生成下一阶段 (${sanitizeDisplayText(data.nextStage)}) 任务包。`,
+              `Stage imported! Generated next stage (${sanitizeDisplayText(data.nextStage)}) packet.`
+            ),
+            'success'
+          );
+        }
+      }
+    } catch (err: any) {
+      onToast(
+        t(
+          `离线分析包回导失败：${sanitizeDisplayText(err?.message || String(err))}`,
+          `Offline pack import failed: ${sanitizeDisplayText(err?.message || String(err))}`
+        ),
+        'error'
+      );
+    } finally {
+      setHandoffImportingKey(null);
+    }
+  };
+
+  const handleCommitInlineHandoffCard = (taskKey: string, targetLibrary: string, card: any, idx: number) => {
+    if (isReplayingRef.current) return;
+    const isMethod = targetLibrary === 'methodology';
+    const commitKey = `${taskKey}:card:${idx}`;
+    const action = isMethod ? 'methodology.createCard' : 'cognition.createCard';
+    const payload = inlineCardPayload(targetLibrary, card, activeBatch?.date);
+    onRequestMutation(action, payload, async (commitRes?: any) => {
+      setHandoffCommittedKeys((prev) => ({ ...prev, [commitKey]: true }));
+      if (card.hlgStagingId) {
+        await notifyHlgStagingCommitted([String(card.hlgStagingId)], commitRes);
+      }
+      await loadOverview();
+    });
+  };
+
+  const handleCommitInlineHandoffConflict = (taskKey: string, cf: any, idx: number) => {
+    if (isReplayingRef.current) return;
+    const commitKey = `${taskKey}:conflict:${idx}`;
+    onRequestMutation(
+      'methodology.createConflict',
+      inlineConflictPayload(cf),
+      async (commitRes?: any) => {
+        setHandoffCommittedKeys((prev) => ({ ...prev, [commitKey]: true }));
+        if (cf.hlgStagingId) {
+          await notifyHlgStagingCommitted([String(cf.hlgStagingId)], commitRes);
+        }
+        await loadOverview();
+      }
+    );
+  };
+
   const handleScanVault = async () => {
+    if (isReplayingRef.current) return;
     if (!vaultDirPath.trim()) {
-      onToast('请填写要导入的本地知识库文件夹路径（如 Obsidian 库或研报目录）');
+      onToast(
+        t('请填写要导入的本地知识库文件夹路径（如 Obsidian 库或研报目录）', 'Please enter a local vault or reports folder path')
+      );
       return;
     }
     setScanningVault(true);
@@ -429,1526 +1312,558 @@ export const IntelHubPage: React.FC<IntelHubPageProps> = ({
       const res = await api.scanLocalVault(vaultDirPath.trim(), 300);
       setVaultScan(res);
       setSelectedVaultFiles(res.files.slice(0, 30).map((f) => f.relPath));
-      onToast(`扫描完成：共发现 ${res.totalFiles} 份支持文档（默认已勾选最新 ${Math.min(30, res.totalFiles)} 份）`);
+      onToast(
+        t(
+          `扫描完成：共发现 ${res.totalFiles} 份支持文档（默认已勾选最新 ${Math.min(30, res.totalFiles)} 份）`,
+          `Scan complete: found ${res.totalFiles} supported docs (latest ${Math.min(30, res.totalFiles)} selected)`
+        )
+      );
     } catch (err: any) {
-      onToast(`扫描失败：${err.message}`);
+      onToast(t(`扫描失败：${sanitizeDisplayText(err.message)}`, `Scan failed: ${sanitizeDisplayText(err.message)}`), 'error');
     } finally {
       setScanningVault(false);
     }
   };
 
   const handleStartVaultImport = async () => {
+    if (isReplayingRef.current) return;
     if (!vaultScan || selectedVaultFiles.length === 0) {
-      onToast('请先扫描并勾选至少 1 份文档');
+      onToast(t('请先扫描并勾选至少 1 份文档', 'Please scan and select at least 1 document'));
       return;
     }
     try {
-      const res = await api.startVaultImportJob({
+      const payload = {
         dirPath: vaultScan.rootDir,
         selectedRelPaths: selectedVaultFiles,
         mode: vaultMode,
         provider,
-      });
+        extractMode: vaultExtractMode,
+      };
+      const res = await api.startVaultImportJob(payload as Parameters<typeof api.startVaultImportJob>[0]);
       setActiveJobId(res.job.id);
-      setJobStage('已启动存量本地知识库分批 AI 提纯任务...');
+      setJobStage(
+        vaultExtractMode === 'hlg_handoff'
+          ? t('已启动存量知识库离线分析包批量导出...', 'Started offline pack export for local vault...')
+          : vaultExtractMode === 'hlg_deep'
+          ? t('已启动存量知识库深度拆解提纯...', 'Started deep parsing for local vault...')
+          : t('已启动存量本地知识库分批 AI 提纯任务...', 'Started batch AI distillation for local vault...')
+      );
       onJobStarted(res.job);
       setSubTab('inbox');
-      onToast(`已启动存量库批量导入（${selectedVaultFiles.length} 份文档），提纯后统一汇入候选收件箱支持一键合并 Diff 落库！`);
+      onToast(
+        vaultExtractMode === 'hlg_handoff'
+          ? t(
+              `已启动存量库离线包导出（${selectedVaultFiles.length} 份文档），导出离线分析包后可回导审阅！`,
+              `Started offline pack export (${selectedVaultFiles.length} docs).`
+            )
+          : t(
+              `已启动存量库批量导入（${selectedVaultFiles.length} 份文档，模式：${vaultExtractMode === 'hlg_deep' ? '深度拆解' : '轻量快速'}），提纯后汇入候选收件箱！`,
+              `Started batch vault import (${selectedVaultFiles.length} docs, mode: ${vaultExtractMode === 'hlg_deep' ? 'Deep Parse' : 'Fast AI'}).`
+            )
+      );
     } catch (err: any) {
-      onToast(`启动批量导入失败：${err.message}`);
+      onToast(
+        t(`启动批量导入失败：${sanitizeDisplayText(err.message)}`, `Failed to start batch import: ${sanitizeDisplayText(err.message)}`),
+        'error'
+      );
     }
   };
 
   const handleDismissCandidate = async (batch: IntelBatchRecord, cand: IntelCandidateItem) => {
+    if (isReplayingRef.current) return;
     try {
       await api.updateIntelCandidateStatus(batch.id, cand.cid, cand.status === 'dismissed' ? 'pending' : 'dismissed');
       await loadOverview();
     } catch (err: any) {
-      onToast(err.message || '更新候选状态失败', 'error');
+      onToast(sanitizeDisplayText(err.message) || t('更新候选状态失败', 'Failed to update candidate status'), 'error');
     }
   };
 
+  // S5-08: Replay-truncated batches & evening board
+  const visibleBatches = useMemo(
+    () => filterOverviewBatchesForReplay(overview?.batches || [], isReplaying, asOfDate),
+    [overview?.batches, isReplaying, asOfDate]
+  );
+
+  const visiblePendingCount = useMemo(() => {
+    if (!overview) return 0;
+    if (!isReplaying) return overview.pendingCandidatesCount || 0;
+    return visibleBatches.reduce((sum, b) => sum + (b.candidates || []).filter((c) => c.status === 'pending').length, 0);
+  }, [overview, isReplaying, visibleBatches]);
+
+  useEffect(() => {
+    if (!overview) return;
+    onPendingCountChange?.(visiblePendingCount);
+  }, [overview, visiblePendingCount, onPendingCountChange]);
+
+  const displayedEveningBoard = useMemo(
+    () => filterEveningBoardForReplay(eveningBoard, isReplaying, asOfDate),
+    [eveningBoard, isReplaying, asOfDate]
+  );
+
+  const activeBatch = useMemo(
+    () => (visibleBatches.length > 0 ? visibleBatches.find((b) => b.id === selectedBatchId) || visibleBatches[0] || null : null),
+    [visibleBatches, selectedBatchId]
+  );
+
+  const filteredCandidates = useMemo(() => {
+    const list = activeBatch?.candidates || [];
+    const q = deferredCandSearch.trim().toLowerCase();
+    return list.filter((c) => {
+      if (candFilter === 'pending' && c.status !== 'pending') return false;
+      if (candFilter === 'cognition' && c.targetLibrary !== 'cognition') return false;
+      if (candFilter === 'methodology' && c.targetLibrary !== 'methodology') return false;
+      if (!q) return true;
+      return (
+        String(c.title || '').toLowerCase().includes(q) ||
+        String(c.subtitle || '').toLowerCase().includes(q) ||
+        String(c.sourceTag || '').toLowerCase().includes(q) ||
+        String(c.cid || '').toLowerCase().includes(q)
+      );
+    });
+  }, [activeBatch?.candidates, candFilter, deferredCandSearch]);
+
+  const filteredRawItems = useMemo(() => {
+    const list = activeBatch?.rawItems || [];
+    if (rawChannelFilter === 'all') return list;
+    return list.filter((it) => it.channel === rawChannelFilter);
+  }, [activeBatch?.rawItems, rawChannelFilter]);
+
+  const pendingInBatchCount = useMemo(
+    () => (activeBatch?.candidates || []).filter((c) => c.status === 'pending').length,
+    [activeBatch?.candidates]
+  );
+
   if (loading || !overview) {
     return (
-      <div style={{ padding: 36, textAlign: 'center', color: 'var(--text-muted)' }}>
-        {t('正在加载情报信源与定时进化中心...', 'Loading Intel Hub & Auto-Evolution...')}
+      <div className="scroll-page">
+        <div style={{ padding: 36, textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
+          {t('正在加载情报信源与定时进化中心...', 'Loading Intel Hub & Auto-Evolution...')}
+        </div>
       </div>
     );
   }
 
   const cfg = overview.config;
-  const activeBatch = overview.batches.find((b) => b.id === selectedBatchId) || overview.batches[0] || null;
   const displayedZsxqGroups = allProbedZsxq || cfg.zsxq.groups;
-
-  const filteredCandidates = (activeBatch?.candidates || []).filter((c) => {
-    if (candFilter === 'pending') return c.status === 'pending';
-    if (candFilter === 'cognition') return c.targetLibrary === 'cognition';
-    if (candFilter === 'methodology') return c.targetLibrary === 'methodology';
-    return true;
-  });
-
-  const filteredRawItems = (activeBatch?.rawItems || []).filter(
-    (it) => rawChannelFilter === 'all' || it.channel === rawChannelFilter
-  );
 
   const enabledSourceCount =
     (cfg.zsxq.enabled ? cfg.zsxq.groups.filter((g) => g.enabled).length : 0) +
-    (cfg.wechat.enabled && overview.wechatBridge.connected
+    (IS_PERSONAL_COMPANION_ENABLED && cfg.wechat.enabled && overview.wechatBridge.connected
       ? overview.wechatBridge.accounts.filter((a) => a.enabled).length
       : 0) +
+    (overview.xueqiu?.allowed && overview.xueqiu?.enabled && overview.xueqiu?.intelEnabled ? 1 : 0) +
     cfg.localFolders.filter((f) => f.enabled).length +
     cfg.publicFeeds.filter((f) => f.enabled).length +
     cfg.rssFeeds.filter((r) => r.enabled).length;
 
+  const scheduleTimeLabel = `${String(cfg.schedule.dailyHour).padStart(2, '0')}:${String(cfg.schedule.dailyMinute).padStart(2, '0')}`;
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14, width: '100%' }}>
-      {/* Sub-navigation + Quick Status Bar */}
-      <div
-        className="panel panel-pad"
-        style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}
-      >
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            className={`btn btn-sm ${subTab === 'inbox' ? 'btn-primary' : ''}`}
-            onClick={() => setSubTab('inbox')}
-          >
-            <Inbox size={14} />
-            <span>{t('候选收件箱与每日情报', 'Candidate Inbox & Daily Feeds')}</span>
-            {overview.pendingCandidatesCount > 0 && (
-              <span className="badge badge-crimson" style={{ padding: '0 6px', fontSize: 10.5 }}>
-                {overview.pendingCandidatesCount} {t('待审', 'Pending')}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            className={`btn btn-sm ${subTab === 'sources' ? 'btn-primary' : ''}`}
-            onClick={() => setSubTab('sources')}
-          >
-            <Radio size={14} />
-            <span>{t('信源接入与三轨路由', 'Sources & 3-Track Routing')}</span>
-            <span className="badge badge-navy" style={{ padding: '0 6px', fontSize: 10.5 }}>
-              {t(`已启 ${enabledSourceCount} 源`, `${enabledSourceCount} Active`)}
-            </span>
-          </button>
-          <button
-            type="button"
-            className={`btn btn-sm ${subTab === 'vault' ? 'btn-primary' : ''}`}
-            onClick={() => setSubTab('vault')}
-          >
-            <FolderInput size={14} />
-            <span>{t('存量知识库一键导入', 'Local Vault Batch Import')}</span>
-            <span className="badge badge-emerald" style={{ padding: '0 6px', fontSize: 10.5 }}>
-              {t('批量迁移', 'Migrate')}
-            </span>
-          </button>
-          <button
-            type="button"
-            className={`btn btn-sm ${subTab === 'schedule' ? 'btn-primary' : ''}`}
-            onClick={() => setSubTab('schedule')}
-          >
-            <Clock size={14} />
-            <span>{t('每日定时进化 & 单篇快采', 'Scheduled Digest & URL Fetch')}</span>
-            <span
-              className={`badge ${cfg.schedule.enabled ? 'badge-emerald' : 'badge-muted'}`}
-              style={{ padding: '0 6px', fontSize: 10.5 }}
+    <div className="scroll-page">
+      <div className="cockpit-canvas" style={{ width: '100%', gap: 16 }}>
+        {/* 顶部平铺命令头 */}
+        <header className="cockpit-header" style={{ paddingBottom: 12 }}>
+          <div className="cockpit-header-main">
+            <div className="cockpit-title-row">
+              <h1 className="cockpit-title">{t('情报信源与定时进化中心', 'Intel Hub & Auto-Evolution')}</h1>
+              <div className="cockpit-meta-strip">
+                {visiblePendingCount > 0 ? (
+                  <button
+                    className="cockpit-status cockpit-status-crimson"
+                    type="button"
+                    aria-expanded={showPendingQueue}
+                    onClick={() => {
+                      setSubTab('inbox');
+                      setShowPendingQueue((open) => subTab !== 'inbox' || !open);
+                    }}
+                  >
+                    <span className="cockpit-dot cockpit-dot-crimson" />
+                    <span className="mono" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                      {visiblePendingCount} {t('条待审候选', 'Pending')}
+                    </span>
+                  </button>
+                ) : (
+                  <span className="cockpit-status cockpit-status-emerald">
+                    <span className="cockpit-dot cockpit-dot-emerald" />
+                    {t('收件箱已清零', 'Inbox Clear')}
+                  </span>
+                )}
+                <span className="cockpit-meta-sep" aria-hidden="true" />
+                <span className="mono" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                  {t(`已启 ${enabledSourceCount} 源`, `${enabledSourceCount} Sources`)}
+                </span>
+                <span className="cockpit-meta-sep" aria-hidden="true" />
+                <span className="mono" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                  {t(`已去重水印 ${overview.watermarkCount} 条`, `${overview.watermarkCount} Watermarks`)}
+                </span>
+                <span className="cockpit-meta-sep" aria-hidden="true" />
+                <span className={`cockpit-status ${cfg.schedule.enabled ? 'cockpit-status-emerald' : 'cockpit-status-muted'}`}>
+                  <span className={`cockpit-dot ${cfg.schedule.enabled ? 'cockpit-dot-emerald' : 'cockpit-dot-muted'}`} />
+                  <span className="mono" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                    {cfg.schedule.enabled ? t(`每日 ${scheduleTimeLabel}`, `Daily ${scheduleTimeLabel}`) : t('未开启定时', 'Schedule Off')}
+                  </span>
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="cockpit-actions">
+            <button
+              type="button"
+              className="cockpit-util-btn"
+              onClick={() => void loadOverview()}
+              title={t('刷新情报中心状态', 'Refresh Intel Hub state')}
             >
-              {cfg.schedule.enabled
-                ? `每日 ${String(cfg.schedule.dailyHour).padStart(2, '0')}:${String(cfg.schedule.dailyMinute).padStart(2, '0')}`
-                : '未开启定时'}
-            </span>
-          </button>
-        </div>
+              <RefreshCw size={13} /> {t('刷新状态', 'Refresh')}
+            </button>
+          </div>
+        </header>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--text-muted)' }}>
-          <span>已去重水印 {overview.watermarkCount} 条</span>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={loadOverview} title="刷新情报中心状态">
-            <RefreshCw size={13} />
-          </button>
-        </div>
-      </div>
-
-      {/* Running Job Live Progress Banner */}
-      {(runningJob || activeJobId) && (
+        {/* 平铺发丝线子导航栏 */}
         <div
-          className="panel panel-pad"
           style={{
-            background: 'var(--navy-soft)',
-            borderColor: 'var(--navy)',
             display: 'flex',
-            alignItems: 'center',
-            gap: 10,
+            justifyContent: 'space-between',
+            alignItems: 'flex-end',
+            borderBottom: '1px solid var(--border-strong)',
+            marginTop: -6,
           }}
         >
-          <Loader2 size={16} className="spin" color="var(--navy)" />
-          <div style={{ fontSize: 13 }}>
-            <strong>后台情报引擎运行中：</strong>
-            <span>{jobStage || runningJob?.stage || '正在并发采集并提纯情报...'}</span>
-            <span style={{ color: 'var(--text-muted)', marginLeft: 8 }}>（可自由切换其他页面，完成后自动通知）</span>
+          <div className="seg-tabs" style={{ borderBottom: 'none', flexWrap: 'wrap', maxWidth: '100%' }}>
+            <button
+              type="button"
+              className={`seg-tab ${subTab === 'inbox' ? 'active' : ''}`}
+              style={{ whiteSpace: 'nowrap' }}
+              onClick={() => setSubTab('inbox')}
+            >
+              <Inbox size={13} />
+              <span>{t('候选收件箱与每日情报', 'Candidate Inbox & Daily Feeds')}</span>
+              {visiblePendingCount > 0 && (
+                <span
+                  className="cockpit-status cockpit-status-crimson mono"
+                  style={{ fontSize: 11, fontVariantNumeric: 'tabular-nums', marginLeft: 4 }}
+                >
+                  <span className="cockpit-dot cockpit-dot-crimson" />
+                  {visiblePendingCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`seg-tab ${subTab === 'evening_board' ? 'active' : ''}`}
+              style={{ whiteSpace: 'nowrap' }}
+              onClick={() => setSubTab('evening_board')}
+            >
+              <Moon size={13} />
+              <span>{t('晚间情绪定价看板', 'Evening Pricing Board')}</span>
+              {!isReplaying && sseCatalystNotice && (
+                <span
+                  className="cockpit-dot cockpit-dot-amber"
+                  style={{ marginLeft: 4 }}
+                  title={t(`SSE 检测到 ${sseCatalystNotice.date} 催化池更新`, `SSE detected ${sseCatalystNotice.date} catalyst update`)}
+                />
+              )}
+            </button>
+            <button
+              type="button"
+              className={`seg-tab ${subTab === 'sources' ? 'active' : ''}`}
+              style={{ whiteSpace: 'nowrap' }}
+              onClick={() => setSubTab('sources')}
+            >
+              <Radio size={13} />
+              <span>{t('信源接入与三轨路由', 'Sources & 3-Track Routing')}</span>
+              <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums', marginLeft: 4 }}>
+                {enabledSourceCount}
+              </span>
+            </button>
+            {overview.xueqiu?.allowed !== false && (
+              <button
+                type="button"
+                className={`seg-tab ${subTab === 'xueqiu' ? 'active' : ''}`}
+                style={{ whiteSpace: 'nowrap' }}
+                onClick={() => setSubTab('xueqiu')}
+              >
+                <Globe size={13} />
+                <span>{t('雪球数据源', 'Xueqiu Hub')}</span>
+                <span
+                  className={`cockpit-dot ${
+                    overview.xueqiu?.hasCookie && overview.xueqiu?.lastVerifyOk !== false
+                      ? 'cockpit-dot-emerald'
+                      : overview.xueqiu?.hasCookie
+                      ? 'cockpit-dot-amber'
+                      : 'cockpit-dot-muted'
+                  }`}
+                  style={{ marginLeft: 4 }}
+                />
+              </button>
+            )}
+            <button
+              type="button"
+              className={`seg-tab ${subTab === 'vault' ? 'active' : ''}`}
+              style={{ whiteSpace: 'nowrap' }}
+              onClick={() => setSubTab('vault')}
+            >
+              <FolderInput size={13} />
+              <span>{t('存量知识库批量导入', 'Local Vault Batch Import')}</span>
+            </button>
+            <button
+              type="button"
+              className={`seg-tab ${subTab === 'schedule' ? 'active' : ''}`}
+              style={{ whiteSpace: 'nowrap' }}
+              onClick={() => setSubTab('schedule')}
+            >
+              <Clock size={13} />
+              <span>{t('每日定时进化 & 单篇快采', 'Scheduled Digest & URL Fetch')}</span>
+              <span
+                className={`cockpit-dot ${cfg.schedule.enabled ? 'cockpit-dot-emerald' : 'cockpit-dot-muted'}`}
+                style={{ marginLeft: 4 }}
+              />
+            </button>
           </div>
         </div>
-      )}
 
-      {/* =================================================================== */}
-      {/* SUB-TAB 1: 候选收件箱与每日情报                                       */}
-      {/* =================================================================== */}
-      {subTab === 'inbox' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          {/* Pipeline Trigger Bar */}
-          <div className="panel panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-secondary)' }}>回看窗口</span>
-                  <select
-                    className="input"
-                    style={{ width: 110, height: 32, padding: '2px 8px', fontSize: 12 }}
-                    value={lookbackDays}
-                    onChange={(e) => setLookbackDays(Number(e.target.value))}
-                  >
-                    <option value={1}>今日（1天）</option>
-                    <option value={2}>近 2 天</option>
-                    <option value={3}>近 3 天</option>
-                    <option value={7}>近 7 天</option>
-                  </select>
-                </div>
-
-                <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={ignoreWatermarks}
-                    onChange={(e) => setIgnoreWatermarks(e.target.checked)}
-                  />
-                  <span>重扫已读水印</span>
-                </label>
-
-                {overview.wechatBridge.connected && (
-                  <label
-                    style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, cursor: 'pointer' }}
-                    title="勾选后先调用微信文章清洗工具增量追更再入池；如近期刚批量拉取触发冷却请先不勾选"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={syncWechatFirst}
-                      onChange={(e) => setSyncWechatFirst(e.target.checked)}
-                    />
-                    <span>顺带触发公众号增量追更</span>
-                  </label>
-                )}
+        {/* Running Job Live Progress Strip */}
+        {(runningJob || activeJobId) && (
+          <section className="cockpit-sheet" style={{ borderColor: 'var(--navy)' }}>
+            <div className="cockpit-calm-line">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 9, fontSize: 12.5 }}>
+                <Loader2 size={14} className="spin" color="var(--navy)" />
+                <strong style={{ color: 'var(--navy)' }}>{t('后台情报引擎运行中', 'Background Intel Engine Running')}</strong>
+                <span style={{ color: 'var(--text)' }}>
+                  {sanitizeDisplayText(jobStage || runningJob?.stage) || t('正在并发采集并提纯情报...', 'Fetching & distilling feeds...')}
+                </span>
               </div>
-
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-                <AiProviderPicker
-                  value={provider}
-                  config={aiConfig}
-                  onChange={setProvider}
-                  onOpenSettings={onOpenAiSettings}
-                />
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={Boolean(runningJob || activeJobId)}
-                  onClick={() => handleStartPipeline(false)}
-                  title="仅拉取各信源最新原文与情绪词频，不消耗 AI Token"
-                >
-                  <RefreshCw size={13} />
-                  <span>仅拉取原文</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={Boolean(runningJob || activeJobId)}
-                  onClick={() => handleStartPipeline(true)}
-                >
-                  <Sparkles size={14} />
-                  <span>一键采集 + AI 双轨提纯</span>
-                </button>
-              </div>
+              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                {t('切换其他页面不中断，完成后自动通知', 'Continues running when switching tabs; notifies upon completion')}
+              </span>
             </div>
+          </section>
+        )}
 
-            {/* Batch Selector */}
-            {overview.batches.length > 0 && (
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', paddingTop: 6, borderTop: '1px solid var(--border)' }}>
-                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>历史采集批次：</span>
-                {overview.batches.slice(0, 8).map((b) => {
-                  const pCount = (b.candidates || []).filter((c) => c.status === 'pending').length;
-                  const active = activeBatch?.id === b.id;
-                  return (
-                    <button
-                      key={b.id}
-                      type="button"
-                      className={`btn btn-sm ${active ? 'btn-primary' : ''}`}
-                      style={{ fontSize: 11.5, padding: '3px 9px', height: 'auto' }}
-                      onClick={() => setSelectedBatchId(b.id)}
-                    >
-                      <span>{b.createdAt.slice(5, 16).replace('T', ' ')}</span>
-                      <span style={{ opacity: 0.85 }}>
-                        ({b.stats.totalFetched}条{b.runAi ? ` / ${pCount}待审` : '·原文'})
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+        {/* SUB-TAB: 晚间情绪催化定价看板 */}
+        {subTab === 'evening_board' && (
+          <EveningCatalystBoardPanel
+            eveningDate={eveningDate}
+            onChangeEveningDate={setEveningDate}
+            eveningBoard={displayedEveningBoard}
+            loadingEveningBoard={loadingEveningBoard}
+            refreshingCatalyst={refreshingCatalyst}
+            generatingEveningBoard={generatingEveningBoard}
+            exportingEveningHtml={exportingEveningHtml}
+            stagingCardId={stagingCardId}
+            eveningDirectionFilter={eveningDirectionFilter}
+            onChangeDirectionFilter={setEveningDirectionFilter}
+            sseCatalystNotice={isReplaying ? null : sseCatalystNotice}
+            provider={provider}
+            aiConfig={aiConfig}
+            onChangeProvider={setProvider}
+            onOpenAiSettings={onOpenAiSettings}
+            onJumpToDailyReview={onJumpToDailyReview}
+            onRefreshCatalyst={() => void handleRefreshEveningCatalyst()}
+            onGenerateBoard={() => void handleGenerateEveningBoard()}
+            onExportHtml={(save) => void handleExportEveningHtml(save)}
+            onLoadCardIntoCalculator={handleLoadCardIntoCalculator}
+            onStageCardToCognition={(card) => void handleStageEveningCardToCognition(card)}
+            isReplaying={isReplaying}
+            asOfDate={asOfDate}
+            calcContainerRef={calcContainerRef}
+            calcModelType={calcModelType}
+            calcStockName={calcStockName}
+            calcStockCode={calcStockCode}
+            calcBaseCapYi={calcBaseCapYi}
+            calcParams={calcParams}
+            calcDisclosedFacts={calcDisclosedFacts}
+            newFactInput={newFactInput}
+            calcEstimate={calcEstimate}
+            calcLoading={calcLoading}
+            calcError={calcError}
+            onSwitchCalcModel={handleSwitchCalcModel}
+            onChangeStockName={setCalcStockName}
+            onChangeStockCode={setCalcStockCode}
+            onChangeBaseCapYi={setCalcBaseCapYi}
+            onUpdateParam={(key, val) => setCalcParams((prev) => ({ ...prev, [key]: val }))}
+            onChangeNewFactInput={setNewFactInput}
+            onAddDisclosedFact={() => {
+              if (!newFactInput.trim()) return;
+              setCalcDisclosedFacts((prev) => [...prev, newFactInput.trim()]);
+              setNewFactInput('');
+            }}
+            onRecomputeValuation={() => void runValuationEstimate()}
+          />
+        )}
 
-          {!activeBatch ? (
-            <div className="panel panel-pad" style={{ textAlign: 'center', padding: '44px 24px' }}>
-              <Radio size={32} color="var(--navy)" style={{ marginBottom: 10, opacity: 0.85 }} />
-              <div style={{ fontSize: 15, fontWeight: 700, marginBottom: 6 }}>
-                欢迎使用「情报信源与定时进化中心」
-              </div>
-              <div style={{ fontSize: 13, color: 'var(--text-secondary)', maxWidth: 640, margin: '0 auto 16px' }}>
-                已默认开启免配置免费公开源（华尔街见闻 7×24、东方财富要闻/公告、Semiconductor Engineering RSS）。
-                点击上方「一键采集 + AI 双轨提纯」立即体验，或前往「信源接入与三轨路由」一键探测你自己的知识星球、挂载微信公众号清洗工具或本地研报文件夹！
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'center', gap: 10 }}>
-                <button type="button" className="btn btn-primary" onClick={() => handleStartPipeline(true)}>
-                  <Sparkles size={14} /> 立即采集并 AI 提纯
-                </button>
-                <button type="button" className="btn" onClick={() => setSubTab('sources')}>
-                  <Radio size={14} /> 配置我的专属信源
-                </button>
-              </div>
-            </div>
+        {/* SUB-TAB: 候选收件箱与每日情报 */}
+        {subTab === 'inbox' && (
+          <IntelInboxPanel
+            overview={overview}
+            visibleBatches={visibleBatches}
+            visiblePendingCount={visiblePendingCount}
+            activeBatch={activeBatch}
+            filteredCandidates={filteredCandidates}
+            filteredRawItems={filteredRawItems}
+            pendingInBatchCount={pendingInBatchCount}
+            selectedCids={selectedCids}
+            onChangeSelectedCids={setSelectedCids}
+            showPendingQueue={showPendingQueue}
+            onSelectBatchId={setSelectedBatchId}
+            onSetCandFilter={setCandFilter}
+            candFilter={candFilter}
+            candSearch={candSearch}
+            onChangeCandSearch={setCandSearch}
+            onFocusCandidate={setFocusCandidate}
+            rawChannelFilter={rawChannelFilter}
+            onChangeRawChannelFilter={setRawChannelFilter}
+            showDiscarded={showDiscarded}
+            onToggleShowDiscarded={() => setShowDiscarded((v) => !v)}
+            showRawItems={showRawItems}
+            onToggleShowRawItems={() => setShowRawItems((v) => !v)}
+            batchDismissing={batchDismissing}
+            lookbackDays={lookbackDays}
+            onChangeLookbackDays={setLookbackDays}
+            ignoreWatermarks={ignoreWatermarks}
+            onChangeIgnoreWatermarks={setIgnoreWatermarks}
+            syncWechatFirst={syncWechatFirst}
+            onChangeSyncWechatFirst={setSyncWechatFirst}
+            intelExtractMode={intelExtractMode}
+            onChangeIntelExtractMode={setIntelExtractMode}
+            provider={provider}
+            aiConfig={aiConfig}
+            onChangeProvider={setProvider}
+            onOpenAiSettings={onOpenAiSettings}
+            runningJob={runningJob}
+            activeJobId={activeJobId}
+            onStartPipeline={(runAi, extra) => void handleStartPipeline(runAi, extra)}
+            onSwitchToSources={() => setSubTab('sources')}
+            onCommitCandidate={handleCommitCandidate}
+            onDismissCandidate={(batch, cand) => void handleDismissCandidate(batch, cand)}
+            onBatchCommitSelected={handleBatchCommitSelected}
+            onBatchDismissSelected={(batch) => void handleBatchDismissSelected(batch)}
+            onImportToDailyReview={onImportToDailyReview}
+            onToast={onToast}
+            handoffTaskStateMap={handoffTaskStateMap}
+            expandedHandoffKey={expandedHandoffKey}
+            onSetExpandedHandoffKey={setExpandedHandoffKey}
+            handoffImportText={handoffImportText}
+            onChangeHandoffImportText={setHandoffImportText}
+            handoffSelectedBatchId={handoffSelectedBatchId}
+            onChangeHandoffSelectedBatchId={setHandoffSelectedBatchId}
+            handoffImportingKey={handoffImportingKey}
+            handoffCommittedKeys={handoffCommittedKeys}
+            onImportInlineHandoff={(k, st) => void handleImportInlineHandoff(k, st)}
+            onCommitInlineHandoffCard={handleCommitInlineHandoffCard}
+            onCommitInlineHandoffConflict={handleCommitInlineHandoffConflict}
+            isReplaying={isReplaying}
+            asOfDate={asOfDate}
+          />
+        )}
+
+        {/* SUB-TAB: 雪球数据源 */}
+        {subTab === 'xueqiu' && (
+          isReplaying && asOfDate ? (
+            <ReplayMuteNotice
+              moduleName={t('雪球社区实时数据源', 'Xueqiu Live Community Feed')}
+              supportLevel="live_only_muted"
+              reason={t(
+                `历史回溯态（${asOfDate}）下雪球实时动态与剪藏拉取已静默，防止未来社区帖子串扰历史截面。`,
+                `Xueqiu live feed & clipping are muted during historical replay (${asOfDate}) to prevent future posts from leaking.`
+              )}
+            />
           ) : (
-            <>
-              {/* Batch KPI Strip */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, minmax(0, 1fr))', gap: 10 }}>
-                <div className="panel panel-pad">
-                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>本批采集 / 新增</div>
-                  <div className="mono" style={{ fontSize: 20, fontWeight: 700, marginTop: 4 }}>
-                    {activeBatch.stats.totalFetched}
-                    <span style={{ fontSize: 12, color: 'var(--emerald)', marginLeft: 5 }}>
-                      +{activeBatch.stats.freshCount}
-                    </span>
-                  </div>
-                </div>
-                <div className="panel panel-pad">
-                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>知识星球 / 本地日报</div>
-                  <div className="mono" style={{ fontSize: 20, fontWeight: 700, marginTop: 4 }}>
-                    {activeBatch.stats.byChannel?.zsxq || 0} / {activeBatch.stats.byChannel?.local_folder || 0}
-                  </div>
-                </div>
-                <div className="panel panel-pad">
-                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>微信公众号文章</div>
-                  <div className="mono" style={{ fontSize: 20, fontWeight: 700, marginTop: 4 }}>
-                    {activeBatch.stats.byChannel?.wechat || 0}
-                  </div>
-                </div>
-                <div className="panel panel-pad">
-                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>公开电报 / RSS</div>
-                  <div className="mono" style={{ fontSize: 20, fontWeight: 700, marginTop: 4 }}>
-                    {(activeBatch.stats.byChannel?.public_feed || 0) + (activeBatch.stats.byChannel?.rss || 0)}
-                  </div>
-                </div>
-                <div className="panel panel-pad">
-                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>行业认知候选</div>
-                  <div className="mono" style={{ fontSize: 20, fontWeight: 700, marginTop: 4, color: 'var(--navy)' }}>
-                    {activeBatch.stats.cognitionCandidateCount}
-                  </div>
-                </div>
-                <div className="panel panel-pad">
-                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>方法论候选 / 弃废</div>
-                  <div className="mono" style={{ fontSize: 20, fontWeight: 700, marginTop: 4 }}>
-                    <span style={{ color: 'var(--emerald)' }}>{activeBatch.stats.methodologyCandidateCount}</span>
-                    <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 6 }}>
-                      / 滤 {activeBatch.stats.discardedCount}
-                    </span>
-                  </div>
-                </div>
-              </div>
+            <XueqiuHubPanel
+              onConfigUpdated={loadOverview}
+              onSendPostsToIntel={(items) => void handleStartPipeline(true, items)}
+              onToast={onToast}
+            />
+          )
+        )}
 
-              {/* Warnings / Channel Errors */}
-              {activeBatch.errors.length > 0 && (
-                <div
-                  className="panel panel-pad"
-                  style={{ background: 'var(--amber-soft)', borderColor: 'var(--amber)', fontSize: 12.5 }}
-                >
-                  <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
-                    <AlertTriangle size={14} color="var(--amber)" />
-                    <span>本次采集通道提示（{activeBatch.errors.length} 条）</span>
-                  </div>
-                  <ul style={{ margin: 0, paddingLeft: 18 }}>
-                    {activeBatch.errors.map((e, i) => (
-                      <li key={i}>{e}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
+        {/* SUB-TAB: 信源接入与三轨路由 */}
+        {subTab === 'sources' && (
+          <IntelSourcesPanel
+            overview={overview}
+            cfg={cfg}
+            displayedZsxqGroups={displayedZsxqGroups}
+            saving={saving}
+            probingZsxq={probingZsxq}
+            zsxqProbeMsg={zsxqProbeMsg}
+            wechatDirInput={wechatDirInput}
+            onChangeWechatDirInput={setWechatDirInput}
+            syncingWechat={syncingWechat}
+            launchingWechatUi={launchingWechatUi}
+            newFolderName={newFolderName}
+            onChangeNewFolderName={setNewFolderName}
+            newFolderPath={newFolderPath}
+            onChangeNewFolderPath={setNewFolderPath}
+            newFolderKeyword={newFolderKeyword}
+            onChangeNewFolderKeyword={setNewFolderKeyword}
+            newFolderRoute={newFolderRoute}
+            onChangeNewFolderRoute={setNewFolderRoute}
+            newRssName={newRssName}
+            onChangeNewRssName={setNewRssName}
+            newRssUrl={newRssUrl}
+            onChangeNewRssUrl={setNewRssUrl}
+            onPersistConfig={(patch, msg) => void persistConfig(patch, msg)}
+            onProbeZsxq={() => void handleProbeZsxq()}
+            onToggleZsxqGroup={handleToggleZsxqGroup}
+            onWechatAccountUpdate={handleWechatAccountUpdate}
+            onWechatSyncNow={(id) => void handleWechatSyncNow(id)}
+            onLaunchWechatUi={() => void handleLaunchWechatUi()}
+            onAddLocalFolder={handleAddLocalFolder}
+            onAddRss={handleAddRss}
+            onAddRssBatch={handleAddRssBatch}
+            isReplaying={isReplaying}
+            asOfDate={asOfDate}
+          />
+        )}
 
-              {/* Sentiment & Theme Wind Vane (Track 3 — for Daily Review, never pollutes Methodology) */}
-              {activeBatch.sentimentDigest && (
-                <div className="panel panel-pad">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 700, fontSize: 13.5 }}>
-                      <MessageSquareText size={16} color="var(--navy)" />
-                      <span>三轨分流 · 今日情绪与主线风向参考（不污染方法论库，可直接带入每日复盘）</span>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => {
-                        const sd = activeBatch.sentimentDigest!;
-                        const txt = [
-                          `【信源情绪与主线风向 ${activeBatch.date}】`,
-                          `高频共识主题：${sd.hotThemes.map((t) => `${t.kw}(${t.hits})`).join('、') || '暂无'}`,
-                          ...sd.sourceHighlights.map((h) => `- ${h.sourceName}（${h.latestDate}）：《${h.latestTitle}》 ${h.excerpt}`),
-                        ].join('\n');
-                        navigator.clipboard?.writeText(txt).then(() => onToast('已复制信源情绪摘要，可直接粘贴到日度复盘'));
-                      }}
-                    >
-                      <Copy size={12} /> 复制给每日复盘
-                    </button>
-                  </div>
-                  {activeBatch.sentimentDigest.hotThemes.length > 0 && (
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-                      {activeBatch.sentimentDigest.hotThemes.map((t) => (
-                        <span key={t.kw} className="badge badge-navy">
-                          {t.kw} ×{t.hits}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 8 }}>
-                    {activeBatch.sentimentDigest.sourceHighlights.map((h) => (
-                      <div
-                        key={h.sourceName}
-                        style={{
-                          padding: '9px 11px',
-                          borderRadius: 8,
-                          border: '1px solid var(--border)',
-                          background: 'var(--bg-subtle)',
-                          fontSize: 12,
-                          overflow: 'hidden',
-                          overflowWrap: 'anywhere',
-                          wordBreak: 'break-word',
-                        }}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8, marginBottom: 4 }}>
-                          <strong style={{ minWidth: 0, lineHeight: 1.35 }}>{h.sourceName}</strong>
-                          <span style={{ color: 'var(--text-muted)', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap' }}>
-                            {h.count} 篇/条
-                          </span>
-                        </div>
-                        <div style={{ fontWeight: 600, marginBottom: 4, lineHeight: 1.4 }}>{h.latestTitle}</div>
-                        <div style={{ color: 'var(--text-muted)', fontSize: 11.5, lineHeight: 1.45 }}>
-                          {h.excerpt}{h.excerpt ? '...' : ''}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+        {/* SUB-TAB: 存量知识库批量导入 */}
+        {subTab === 'vault' && (
+          <IntelVaultImportPanel
+            vaultDirPath={vaultDirPath}
+            onChangeVaultDirPath={setVaultDirPath}
+            vaultMode={vaultMode}
+            onChangeVaultMode={setVaultMode}
+            vaultExtractMode={vaultExtractMode}
+            onChangeVaultExtractMode={setVaultExtractMode}
+            scanningVault={scanningVault}
+            vaultScan={vaultScan}
+            selectedVaultFiles={selectedVaultFiles}
+            onChangeSelectedVaultFiles={setSelectedVaultFiles}
+            provider={provider}
+            aiConfig={aiConfig}
+            onChangeProvider={setProvider}
+            onOpenAiSettings={onOpenAiSettings}
+            runningJob={runningJob}
+            activeJobId={activeJobId}
+            onScanVault={() => void handleScanVault()}
+            onStartVaultImport={() => void handleStartVaultImport()}
+            isReplaying={isReplaying}
+            asOfDate={asOfDate}
+          />
+        )}
 
-              {/* AI Summaries + Candidate Cards Inbox */}
-              <div className="panel panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <Sparkles size={16} color="var(--navy)" />
-                    <span style={{ fontWeight: 700, fontSize: 14 }}>
-                      AI 提纯候选收件箱（确认后走 Diff 确认门 + 原子快照备份写入现行三库）
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                    {activeBatch.candidates.some((c) => c.status === 'pending') && (
-                      <>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => {
-                            const pendingIds = filteredCandidates
-                              .filter((c) => c.status === 'pending')
-                              .map((c) => c.cid);
-                            const allSelected = pendingIds.length > 0 && pendingIds.every((id) => selectedCids.includes(id));
-                            setSelectedCids(allSelected ? [] : pendingIds);
-                          }}
-                        >
-                          {selectedCids.length > 0 ? `取消已选 (${selectedCids.length})` : '全选待审'}
-                        </button>
-                        {selectedCids.length > 0 && (
-                          <button
-                            type="button"
-                            className="btn btn-primary btn-sm"
-                            onClick={() => handleBatchCommitSelected(activeBatch)}
-                          >
-                            <Layers size={13} />
-                            <span>一键合并 Diff 入库 ({selectedCids.length} 项)</span>
-                          </button>
-                        )}
-                      </>
-                    )}
-                    {(
-                      [
-                        ['all', `全部 (${activeBatch.candidates.length})`],
-                        ['pending', `仅待审 (${activeBatch.candidates.filter((c) => c.status === 'pending').length})`],
-                        ['cognition', `行业认知 (${activeBatch.stats.cognitionCandidateCount})`],
-                        ['methodology', `方法论 (${activeBatch.stats.methodologyCandidateCount})`],
-                      ] as const
-                    ).map(([k, label]) => (
-                      <button
-                        key={k}
-                        type="button"
-                        className={`btn btn-sm ${candFilter === k ? 'btn-primary' : ''}`}
-                        onClick={() => setCandFilter(k)}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {(activeBatch.aiSummaries.cognition || activeBatch.aiSummaries.methodology) && (
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, fontSize: 12.5 }}>
-                    {activeBatch.aiSummaries.cognition && (
-                      <div style={{ padding: '9px 12px', borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--border)' }}>
-                        <div style={{ fontWeight: 700, color: 'var(--navy)', marginBottom: 3 }}>
-                          <Lightbulb size={13} style={{ verticalAlign: -2, marginRight: 4 }} />
-                          行业前沿认知库 · AI 提纯总结
-                        </div>
-                        <div style={{ color: 'var(--text-secondary)', lineHeight: 1.5 }}>{activeBatch.aiSummaries.cognition}</div>
-                      </div>
-                    )}
-                    {activeBatch.aiSummaries.methodology && (
-                      <div style={{ padding: '9px 12px', borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--border)' }}>
-                        <div style={{ fontWeight: 700, color: 'var(--emerald)', marginBottom: 3 }}>
-                          <BookOpen size={13} style={{ verticalAlign: -2, marginRight: 4 }} />
-                          方法论卡片库 · AI 提纯总结
-                        </div>
-                        <div style={{ color: 'var(--text-secondary)', lineHeight: 1.5 }}>{activeBatch.aiSummaries.methodology}</div>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {filteredCandidates.length === 0 ? (
-                  <div style={{ padding: '20px 12px', textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
-                    {activeBatch.runAi
-                      ? '本筛选条件下暂无候选卡片（说明本批情报均已被去重过滤，或已处理完毕）。'
-                      : '当前批次为「仅拉取原文」模式，未消耗 AI Token。可点击上方「一键采集 + AI 双轨提纯」生成结构化候选卡片！'}
-                  </div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                    {filteredCandidates.map((cand) => {
-                      const isCog = cand.targetLibrary === 'cognition';
-                      const isCommitted = cand.status === 'committed';
-                      const isDismissed = cand.status === 'dismissed';
-                      return (
-                        <div
-                          key={cand.cid}
-                          style={{
-                            padding: '12px 14px',
-                            borderRadius: 10,
-                            border: isCommitted
-                              ? '1.5px solid var(--emerald)'
-                              : '1px solid var(--border)',
-                            background: isDismissed ? 'var(--bg-subtle)' : 'var(--bg-card)',
-                            opacity: isDismissed ? 0.6 : 1,
-                          }}
-                        >
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
-                            <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
-                              {!isCommitted && !isDismissed && (
-                                <input
-                                  type="checkbox"
-                                  style={{ marginTop: 4 }}
-                                  checked={selectedCids.includes(cand.cid)}
-                                  onChange={(e) => {
-                                    setSelectedCids((prev) =>
-                                      e.target.checked
-                                        ? [...new Set([...prev, cand.cid])]
-                                        : prev.filter((id) => id !== cand.cid)
-                                    );
-                                  }}
-                                />
-                              )}
-                              <div>
-                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 4 }}>
-                                <span className={`badge ${isCog ? 'badge-navy' : 'badge-emerald'}`}>
-                                  {isCog ? '行业前沿认知库' : '方法论卡片库'}
-                                </span>
-                                <span className="badge badge-muted">
-                                  {cand.kind === 'new_card'
-                                    ? '新建卡片'
-                                    : cand.kind === 'amendment'
-                                    ? '既有卡增订'
-                                    : '冲突矩阵候选'}
-                                </span>
-                                {isCommitted && <span className="badge badge-emerald">已通过 Diff 入库</span>}
-                                {isDismissed && <span className="badge badge-muted">已忽略</span>}
-                                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{cand.subtitle}</span>
-                              </div>
-                              <div style={{ fontWeight: 700, fontSize: 14 }}>{cand.title}</div>
-                              </div>
-                            </div>
-
-                            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                              {!isCommitted && (
-                                <button
-                                  type="button"
-                                  className="btn btn-primary btn-sm"
-                                  onClick={() => handleCommitCandidate(activeBatch, cand)}
-                                >
-                                  <CheckCircle2 size={13} />
-                                  <span>预览 Diff 并入库</span>
-                                </button>
-                              )}
-                              {!isCommitted && (
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost btn-sm"
-                                  onClick={() => handleDismissCandidate(activeBatch, cand)}
-                                >
-                                  <XCircle size={13} />
-                                  <span>{isDismissed ? '恢复' : '忽略'}</span>
-                                </button>
-                              )}
-                            </div>
-                          </div>
-
-                          {/* Structured Payload Preview */}
-                          <div style={{ marginTop: 8, fontSize: 12.5, lineHeight: 1.55, color: 'var(--text-secondary)', display: 'flex', flexDirection: 'column', gap: 4 }}>
-                            {cand.kind === 'new_card' && isCog && (
-                              <>
-                                <div><strong>客观事实：</strong>{cand.payload.facts}</div>
-                                <div><strong>产业含义：</strong>{cand.payload.industryImplications}</div>
-                                <div><strong>A 股映射：</strong>{cand.payload.aShareMapping}</div>
-                                <div style={{ color: 'var(--crimson)' }}><strong>失效/更新条件：</strong>{cand.payload.invalidationConditions}</div>
-                                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>来源：{cand.payload.source}</div>
-                              </>
-                            )}
-                            {cand.kind === 'new_card' && !isCog && (
-                              <>
-                                <div><strong>核心论断：</strong>{cand.payload.coreThesis}</div>
-                                {cand.payload.logicChain && <div><strong>逻辑链条：</strong>{cand.payload.logicChain}</div>}
-                                <div><strong>适用条件：</strong>{cand.payload.applicableConditions}</div>
-                                <div style={{ color: 'var(--crimson)' }}><strong>失效信号：</strong>{cand.payload.invalidationSignals}</div>
-                                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>来源：{cand.payload.source}</div>
-                              </>
-                            )}
-                            {cand.kind === 'amendment' && (
-                              <div><strong>增量内容（追加至卡 {cand.payload.cardId}，不覆盖原文）：</strong>{cand.payload.content}</div>
-                            )}
-                            {cand.kind === 'conflict' && (
-                              <>
-                                <div><strong>冲突点：</strong>{cand.payload.conflictPoint}</div>
-                                <div><strong>折中与硬判别变量：</strong>{cand.payload.resolution}</div>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* Collapsible Discarded Noise List */}
-                {activeBatch.discarded.length > 0 && (
-                  <div style={{ borderTop: '1px solid var(--border)', paddingTop: 8 }}>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      onClick={() => setShowDiscarded((v) => !v)}
-                    >
-                      <span>{showDiscarded ? '收起' : '展开'} AI 自动拦截的重复/噪音条目（{activeBatch.discarded.length} 条）</span>
-                    </button>
-                    {showDiscarded && (
-                      <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--text-muted)' }}>
-                        {activeBatch.discarded.map((d, i) => (
-                          <div key={i}>
-                            [{d.targetLibrary === 'cognition' ? '认知' : '方法论'}] <strong>{d.item}</strong> — {d.reason}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {/* Raw Fetched Items Stream */}
-              <div className="panel panel-pad">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => setShowRawItems((v) => !v)}
-                    style={{ fontWeight: 700 }}
-                  >
-                    <span>{showRawItems ? '收起' : '查看'}本批次采集到的原始情报流（{activeBatch.rawItems.length} 条）</span>
-                  </button>
-                  {showRawItems && (
-                    <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
-                      {['all', 'zsxq', 'wechat', 'local_folder', 'public_feed', 'rss', 'manual_url'].map((ch) => (
-                        <button
-                          key={ch}
-                          type="button"
-                          className={`btn btn-sm ${rawChannelFilter === ch ? 'btn-primary' : ''}`}
-                          style={{ fontSize: 11 }}
-                          onClick={() => setRawChannelFilter(ch)}
-                        >
-                          {ch === 'all' ? '全部通道' : CHANNEL_LABELS[ch] || ch}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {showRawItems && (
-                  <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 460, overflowY: 'auto' }}>
-                    {filteredRawItems.map((it) => (
-                      <div
-                        key={it.itemKey}
-                        style={{
-                          padding: '9px 11px',
-                          borderRadius: 8,
-                          border: '1px solid var(--border)',
-                          background: 'var(--bg-subtle)',
-                          fontSize: 12,
-                        }}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                            <span className="badge badge-navy">{it.sourceName}</span>
-                            <span className="badge badge-muted">路由 → {ROUTE_LABELS[it.route]}</span>
-                            <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>{it.publishedAt || it.date}</span>
-                            <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>{it.wordCount} 字</span>
-                          </div>
-                          <div style={{ display: 'flex', gap: 6 }}>
-                            {it.url && (
-                              <a
-                                href={it.url}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="btn btn-ghost btn-sm"
-                                style={{ fontSize: 11, padding: '2px 6px' }}
-                              >
-                                <ExternalLink size={11} /> 原文
-                              </a>
-                            )}
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              style={{ fontSize: 11, padding: '2px 7px' }}
-                              disabled={Boolean(runningJob || activeJobId)}
-                              onClick={() => handleStartPipeline(true, [it])}
-                            >
-                              <Sparkles size={11} /> 单条提纯
-                            </button>
-                          </div>
-                        </div>
-                        <div style={{ fontWeight: 700, marginTop: 4 }}>{it.title}</div>
-                        <div style={{ color: 'var(--text-secondary)', marginTop: 3, lineHeight: 1.45 }}>
-                          {it.excerpt || it.content.slice(0, 220)}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </>
-          )}
-        </div>
-      )}
-
-      {/* =================================================================== */}
-      {/* SUB-TAB 2: 信源接入与三轨路由（支持你自己 + 任何朋友自助接入）        */}
-      {/* =================================================================== */}
-      {subTab === 'sources' && (
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
-          {/* 1. 知识星球（动态探测当前账号星球） */}
-          <div className="panel panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 700, fontSize: 14 }}>
-                <Globe size={16} color="var(--navy)" />
-                <span>通道 1 · 知识星球（本机 zsxq-cli 动态对接）</span>
-              </div>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={cfg.zsxq.enabled}
-                  onChange={(e) => persistConfig({ zsxq: { ...cfg.zsxq, enabled: e.target.checked } })}
-                />
-                <span>启用</span>
-              </label>
-            </div>
-            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              自动探测本机已登录的 <code>zsxq-cli</code> 账号下全部星球并测试 Skill 权限（每位用户只连接自己的星球，绝不打包外泄）。
-            </div>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={probingZsxq}
-                onClick={handleProbeZsxq}
-              >
-                {probingZsxq ? <Loader2 size={13} className="spin" /> : <Search size={13} />}
-                <span>{probingZsxq ? '正在逐个探测星球 Skill 权限...' : '自动探测我的知识星球与权限'}</span>
-              </button>
-            </div>
-            {zsxqProbeMsg && (
-              <div style={{ fontSize: 12, padding: '7px 10px', borderRadius: 6, background: 'var(--bg-subtle)', color: 'var(--text-secondary)' }}>
-                {zsxqProbeMsg}
-              </div>
-            )}
-            {displayedZsxqGroups.length === 0 ? (
-              <div style={{ padding: 12, borderRadius: 8, background: 'var(--bg-subtle)', fontSize: 12, color: 'var(--text-muted)' }}>
-                尚未探测或配置星球。请先点击上方「自动探测」按钮；如电脑尚未安装 CLI，可运行：
-                <div className="mono" style={{ marginTop: 4, fontSize: 11.5 }}>
-                  npm i -g zsxq-cli &amp;&amp; zsxq-cli auth login
-                </div>
-              </div>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 320, overflowY: 'auto' }}>
-                {displayedZsxqGroups.map((g) => {
-                  const locked = g.readable === false;
-                  return (
-                    <div
-                      key={g.groupId}
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: 8,
-                        padding: '7px 10px',
-                        borderRadius: 8,
-                        border: '1px solid var(--border)',
-                        opacity: locked ? 0.58 : 1,
-                      }}
-                    >
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, cursor: locked ? 'not-allowed' : 'pointer' }}>
-                        <input
-                          type="checkbox"
-                          disabled={locked}
-                          checked={Boolean(g.enabled) && !locked}
-                          onChange={(e) => handleToggleZsxqGroup(g, { enabled: e.target.checked })}
-                        />
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontWeight: 700, fontSize: 12.5, display: 'flex', gap: 5, alignItems: 'center' }}>
-                            <span>{g.name}</span>
-                            {g.readable === true && <span className="badge badge-emerald" style={{ fontSize: 10 }}>已通接口</span>}
-                            {locked && <span className="badge badge-muted" style={{ fontSize: 10 }}>未开Skill权限</span>}
-                          </div>
-                          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                            ID: {g.groupId}
-                            {g.memberCount ? ` · ${g.memberCount}人` : ''}
-                            {g.latestDate ? ` · 最新 ${g.latestDate}` : ''}
-                          </div>
-                        </div>
-                      </label>
-                      {!locked && (
-                        <select
-                          className="input"
-                          style={{ width: 132, height: 28, padding: '2px 6px', fontSize: 11.5 }}
-                          value={g.route}
-                          onChange={(e) => handleToggleZsxqGroup(g, { route: e.target.value as IntelRoute })}
-                        >
-                          <option value="cognition">→ 行业认知库</option>
-                          <option value="methodology">→ 方法论库</option>
-                          <option value="both">→ 双轨提纯</option>
-                          <option value="sentiment">→ 日度情绪参考</option>
-                        </select>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* 2. 微信公众号订阅中心（双向桥接「微信文章清洗工具」） */}
-          <div className="panel panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 700, fontSize: 14 }}>
-                <MessageSquareText size={16} color="var(--emerald)" />
-                <span>通道 2 · 微信公众号（双向桥接清洗工具）</span>
-              </div>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 12, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={cfg.wechat.enabled}
-                  onChange={(e) => persistConfig({ wechat: { ...cfg.wechat, enabled: e.target.checked } })}
-                />
-                <span>启用</span>
-              </label>
-            </div>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <input
-                className="input mono"
-                style={{ flex: 1, fontSize: 11.5 }}
-                placeholder="填写本机「微信文章清洗工具」文件夹路径"
-                value={wechatDirInput}
-                onChange={(e) => setWechatDirInput(e.target.value)}
-              />
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={saving}
-                onClick={() =>
-                  persistConfig({ wechat: { ...cfg.wechat, toolDir: wechatDirInput.trim(), enabled: Boolean(wechatDirInput.trim()) } }, '已更新微信公众号工具目录并重新探测')
-                }
-              >
-                <Save size={12} /> 绑定
-              </button>
-            </div>
-
-            {overview.wechatBridge.connected ? (
-              <>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6, fontSize: 12 }}>
-                  <span style={{ color: 'var(--emerald)', fontWeight: 600 }}>
-                    已桥接（累计归档 {overview.wechatBridge.totalArchived} 篇，最新 {overview.wechatBridge.latestArchivedDate || '-'}）
-                  </span>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={syncingWechat}
-                      onClick={() => handleWechatSyncNow('')}
-                    >
-                      {syncingWechat ? <Loader2 size={12} className="spin" /> : <Play size={12} />}
-                      <span>安全增量追更</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={launchingWechatUi}
-                      onClick={handleLaunchWechatUi}
-                    >
-                      <ExternalLink size={12} />
-                      <span>{overview.wechatBridge.webUiRunning ? '打开 4546 搜号/扫码' : '启动 4546 搜号/扫码'}</span>
-                    </button>
-                  </div>
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 280, overflowY: 'auto' }}>
-                  {overview.wechatBridge.accounts.map((acc) => (
-                    <div
-                      key={acc.id}
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: 8,
-                        padding: '7px 10px',
-                        borderRadius: 8,
-                        border: '1px solid var(--border)',
-                      }}
-                    >
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, cursor: 'pointer' }}>
-                        <input
-                          type="checkbox"
-                          checked={acc.enabled}
-                          onChange={(e) => handleWechatAccountUpdate(acc.id, { enabled: e.target.checked })}
-                        />
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontWeight: 700, fontSize: 12.5, display: 'flex', gap: 5, alignItems: 'center' }}>
-                            <span>{acc.name}</span>
-                            <span className="badge badge-muted" style={{ fontSize: 10 }}>{acc.totalSynced} 篇</span>
-                            {acc.lastStatus === 'rate_limited' && (
-                              <span className="badge badge-amber" style={{ fontSize: 10 }} title={acc.lastError}>
-                                频控冷却
-                              </span>
-                            )}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: 11,
-                              color: 'var(--text-muted)',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                              maxWidth: 220,
-                            }}
-                            title={acc.lastArticleTitle}
-                          >
-                            {acc.lastArticleDate || '待同步'} · {acc.lastArticleTitle || '尚未拉取'}
-                          </div>
-                        </div>
-                      </label>
-                      <select
-                        className="input"
-                        style={{ width: 132, height: 28, padding: '2px 6px', fontSize: 11.5 }}
-                        value={acc.route}
-                        onChange={(e) => handleWechatAccountUpdate(acc.id, { route: e.target.value as IntelRoute })}
-                      >
-                        <option value="sentiment">→ 日度情绪参考</option>
-                        <option value="cognition">→ 行业认知库</option>
-                        <option value="methodology">→ 方法论库</option>
-                        <option value="both">→ 双轨提纯</option>
-                      </select>
-                    </div>
-                  ))}
-                </div>
-              </>
-            ) : (
-              <div style={{ padding: 12, borderRadius: 8, background: 'var(--bg-subtle)', fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.55 }}>
-                {overview.wechatBridge.message}
-                <div style={{ marginTop: 6 }}>
-                  开源地址：<code>github.com/MuelsyseStudio/WeChatSiphon</code>（下载解压后将目录路径贴入上方即可无缝联动，也可在「单篇快采」中直接粘贴公开公众号链接）。
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* 3. 本地研报 / 日报文件夹监听 */}
-          <div className="panel panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 700, fontSize: 14 }}>
-              <FolderPlus size={16} color="var(--navy)" />
-              <span>通道 3 · 本地研报 / 日报目录监听（Obsidian / PDF / MD）</span>
-            </div>
-            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              挂载任意本地文件夹（例如你的 <code>信息搜集/reports</code> 每日总结报告，或朋友的券商 PDF 研报库），自动增量解析入池。
-            </div>
-
-            {cfg.localFolders.map((f, idx) => (
-              <div
-                key={f.id}
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  gap: 8,
-                  padding: '8px 10px',
-                  borderRadius: 8,
-                  border: '1px solid var(--border)',
-                }}
-              >
-                <label style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={f.enabled}
-                    onChange={(e) => {
-                      const next = [...cfg.localFolders];
-                      next[idx] = { ...f, enabled: e.target.checked };
-                      persistConfig({ localFolders: next });
-                    }}
-                  />
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontWeight: 700, fontSize: 12.5 }}>{f.name}</div>
-                    <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', wordBreak: 'break-all' }}>
-                      {f.dirPath}
-                      {f.nameIncludes ? ` (含"${f.nameIncludes}")` : ''}
-                    </div>
-                  </div>
-                </label>
-                <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
-                  <select
-                    className="input"
-                    style={{ width: 120, height: 28, padding: '2px 6px', fontSize: 11.5 }}
-                    value={f.route}
-                    onChange={(e) => {
-                      const next = [...cfg.localFolders];
-                      next[idx] = { ...f, route: e.target.value as IntelRoute };
-                      persistConfig({ localFolders: next });
-                    }}
-                  >
-                    <option value="cognition">→ 行业认知库</option>
-                    <option value="methodology">→ 方法论库</option>
-                    <option value="both">→ 双轨提纯</option>
-                    <option value="sentiment">→ 日度情绪</option>
-                  </select>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => persistConfig({ localFolders: cfg.localFolders.filter((x) => x.id !== f.id) }, '已移除目录监听')}
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-              </div>
-            ))}
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, paddingTop: 6, borderTop: '1px solid var(--border)' }}>
-              <input
-                className="input"
-                style={{ fontSize: 12 }}
-                placeholder="显示名称（如：券商深度PDF库）"
-                value={newFolderName}
-                onChange={(e) => setNewFolderName(e.target.value)}
-              />
-              <input
-                className="input"
-                style={{ fontSize: 12 }}
-                placeholder="文件名过滤词（可选，留空扫全部）"
-                value={newFolderKeyword}
-                onChange={(e) => setNewFolderKeyword(e.target.value)}
-              />
-              <input
-                className="input mono"
-                style={{ fontSize: 11.5 }}
-                placeholder="本地绝对路径（如 D:\研报归档）"
-                value={newFolderPath}
-                onChange={(e) => setNewFolderPath(e.target.value)}
-              />
-              <div style={{ display: 'flex', gap: 6 }}>
-                <select
-                  className="input"
-                  style={{ flex: 1, fontSize: 12 }}
-                  value={newFolderRoute}
-                  onChange={(e) => setNewFolderRoute(e.target.value as IntelRoute)}
-                >
-                  <option value="cognition">→ 行业认知库</option>
-                  <option value="both">→ 双轨提纯</option>
-                  <option value="methodology">→ 方法论库</option>
-                </select>
-                <button type="button" className="btn btn-sm btn-primary" onClick={handleAddLocalFolder}>
-                  <Plus size={12} /> 添加
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* 4. 免费公开实时电报 & 自定义 RSS / Atom */}
-          <div className="panel panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 700, fontSize: 14 }}>
-              <Rss size={16} color="var(--amber)" />
-              <span>通道 4 · 免配置公开电报 & 自定义 RSS / Atom</span>
-            </div>
-            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              零登录、零风控，发给任何朋友解压即可直接使用；同时支持自由粘贴任意投研 RSS / RSSHub 地址。
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-              {cfg.publicFeeds.map((f, idx) => {
-                const cat = overview.publicFeedCatalog.find((c) => c.id === f.id);
-                return (
-                  <div
-                    key={f.id}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: 8,
-                      padding: '6px 9px',
-                      borderRadius: 7,
-                      border: '1px solid var(--border)',
-                    }}
-                  >
-                    <label style={{ display: 'flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={f.enabled}
-                        onChange={(e) => {
-                          const next = [...cfg.publicFeeds];
-                          next[idx] = { ...f, enabled: e.target.checked };
-                          persistConfig({ publicFeeds: next });
-                        }}
-                      />
-                      <div>
-                        <div style={{ fontWeight: 600, fontSize: 12.5 }}>{f.name}</div>
-                        {cat && <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{cat.desc}</div>}
-                      </div>
-                    </label>
-                    <select
-                      className="input"
-                      style={{ width: 116, height: 26, padding: '1px 5px', fontSize: 11 }}
-                      value={f.route}
-                      onChange={(e) => {
-                        const next = [...cfg.publicFeeds];
-                        next[idx] = { ...f, route: e.target.value as IntelRoute };
-                        persistConfig({ publicFeeds: next });
-                      }}
-                    >
-                      <option value="cognition">→ 行业认知</option>
-                      <option value="sentiment">→ 情绪参考</option>
-                      <option value="both">→ 双轨</option>
-                    </select>
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Custom RSS list */}
-            <div style={{ paddingTop: 6, borderTop: '1px solid var(--border)' }}>
-              <div style={{ fontWeight: 700, fontSize: 12, marginBottom: 6 }}>已订阅 RSS / Atom 源</div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 5, marginBottom: 8 }}>
-                {cfg.rssFeeds.map((r, idx) => (
-                  <div
-                    key={r.id}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: 6,
-                      padding: '5px 8px',
-                      borderRadius: 6,
-                      background: 'var(--bg-subtle)',
-                      fontSize: 12,
-                    }}
-                  >
-                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={r.enabled}
-                        onChange={(e) => {
-                          const next = [...cfg.rssFeeds];
-                          next[idx] = { ...r, enabled: e.target.checked };
-                          persistConfig({ rssFeeds: next });
-                        }}
-                      />
-                      <span style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={r.url}>
-                        {r.name}
-                      </span>
-                    </label>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <select
-                        className="input"
-                        style={{ width: 105, height: 24, padding: '1px 4px', fontSize: 11 }}
-                        value={r.route}
-                        onChange={(e) => {
-                          const next = [...cfg.rssFeeds];
-                          next[idx] = { ...r, route: e.target.value as IntelRoute };
-                          persistConfig({ rssFeeds: next });
-                        }}
-                      >
-                        <option value="cognition">→ 认知库</option>
-                        <option value="methodology">→ 方法论</option>
-                        <option value="both">→ 双轨</option>
-                      </select>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        style={{ padding: '2px 5px' }}
-                        onClick={() => persistConfig({ rssFeeds: cfg.rssFeeds.filter((x) => x.id !== r.id) })}
-                      >
-                        <Trash2 size={11} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              {/* 1-click presets */}
-              <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 8 }}>
-                <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>精选预设一键加：</span>
-                {overview.rssPresetCatalog.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className="btn btn-sm"
-                    style={{ fontSize: 11, padding: '2px 7px', height: 'auto' }}
-                    onClick={() => handleAddRss(p)}
-                  >
-                    + {p.category} · {p.name.split('（')[0]}
-                  </button>
-                ))}
-              </div>
-
-              <div style={{ display: 'flex', gap: 6 }}>
-                <input
-                  className="input"
-                  style={{ width: 130, fontSize: 11.5 }}
-                  placeholder="源名称"
-                  value={newRssName}
-                  onChange={(e) => setNewRssName(e.target.value)}
-                />
-                <input
-                  className="input mono"
-                  style={{ flex: 1, fontSize: 11.5 }}
-                  placeholder="粘贴 RSS / Atom / RSSHub URL"
-                  value={newRssUrl}
-                  onChange={(e) => setNewRssUrl(e.target.value)}
-                />
-                <button type="button" className="btn btn-sm btn-primary" onClick={() => handleAddRss()}>
-                  <Plus size={12} /> 订阅
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* =================================================================== */}
-      {/* SUB-TAB 3: 存量本地知识库一键批量扫描与分诊导入（Obsidian/Notion/PDF） */}
-      {/* =================================================================== */}
-      {subTab === 'vault' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <div className="panel panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 14 }}>
-              <FolderInput size={17} color="var(--navy)" />
-              <span>本地存量知识库一键分析导入（适配 Obsidian / Notion 导出目录 / 券商研报文件夹）</span>
-            </div>
-            <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.55 }}>
-              递归扫描整个本地文件夹（自动跳过 <code>.git / .obsidian / assets / node_modules</code>，支持 <code>.md / .pdf / .docx / .html / .txt</code>），由 AI 按 2 万字分块自动分诊入「行业前沿认知库」和「方法论卡片库」并做滚雪球语义去重（已升级为本地 Top-28 正文语义召回去重）；全部结果汇入收件箱后，支持<strong>多选一键合并 Diff 原子入库</strong>！
-            </div>
-
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              <input
-                className="input mono"
-                style={{ flex: 1, minWidth: 280, fontSize: 12 }}
-                placeholder="粘贴你的本地知识库文件夹路径，例如：D:\Notes\我的投研Obsidian库 或 D:\券商深度研报"
-                value={vaultDirPath}
-                onChange={(e) => setVaultDirPath(e.target.value)}
-              />
-              <select
-                className="input"
-                style={{ width: 195, fontSize: 12 }}
-                value={vaultMode}
-                onChange={(e) => setVaultMode(e.target.value as 'auto' | 'cognition' | 'methodology' | 'both')}
-              >
-                <option value="auto">AI 智能自动分诊（推荐）</option>
-                <option value="both">全部双轨（认知 + 方法论）</option>
-                <option value="cognition">全部导入行业前沿认知库</option>
-                <option value="methodology">全部导入方法论卡片库</option>
-              </select>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={scanningVault || !vaultDirPath.trim()}
-                onClick={handleScanVault}
-              >
-                {scanningVault ? <Loader2 size={13} className="spin" /> : <Search size={13} />}
-                <span>{scanningVault ? '递归扫描中...' : '1. 递归扫描目录'}</span>
-              </button>
-            </div>
-          </div>
-
-          {vaultScan && (
-            <div className="panel panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                <div style={{ fontSize: 13 }}>
-                  <strong>扫描结果：</strong>共发现 <strong>{vaultScan.totalFiles}</strong> 份文档（总计 {vaultScan.totalSizeKb} KB，跳过 {vaultScan.skippedDirs} 个隐藏/附件目录）
-                  <span style={{ marginLeft: 8, color: 'var(--text-muted)', fontSize: 12 }}>
-                    {Object.entries(vaultScan.byExt).map(([ext, cnt]) => `${ext}×${cnt}`).join(' · ')}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() =>
-                      setSelectedVaultFiles(
-                        selectedVaultFiles.length === vaultScan.files.length ? [] : vaultScan.files.map((f) => f.relPath)
-                      )
-                    }
-                  >
-                    {selectedVaultFiles.length === vaultScan.files.length ? '取消全选' : `全选 (${vaultScan.files.length})`}
-                  </button>
-                  <AiProviderPicker value={provider} config={aiConfig} onChange={setProvider} onOpenSettings={onOpenAiSettings} />
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={selectedVaultFiles.length === 0 || Boolean(runningJob || activeJobId)}
-                    onClick={handleStartVaultImport}
-                  >
-                    <Sparkles size={14} />
-                    <span>2. 一键分批提纯已选 ({selectedVaultFiles.length} 份)</span>
-                  </button>
-                </div>
-              </div>
-
-              <div style={{ maxHeight: 390, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 8 }}>
-                {vaultScan.files.map((f) => {
-                  const checked = selectedVaultFiles.includes(f.relPath);
-                  return (
-                    <label
-                      key={f.relPath}
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: 10,
-                        padding: '7px 11px',
-                        borderBottom: '1px solid var(--border)',
-                        fontSize: 12,
-                        cursor: 'pointer',
-                        background: checked ? 'var(--bg-subtle)' : 'transparent',
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(e) => {
-                            setSelectedVaultFiles((prev) =>
-                              e.target.checked
-                                ? [...new Set([...prev, f.relPath])]
-                                : prev.filter((x) => x !== f.relPath)
-                            );
-                          }}
-                        />
-                        <span className="badge badge-muted mono" style={{ fontSize: 10 }}>{f.ext}</span>
-                        <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={f.relPath}>
-                          {f.relPath}
-                        </span>
-                      </div>
-                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexShrink: 0 }}>
-                        <span className="badge badge-navy" style={{ fontSize: 10 }}>
-                          建议 → {ROUTE_LABELS[f.suggestedTrack]}
-                        </span>
-                        <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>{Math.max(1, Math.round(f.sizeBytes / 1024))} KB</span>
-                        <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 11 }}>{f.modifiedAt}</span>
-                      </div>
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* =================================================================== */}
-      {/* SUB-TAB 4: 每日定时进化 & 单篇链接快采                                */}
-      {/* =================================================================== */}
-      {subTab === 'schedule' && (
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
-          <div className="panel panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 700, fontSize: 14 }}>
-              <Clock size={16} color="var(--navy)" />
-              <span>每日定时自动采集与三库进化引擎</span>
-            </div>
-            <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.55 }}>
-              开启后，只要工作台在后台托盘运行，每天到达设定时间会自动拉取全部已启用信源、运行 AI 双轨提纯进「候选收件箱」，并通过你在「质检·推送调度」配置好的飞书/企微/钉钉/Bark Webhook 发出晚报提醒（若电脑休眠错过时间，唤醒后自动补跑）。
-            </div>
-
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 700, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={cfg.schedule.enabled}
-                onChange={(e) =>
-                  persistConfig({ schedule: { ...cfg.schedule, enabled: e.target.checked } }, e.target.checked ? '已开启每日定时情报进化' : '已暂停每日定时情报进化')
-                }
-              />
-              <span>启用每日定时情报进化任务</span>
-            </label>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
-              <div className="field-group" style={{ margin: 0 }}>
-                <label className="field-label">执行小时 (0–23)</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={23}
-                  className="input mono"
-                  value={cfg.schedule.dailyHour}
-                  onChange={(e) =>
-                    persistConfig({ schedule: { ...cfg.schedule, dailyHour: Number(e.target.value) } })
-                  }
-                />
-              </div>
-              <div className="field-group" style={{ margin: 0 }}>
-                <label className="field-label">执行分钟 (0–59)</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={59}
-                  className="input mono"
-                  value={cfg.schedule.dailyMinute}
-                  onChange={(e) =>
-                    persistConfig({ schedule: { ...cfg.schedule, dailyMinute: Number(e.target.value) } })
-                  }
-                />
-              </div>
-              <div className="field-group" style={{ margin: 0 }}>
-                <label className="field-label">默认回看天数</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={7}
-                  className="input mono"
-                  value={cfg.schedule.lookbackDays}
-                  onChange={(e) =>
-                    persistConfig({ schedule: { ...cfg.schedule, lookbackDays: Number(e.target.value) } })
-                  }
-                />
-              </div>
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 7, fontSize: 12.5 }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={cfg.schedule.autoAiDistill}
-                  onChange={(e) => persistConfig({ schedule: { ...cfg.schedule, autoAiDistill: e.target.checked } })}
-                />
-                <span>采集完成后自动运行 AI 双轨提纯（生成认知/方法论候选卡片）</span>
-              </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={cfg.schedule.pushWebhookSummary}
-                  onChange={(e) => persistConfig({ schedule: { ...cfg.schedule, pushWebhookSummary: e.target.checked } })}
-                />
-                <span>完成后自动通过飞书 / 企微 / 钉钉 / Bark Webhook 推送今日进化摘要</span>
-              </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={cfg.schedule.autoWechatSync}
-                  onChange={(e) => persistConfig({ schedule: { ...cfg.schedule, autoWechatSync: e.target.checked } })}
-                />
-                <span>定时执行前顺带调用微信公众号增量追更（默认关闭，避开微信读书日频控）</span>
-              </label>
-            </div>
-
-            <div style={{ fontSize: 12, color: 'var(--text-muted)', paddingTop: 6, borderTop: '1px solid var(--border)' }}>
-              最近执行记录：{cfg.schedule.lastRunAt || '尚未执行'}
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            {/* Single URL Quick Fetch */}
-            <div className="panel panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 700, fontSize: 14 }}>
-                <Link2 size={16} color="var(--navy)" />
-                <span>单篇公开文章链接快采（即贴即提纯）</span>
-              </div>
-              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                看到一篇极佳的公众号文章、海外博客或产业新闻？直接粘贴 URL，工作台立即抓取正文并走 AI 双轨提纯进入候选收件箱！
-              </div>
-              <input
-                className="input mono"
-                style={{ fontSize: 12 }}
-                placeholder="粘贴 https://mp.weixin.qq.com/s/... 或任意网页链接"
-                value={quickUrl}
-                onChange={(e) => setQuickUrl(e.target.value)}
-              />
-              <div style={{ display: 'flex', gap: 8 }}>
-                <select
-                  className="input"
-                  style={{ width: 170, fontSize: 12 }}
-                  value={quickUrlRoute}
-                  onChange={(e) => setQuickUrlRoute(e.target.value as IntelRoute)}
-                >
-                  <option value="cognition">提纯目标 → 行业认知库</option>
-                  <option value="methodology">提纯目标 → 方法论卡片库</option>
-                  <option value="both">提纯目标 → 双轨同时提纯</option>
-                </select>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={fetchingUrl || !quickUrl.trim() || Boolean(runningJob || activeJobId)}
-                  onClick={handleQuickUrlIngest}
-                >
-                  {fetchingUrl ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
-                  <span>抓取并送入 AI 提纯</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Watermark Maintenance */}
-            <div className="panel panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div style={{ fontWeight: 700, fontSize: 13.5 }}>去重水印维护</div>
-              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                当前已记录 <strong>{overview.watermarkCount}</strong> 条已处理文章/帖子指纹，避免重复消耗 AI Token。如需重新对近几日全量内容再提纯一次，可清空水印。
-              </div>
-              <div>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={async () => {
-                    await api.resetIntelWatermarks();
-                    await loadOverview();
-                    onToast('已清空情报去重水印');
-                  }}
-                >
-                  <Trash2 size={12} /> 清空去重水印
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+        {/* SUB-TAB: 每日定时进化 & 单篇快采 */}
+        {subTab === 'schedule' && (
+          <IntelSchedulePanel
+            overview={overview}
+            cfg={cfg}
+            scheduleTimeLabel={scheduleTimeLabel}
+            quickUrl={quickUrl}
+            onChangeQuickUrl={setQuickUrl}
+            quickUrlRoute={quickUrlRoute}
+            onChangeQuickUrlRoute={setQuickUrlRoute}
+            fetchingUrl={fetchingUrl}
+            runningJob={runningJob}
+            activeJobId={activeJobId}
+            onPersistConfig={(patch, msg) => void persistConfig(patch, msg)}
+            onQuickUrlIngest={() => void handleQuickUrlIngest()}
+            onResetWatermarks={() => void handleResetWatermarks()}
+            isReplaying={isReplaying}
+            asOfDate={asOfDate}
+          />
+        )}
+      </div>
     </div>
   );
 };

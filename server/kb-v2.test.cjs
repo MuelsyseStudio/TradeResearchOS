@@ -51,13 +51,15 @@ function fileSha256(p) {
 }
 
 // 记录真实 现行三库/ 哈希（如存在）以确保整个测试全程严格只读、字节级零变动
-const realRepoRoot = path.resolve(__dirname, '..', '..');
-const realCurrentDir = path.join(realRepoRoot, '现行三库');
+const realCurrentDir = path.resolve(process.env.SRW_TEST_LEGACY_DIR || tmpDir);
 const realMethodPath = path.join(realCurrentDir, '方法论卡片库.md');
 const realCogPath = path.join(realCurrentDir, '行业前沿认知库.md');
 const realLedgerPath = path.join(realCurrentDir, '研判与复盘台账.md');
 const hasRealSample =
-  fs.existsSync(realMethodPath) && fs.existsSync(realCogPath) && fs.existsSync(realLedgerPath);
+  !!process.env.SRW_TEST_LEGACY_DIR && fs.existsSync(realMethodPath) && fs.existsSync(realCogPath) && fs.existsSync(realLedgerPath);
+if (process.env.SRW_TEST_LEGACY_DIR && !hasRealSample) {
+  throw new Error('SRW_TEST_LEGACY_DIR 必须包含三个完整的只读历史文件。');
+}
 
 const realHashesBefore = hasRealSample
   ? {
@@ -166,6 +168,12 @@ try {
   check(aiCtx && aiCtx.promptText.includes('AI 真相编译上下文包'), 'compileAiContext 应生成结构化上下文包');
   check(aiCtx.charLength <= 8100, 'compileAiContext 应遵守 charBudget 预算');
 
+  const historic = store.compileAiContextForActiveWorkspace({
+    mode:'judgment', query:'光模块 CPO 1.6T', asOfDate:'2000-01-01', replayCutoff:'2000-01-01T10:00:00+08:00',
+  });
+  assert.equal(historic.searchMeta.results.length, 0, 'replay must exclude cards published after the cutoff');
+  assert.equal(historic.topicCount + historic.refuterCount + historic.conflictCount, 0);
+
   const staleFuture = store.getKbStale('2027-06-01');
   check(staleFuture.ok === true && staleFuture.expiredCount === 4, '在未来日期 2027-06-01 巡检应全部标为过期');
 
@@ -180,7 +188,8 @@ try {
   // 活视图共识摘要保存与 SQLite 同步
   const savedTopic = store.saveTopicConsensusSummary(
     'T:ai-optical',
-    '## 一、当前核心共识与多空张力\n\n- **核心共识**：800G 放量与 1.6T 导入同步加速。\n- **关键分歧**：CPO 渗透节奏与可插拔周期长度。'
+    '## 一、当前核心共识与多空张力\n\n- **核心共识**：800G 放量与 1.6T 导入同步加速。\n- **关键分歧**：CPO 渗透节奏与可插拔周期长度。',
+    { expectedTargetSha256: fileSha256(path.join(PATHS.kbTopicsDir, 'T-ai-optical.md')) }
   );
   check(savedTopic.ok === true && savedTopic.status === 'synced', 'saveTopicConsensusSummary 必须将状态更新为 synced');
   check(Boolean(savedTopic.lastSynthesizedAt), 'saveTopicConsensusSummary 必须写入 last_synthesized_at');
@@ -346,6 +355,192 @@ try {
   check(pureWs.kbMode === 'v2' && pureWs.methodology.cards.length === 12 && pureWs.ledger.dailyReviews.length === 0, '纯 v2 目录无台账时应安全加载空台账');
 
   // -------------------------------------------------------------------------
+  // 6b. P2-DEC-02（证据等级提取防误抽）与 P2-DEC-06（高频截面短 TTL 制度规则）
+  // -------------------------------------------------------------------------
+  const protoMigratorPath = process.env.SRW_TEST_PROTOTYPE_MIGRATOR;
+  const migratorFnsList = [{ label: 'workbench', mod: kb }];
+  if (protoMigratorPath) {
+    migratorFnsList.push({ label: 'prototype', mod: require(path.resolve(protoMigratorPath)) });
+  }
+
+  for (const { label, mod } of migratorFnsList) {
+    // P2-DEC-02: C:138 括号排除子句不得误抽 A/B
+    const g138 = mod.extractEvidenceGrades(
+      'C（资深晶圆制造产业人士自下而上独立模型，已剔除被后续A/B级事实覆盖的存储时间节点）。'
+    );
+    assert.deepEqual(g138, ['C'], `[${label}] C:138 括号排除项不得误抽 A/B`);
+    assert.equal(g138[0], 'C', `[${label}] C:138 primaryGrade 必须为 C`);
+
+    // P2-DEC-02: C:135 并列多源必须准确抽出 A/B
+    const g135 = mod.extractEvidenceGrades(
+      'A（FormFactor FY26H1财报、强一股份招股书产能/针数/均价/毛利率）；B（Yole/TechInsights历史市场规模、东吴远期TAM模型，已标注激进产能假设边界）。'
+    );
+    assert.deepEqual(g135, ['A', 'B'], `[${label}] C:135 多源 A/B 必须完整保留`);
+    assert.equal(g135[0], 'A', `[${label}] C:135 primaryGrade 必须为 A`);
+
+    // P2-DEC-02: C:097 144A 债券与 A股/B200/C-096 等非等级标识符不得误抽
+    const g097 = mod.extractEvidenceGrades(
+      'B（SOTP/测算为MS模型；SpaceX财务为估计口径；MS承销SpaceX 144A发行=利益冲突披露）'
+    );
+    assert.deepEqual(g097, ['B'], `[${label}] C:097 144A 不得误抽为 A 级`);
+    const gNoise = mod.extractEvidenceGrades('B（各A股公司调研，参考C-096与B200报价，非A级财报）');
+    assert.deepEqual(gNoise, ['B'], `[${label}] A股/C-096/B200/非A级均不得误抽`);
+
+    // P2-DEC-02: C:040 显式下调箭头以修订后等级为准，且保留 C:029/C:079/C:128 括号内有效多源子等级
+    const g040 = mod.extractEvidenceGrades(
+      'A/B →**下调为B/C（被096部分证伪：搁浅口径含大量"预防性立法覆盖但无在建项目"的虚量）**'
+    );
+    assert.deepEqual(g040, ['B', 'C'], `[${label}] C:040 显式下调后应为 B/C`);
+    assert.deepEqual(
+      mod.extractEvidenceGrades('B（权威媒体多方信源；"12台产量"单一信源B-；蔡司镜头二级市场说法接近C+）'),
+      ['B', 'C'],
+      `[${label}] C:029 括号内合法子等级 B-/C+ 应保留`
+    );
+    assert.deepEqual(
+      mod.extractEvidenceGrades('B（卖方预测）；预售售罄为媒体可核事实（A-）'),
+      ['A', 'B'],
+      `[${label}] C:128 末尾括号内 A- 应保留`
+    );
+
+    // P2-DEC-06: 高频截面卡短 TTL 规则（事件日历 / 周频快照 / 月度截面 / 常规 A+fact / 非 A 默认）
+    const ttlEvent = mod.computeCognitionTtl({
+      title: 'FOMC前瞻情景矩阵（9-17凌晨决议）',
+      facts: '本周四凌晨决议四种情景定价',
+      claimType: 'event_calendar',
+      primaryGrade: 'A',
+    });
+    assert.equal(ttlEvent.ttlDays, 7, `[${label}] event_calendar ttlDays 应为 7`);
+    assert.equal(ttlEvent.checkDays, 3, `[${label}] event_calendar checkDays 应为 3`);
+
+    const ttlWeekly = mod.computeCognitionTtl({
+      title: 'JPM Retail Radar 单周散户流向与期权拥挤度快照',
+      facts: '散户单周净买入$6.2B，期权交易份额99.6%ile历史极值',
+      claimType: 'fact',
+      primaryGrade: 'A',
+      batchTitle: '美股资金流跟踪',
+    });
+    assert.equal(ttlWeekly.ttlDays, 21, `[${label}] 周频快照 ttlDays 应为 21`);
+    assert.equal(ttlWeekly.checkDays, 14, `[${label}] 周频快照 checkDays 应为 14`);
+
+    const ttlMonthlyGold = mod.computeCognitionTtl({
+      title: '券商9月金股共识：AI算力+资源品+创新药',
+      facts: '44家券商369条金股推荐覆盖259只标的',
+      claimType: 'fact',
+      primaryGrade: 'A',
+    });
+    assert.equal(ttlMonthlyGold.ttlDays, 60, `[${label}] 9月券商金股共识 ttlDays 应为 60`);
+    assert.equal(ttlMonthlyGold.checkDays, 30, `[${label}] 9月券商金股共识 checkDays 应为 30`);
+
+    const ttlMonthlyMau = mod.computeCognitionTtl({
+      title: '国内AI应用MAU分化（8月）：豆包3.14亿/千问2.72亿',
+      facts: '2026年8月月活数据统计',
+      claimType: 'fact',
+      primaryGrade: 'A',
+    });
+    assert.equal(ttlMonthlyMau.ttlDays, 60, `[${label}] 月度 MAU 截面 ttlDays 应为 60`);
+    assert.equal(ttlMonthlyMau.checkDays, 30, `[${label}] 月度 MAU 截面 checkDays 应为 30`);
+
+    const ttlMonthlyFms = mod.computeCognitionTtl({
+      title: 'BofA亚洲FMS 9月：中国低配-15%',
+      facts: '基金经理调查显示80%要求看到AI货币化实证',
+      claimType: 'fact',
+      primaryGrade: 'A',
+    });
+    assert.equal(ttlMonthlyFms.ttlDays, 60, `[${label}] 月度 FMS 调查 ttlDays 应为 60`);
+    assert.equal(ttlMonthlyFms.checkDays, 30, `[${label}] 月度 FMS 调查 checkDays 应为 30`);
+
+    const ttlEarnings = mod.computeCognitionTtl({
+      title: '企业AI需求实证（戴尔财报）',
+      facts: '公司官方财报与新闻稿披露AI服务器订单同比翻倍',
+      claimType: 'fact',
+      primaryGrade: 'A',
+      batchTitle: '第八批入库（2026-09-15，图片组：存储扩产/材料含量/应用MAU/宏观三连）',
+    });
+    assert.equal(ttlEarnings.ttlDays, 180, `[${label}] 常规 A+fact 财报卡应保持 180 天且不受多主题批次名污染`);
+    assert.equal(ttlEarnings.checkDays, 60, `[${label}] 常规 A+fact 财报卡 checkDays 应保持 60 天`);
+
+    const ttlDefaultB = mod.computeCognitionTtl({
+      title: '光模块需求量级预测（1.6T接棒）',
+      facts: '卖方模型预计明年出货倍增',
+      claimType: 'forecast',
+      primaryGrade: 'B',
+    });
+    assert.equal(ttlDefaultB.ttlDays, 90, `[${label}] 常规 B+forecast 卡应保持 90 天`);
+    assert.equal(ttlDefaultB.checkDays, 60, `[${label}] 常规 B+forecast 卡 checkDays 应保持 60 天`);
+    assertions += 18;
+  }
+
+  // kb-writer.cjs cognition.createCard 集成校验（P2-DEC-02 + P2-DEC-06 + 显式参数优先）
+  const c138CreatePlan = buildMutationPlan('cognition.createCard', {
+    date: '2026-11-28',
+    title: '单测：产业人士自下而上物理底稿',
+    facts: '7nm逻辑物理产能模型推演。',
+    evidenceLevel: 'C（资深晶圆制造产业人士自下而上独立模型，已剔除被后续A/B级事实覆盖的存储时间节点）。',
+    invalidationConditions: '中芯季报证伪。',
+    source: 'kb-v2.test.cjs',
+  });
+  check(c138CreatePlan.ok === true, 'cognition.createCard 应对 C:138 风格证据等级校验通过');
+  const c138Entry = Object.values(c138CreatePlan.files)[0];
+  const c138Fm = kb.parseFrontmatter(c138Entry.after).frontmatter;
+  assert.deepEqual(c138Fm.evidence_grades, ['C'], 'kb-writer 写入 C:138 风格证据等级必须仅含 ["C"]');
+  assert.equal(c138Fm.primary_grade, 'C', 'kb-writer 写入 C:138 风格主等级必须为 C');
+
+  const weeklyCreatePlan = buildMutationPlan('cognition.createCard', {
+    date: '2026-11-28',
+    title: 'JPM Retail Radar 单周散户流向快照',
+    facts: '本周美股散户净买入$6.2B，期权拥挤度达99%分位。',
+    evidenceLevel: 'A（JPM订单流统计）',
+    invalidationConditions: '下周周报发布后失效。',
+    source: 'JPM Retail Radar 2026-11-28',
+  });
+  check(weeklyCreatePlan.ok === true, 'cognition.createCard 周频快照计划应通过');
+  const weeklyFm = kb.parseFrontmatter(Object.values(weeklyCreatePlan.files)[0].after).frontmatter;
+  assert.equal(weeklyFm.valid_until, '2026-12-19', '周频快照 valid_until 应为 2026-11-28 + 21d');
+  assert.equal(weeklyFm.next_check_date, '2026-12-12', '周频快照 next_check_date 应为 2026-11-28 + 14d');
+
+  const monthlyCreatePlan = buildMutationPlan('cognition.createCard', {
+    date: '2026-11-28',
+    title: '券商12月金股共识：AI算力+资源品',
+    facts: '44家券商月度金股推荐统计。',
+    evidenceLevel: 'A（Wind数据统计）',
+    invalidationConditions: '月度换仓后失效。',
+    source: '券商金股月度汇总',
+  });
+  check(monthlyCreatePlan.ok === true, 'cognition.createCard 月度截面计划应通过');
+  const monthlyFm = kb.parseFrontmatter(Object.values(monthlyCreatePlan.files)[0].after).frontmatter;
+  assert.equal(monthlyFm.valid_until, '2027-01-27', '月度截面 valid_until 应为 2026-11-28 + 60d');
+  assert.equal(monthlyFm.next_check_date, '2026-12-28', '月度截面 next_check_date 应为 2026-11-28 + 30d');
+
+  const explicitOverridePlan = buildMutationPlan('cognition.createCard', {
+    date: '2026-11-28',
+    title: 'JPM Retail Radar 单周散户流向（显式覆盖日期）',
+    facts: '本周美股散户净买入$6.2B。',
+    evidenceLevel: 'A（JPM订单流统计）',
+    invalidationConditions: '下周周报发布后失效。',
+    source: 'JPM Retail Radar',
+    validUntil: '2026-12-10',
+    nextCheckDate: '2026-12-05',
+  });
+  check(explicitOverridePlan.ok === true, '显式传参 validUntil/nextCheckDate 应通过校验');
+  const overrideFm = kb.parseFrontmatter(Object.values(explicitOverridePlan.files)[0].after).frontmatter;
+  assert.equal(overrideFm.valid_until, '2026-12-10', '显式传入 validUntil 时必须尊重调用方参数');
+  assert.equal(overrideFm.next_check_date, '2026-12-05', '显式传入 nextCheckDate 时必须尊重调用方参数');
+
+  const regularAFactPlan = buildMutationPlan('cognition.createCard', {
+    date: '2026-11-28',
+    title: '英伟达2026Q3官方财报实证',
+    facts: '数据中心营收创历史新高。',
+    evidenceLevel: 'A（公司官方财报新闻稿）',
+    invalidationConditions: '下季财报指引下修。',
+    source: 'NVIDIA Q3 FY27 Earnings Release',
+  });
+  check(regularAFactPlan.ok === true, '常规 A+fact 财报卡计划应通过');
+  const regularAFactFm = kb.parseFrontmatter(Object.values(regularAFactPlan.files)[0].after).frontmatter;
+  assert.equal(regularAFactFm.valid_until, '2027-05-27', '常规 A+fact 卡 valid_until 应保持 2026-11-28 + 180d');
+  assert.equal(regularAFactFm.next_check_date, '2027-01-27', '常规 A+fact 卡 next_check_date 应保持 2026-11-28 + 60d');
+  assertions += 10;
+
+  // -------------------------------------------------------------------------
   // 7. 只读真实 现行三库/ 抽样迁移与图谱真相验证（严禁触碰原件！）
   // -------------------------------------------------------------------------
   if (hasRealSample) {
@@ -384,6 +579,68 @@ try {
     const c096 = realV2Ws.cognition.cards.find((c) => c.id === '096');
     if (c040 && c096 && /040/.test(c096.rawHeading || '')) {
       check(c040.v2Meta.refuters.some((r) => r.id === 'C:096'), 'C:040 必须挂载反证卡 C:096');
+    }
+
+    // 验证 P2-DEC-02 & P2-DEC-06 在真实 139 张认知卡（含 v1.5 归档语义）全量迁移中的精确落地
+    const diffDaysISO = (fromIso, toIso) =>
+      Math.round((new Date(`${toIso}T00:00:00Z`) - new Date(`${fromIso}T00:00:00Z`)) / 86400000);
+    const readRealCogFm = (numStr) =>
+      kb.parseFrontmatter(fs.readFileSync(path.join(realKbDir, 'cards', 'cognition', `C-${numStr}.md`), 'utf8')).frontmatter;
+
+    const c138 = realV2Ws.cognition.cards.find((c) => c.id === '138');
+    const c135 = realV2Ws.cognition.cards.find((c) => c.id === '135');
+    const c097 = realV2Ws.cognition.cards.find((c) => c.id === '097');
+    const c063 = realV2Ws.cognition.cards.find((c) => c.id === '063');
+    const c068 = realV2Ws.cognition.cards.find((c) => c.id === '068');
+    const c030 = realV2Ws.cognition.cards.find((c) => c.id === '030');
+    const c085 = realV2Ws.cognition.cards.find((c) => c.id === '085');
+    const c088 = realV2Ws.cognition.cards.find((c) => c.id === '088');
+    const c001Real = realV2Ws.cognition.cards.find((c) => c.id === '001');
+
+    if (c138) {
+      assert.deepEqual(c138.evidenceGrades, ['C'], '真实样本迁移后 C:138 evidenceGrades 必须为 ["C"]');
+      assert.equal(c138.primaryGrade, 'C', '真实样本迁移后 C:138 primaryGrade 必须为 C');
+      assertions += 2;
+    }
+    if (c135) {
+      assert.deepEqual(c135.evidenceGrades, ['A', 'B'], '真实样本迁移后 C:135 evidenceGrades 必须保持 ["A", "B"]');
+      assert.equal(c135.primaryGrade, 'A', '真实样本迁移后 C:135 primaryGrade 必须保持 A');
+      assertions += 2;
+    }
+    if (c097) {
+      assert.deepEqual(c097.evidenceGrades, ['B'], '真实样本迁移后 C:097 (144A) evidenceGrades 必须为 ["B"]');
+      assert.equal(c097.primaryGrade, 'B', '真实样本迁移后 C:097 primaryGrade 必须为 B');
+      assertions += 2;
+    }
+    if (c040) {
+      assert.deepEqual(c040.evidenceGrades, ['B', 'C'], '真实样本迁移后 C:040 显式下调后 evidenceGrades 必须为 ["B", "C"]');
+      assert.equal(c040.primaryGrade, 'B', '真实样本迁移后 C:040 primaryGrade 必须为 B');
+      assertions += 2;
+    }
+    // v1.5 已归档高频快照（C:063 / C:068）应落为 archived 且不分配活跃 TTL（周频 21d/14d 规则由上方独立单测与 writer 单测覆盖）
+    for (const archivedCard of [c063, c068].filter(Boolean)) {
+      const fm = readRealCogFm(archivedCard.id);
+      if (archivedCard.isArchived) {
+        assert.equal(fm.status, 'archived', `真实样本 v1.5 已归档卡 C:${archivedCard.id} status 必须为 archived`);
+        assert.equal(fm.valid_until, null, `真实样本已归档卡 C:${archivedCard.id} valid_until 应为 null`);
+        assert.equal(fm.next_check_date, null, `真实样本已归档卡 C:${archivedCard.id} next_check_date 应为 null`);
+        assertions += 3;
+      }
+    }
+    // 仍活跃的月度截面卡（C:030 外资月度资金流、C:085 月度 MAU、C:088 月度亚洲 FMS）迁移后应精准落入 60d/30d 短 TTL
+    for (const monthlyCard of [c030, c085, c088].filter((c) => c && !c.isArchived)) {
+      const fm = readRealCogFm(monthlyCard.id);
+      const baseDate = fm.updated_at || fm.ingested_at;
+      assert.equal(diffDaysISO(baseDate, fm.valid_until), 60, `真实样本月度截面卡 C:${monthlyCard.id} valid_until 应为基准日 + 60d`);
+      assert.equal(diffDaysISO(baseDate, fm.next_check_date), 30, `真实样本月度截面卡 C:${monthlyCard.id} next_check_date 应为基准日 + 30d`);
+      assertions += 2;
+    }
+    if (c001Real && !c001Real.isArchived) {
+      const c001Fm = readRealCogFm('001');
+      const baseDate = c001Fm.updated_at || c001Fm.ingested_at;
+      assert.equal(diffDaysISO(baseDate, c001Fm.valid_until), 180, '真实样本 C:001 常规 A+fact 官方新闻稿应保持 180d');
+      assert.equal(diffDaysISO(baseDate, c001Fm.next_check_date), 60, '真实样本 C:001 常规 A+fact 复核日应保持 60d');
+      assertions += 2;
     }
 
     // 若样本库含 688809 标的，验证实体精确检索路由

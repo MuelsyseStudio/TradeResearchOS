@@ -14,6 +14,7 @@ const path = require('node:path');
 const { APP_ROOT } = require('./app-paths.cjs');
 
 const RELEASE_CONFIG_PATH = path.join(APP_ROOT, 'release-config.json');
+const isResearchInstaller = typeof __SRW_BAKED_RESEARCH_EDITION__ !== 'undefined' && __SRW_BAKED_RESEARCH_EDITION__ === true;
 
 const DISCLAIMER_TEXT =
   '本软件为本地个人投研笔记、公开数据整理与策略研究工具框架，不提供证券投资咨询、荐股或代客理财服务。内嵌免费公开接口仅作体验演示，商业/高频使用请由用户在遵守当地法律法规前提下自行配置合规数据源或本地导入数据。一切投资决策与风险由用户自行承担。';
@@ -110,7 +111,12 @@ function getEditionInfo() {
     lockBrandDisclaimer: isPartner
       ? true
       : Boolean(featureSrc.lockBrandDisclaimer),
+    shortTermMode:
+      typeof featureSrc.shortTermMode === 'boolean'
+        ? featureSrc.shortTermMode
+        : true,
   };
+  const researchOnly = features.shortTermMode === false;
 
   const editionLabel = isOpenSource
     ? '开源社区版 (Open Source)'
@@ -132,6 +138,7 @@ function getEditionInfo() {
     isPartner,
     isCommercial,
     isPersonal,
+    researchOnly,
     features,
     disclaimerText: DISCLAIMER_TEXT,
     executionBoundaryText: EXECUTION_BOUNDARY_TEXT,
@@ -140,6 +147,7 @@ function getEditionInfo() {
 }
 
 module.exports = {
+  isResearchInstaller,
   RELEASE_CONFIG_PATH,
   DISCLAIMER_TEXT,
   EXECUTION_BOUNDARY_TEXT,

@@ -17,7 +17,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { stringifyFrontmatter, parseFrontmatter, serializeYamlBlock } = require('./kb-yaml.cjs');
+const { stringifyFrontmatter, parseFrontmatter, serializeYamlBlock, parseYamlLines } = require('./kb-yaml.cjs');
+const { extractEvidenceGrades, explicitGrade, isoDay } = require('./kb-candidate.cjs');
+const { parseIntelCutoff } = require('../replay-time.cjs');
 const {
   TAXONOMY,
   SYNONYM_GROUPS,
@@ -49,6 +51,80 @@ function addDaysISO(isoDate, days) {
   if (Number.isNaN(d.getTime())) return null;
   d.setUTCDate(d.getUTCDate() + days);
   return d.toISOString().slice(0, 10);
+}
+
+/**
+ * 计算认知卡默认有效期（TTL）与复核周期（P2-DEC-06 高频截面短 TTL 制度规则）
+ * - event_calendar：7d / 3d
+ * - 周频资金流/筹码/期权拥挤度快照（非长周期财报/结构模型）：21d / 14d
+ * - 月度宏观/资金流/调查/金股/MAU 截面卡（非长周期财报/结构模型）：60d / 30d
+ * - 其余常规卡：A && fact → 180d / 60d，其他 → 90d / 60d
+ */
+function computeCognitionTtl({
+  title = '',
+  facts = '',
+  claimType = '',
+  primaryGrade = 'C',
+  batchTitle = '',
+  source = '',
+} = {}) {
+  if (claimType === 'event_calendar') {
+    return { ttlDays: 7, checkDays: 3, profile: 'event_calendar' };
+  }
+
+  const titleStr = String(title || '');
+  const factsStr = String(facts || '');
+  const sourceStr = String(source || '');
+  const batchStr = String(batchTitle || '');
+  const isMultiTopicBatch = /第[一二三四五六七八九十\d]+(?:批|编).*?[\/／]|批次/.test(batchStr);
+  const effectiveBatch = isMultiTopicBatch ? '' : batchStr;
+
+  const primaryText = `${titleStr} ${effectiveBatch} ${sourceStr}`;
+  const fullText = `${primaryText} ${factsStr}`;
+
+  const isLongTermEarnings =
+    /(?:财报|年报|季报|业绩|10-K|10-Q|S-1|招股书|电话会|股东会|官方新闻稿|战略发布)/i.test(titleStr) ||
+    /(?:10-K|10-Q|S-1|招股书)/i.test(sourceStr);
+  const isLongTermStructuralModel =
+    /(?:TAM|2027|2028|2029|2030|2031|超级周期|结构模型|产能底稿|物理底稿|全球市场展望|路线图|代际倍增|框架|研究框架)/i.test(titleStr);
+
+  const weeklyPrimaryRe =
+    /(?:周度|周频|单周|本周|Retail\s*Radar|每周|周报资金流|周度散户|周度拥挤|周净买入|周净流出)/i;
+  const weeklyFactsStrongRe =
+    /(?:Retail\s*Radar|周报资金流|周度散户|周度拥挤|周度资金流|周频资金流|单周净买|单周净卖|散户周净买|散户周买入|周频快照|周度快照)/i;
+  const weeklyFlowInFactsRe =
+    /(?:散户|资金|筹码|拥挤|期权|资金流|流向)/.test(titleStr) &&
+    /(?:周度|周频|单周|周净买入|周净流出|周买入|Retail\s*Radar)/i.test(fullText);
+  if (
+    (weeklyPrimaryRe.test(primaryText) || weeklyFactsStrongRe.test(factsStr) || weeklyFlowInFactsRe) &&
+    !isLongTermEarnings &&
+    !isLongTermStructuralModel
+  ) {
+    return { ttlDays: 21, checkDays: 14, profile: 'weekly_snapshot' };
+  }
+
+  const monthlyTitleRe =
+    /(?:金股|月度|月频|\bFMS\b|基金经理调查|Fund\s*Manager\s*Survey|\bMAU\b|月活|月度资金流|月度出口|月度宏观|统计局\s*\d+月|单月|(?:\d+月)(?:投资|社零|CPI|PPI|PMI|出口|社融|信贷|宏观|金股))/i;
+  const monthlySourceRe =
+    /(?:金股|Flows\s*月报|资金流?月报|Fund\s*Manager\s*Survey|\bFMS\b|月活数据|月度数据)/i;
+  const monthlyFactsStrongRe =
+    /(?:券商[^\n，。]{0,8}金股|月度金股|基金经理调查|Fund\s*Manager\s*Survey|\bFMS\b|月度资金流|月度出口|统计局\s*\d+月|月度宏观|月活数据|月度\s*MAU)/i;
+  const monthlyFlowInFactsRe =
+    /(?:资金|外资|内地资金|宏观|社零|投资|散户|基金)/.test(titleStr) &&
+    /(?:月度|月频|月报|(?:\d+月)(?:当月)?(?:净流入|净流出|投资|社零|CPI|PPI|PMI|出口|社融)|统计局)/i.test(fullText);
+  if (
+    (monthlyTitleRe.test(`${titleStr} ${effectiveBatch}`) ||
+      monthlySourceRe.test(sourceStr) ||
+      monthlyFactsStrongRe.test(factsStr) ||
+      monthlyFlowInFactsRe) &&
+    !isLongTermEarnings &&
+    !isLongTermStructuralModel
+  ) {
+    return { ttlDays: 60, checkDays: 30, profile: 'monthly_snapshot' };
+  }
+
+  const ttlDays = primaryGrade === 'A' && claimType === 'fact' ? 180 : 90;
+  return { ttlDays, checkDays: Math.min(60, ttlDays), profile: 'default' };
 }
 
 function normalizeForContentCheck(s) {
@@ -150,21 +226,106 @@ function expandIdSegment(seg, targetSet) {
   }
 }
 
-function extractRefs(text) {
+// Explicit historical mentions must never fall through to a same-number
+// live card. A declared renumbering is a crosswalk, not a new knowledge edge.
+const legacyPattern = /(?<![A-Za-z0-9_])(?:OLD_SHORT_|LEGACY_|(?:旧短线|原短线|原编号|旧编号|原旧库|承旧库|旧库|旧号|旧(?=方法论|认知|冲突|卡片))\s*(?:方法论|认知|冲突)?\s*(?:卡片?|编号)?\s*(?:(?:CF|M|C)\s*[:#-]?\s*|#)?)(\d{1,3})(?![A-Za-z0-9_])/gi;
+
+function historicalMappings(kbDir) {
+  const file = path.join(kbDir,'meta','registry.yaml');
+  if (!fs.existsSync(file)) return [];
+  const entries = parseYamlLines(fs.readFileSync(file,'utf8')).methodology?.aliases;
+  const result = [];
+  for (const a of Array.isArray(entries) ? entries : []) {
+    const old = /^(OLD_SHORT|LEGACY)_(\d{3})$/.exec(a?.old_id);
+    const current = /^M:(\d{3})$/.exec(a?.current_id);
+    if (!old || !current || old[2] === current[1]) continue;
+    const target = path.join(kbDir,'cards','methodology','M-' + current[1] + '.md');
+    if (!fs.existsSync(target)) continue;
+    const raw = fs.readFileSync(target,'utf8');
+    const { frontmatter: fm } = parseFrontmatter(raw);
+    if (fm.id !== a.current_id || fm.legacy_meta?.legacy_alias !== a.old_id) continue;
+    const heading = String(fm.legacy_meta.raw_heading || '').normalize('NFKC');
+    const change = heading.match(/原编号\s*(\d{3})[^\n]{0,90}?(\d{4}-\d\d-\d\d)\s*改号\s*(\d{3})/);
+    if (!change || change[1] !== old[2] || change[3] !== current[1]) continue;
+    const start = parseIntelCutoff(fm.created_at)?.day;
+    const end = parseIntelCutoff(change[2])?.day;
+    if (!start || !end || start >= end) continue;
+    result.push({ alias:a.old_id, oldNumber:old[2], id:fm.id, start, end, title:fm.title,
+      knownFrom:fm.updated_at || null, sourceSha256:sha256(raw) });
+  }
+  return result;
+}
+
+function resolveHistoricalReference(raw, context, { sourceDate, mappings = [], replayCutoff } = {}) {
+  const number = raw.match(/\d{3}$/)?.[0];
+  const date = parseIntelCutoff(sourceDate)?.day;
+  const reject = reason => ({ raw, status:'unresolved', reason });
+  if (!date) return reject('missing_source_date');
+  if (!number) return reject('unknown_namespace');
+  if (/认知|冲突|(?:CF|C)\s*[:#-]/i.test(raw)) return reject('unknown_namespace');
+  const short = /^(?:OLD_SHORT_|旧短线|原短线)/i.test(raw);
+  const cutoff = replayCutoff && parseIntelCutoff(replayCutoff);
+  const candidates = mappings.filter(m => {
+    if (number !== m.oldNumber || date < m.start || date >= m.end) return false;
+    if (replayCutoff && (!cutoff || !(parseIntelCutoff(m.knownFrom)?.instant <= cutoff.instant))) return false;
+    if (short || /^LEGACY_/i.test(raw)) return m.alias === (short ? 'OLD_SHORT_' : 'LEGACY_') + number;
+    // In unqualified prose require two distinctive parts of the archived
+    // heading, not a single generic term. A bare number remains ambiguous.
+    const phrases = String(m.title || '').split(/[（()）→｜、：:,，]/).filter(s=>s.length >= 4);
+    return phrases.filter(s => context.includes(s)).length >= 2;
+  });
+  if (candidates.length !== 1) return reject(candidates.length ? 'ambiguous_mapping' : 'no_dated_mapping');
+  return { raw, status:'historical_candidate', sourceDate:date, ...candidates[0] };
+}
+
+function historicalReferences(text, options = {}) {
+  const refs = [];
+  const input = String(text || '').normalize('NFKC');
+  const masked = input.split('\n').map(context => context.replace(legacyPattern, raw => {
+    refs.push(resolveHistoricalReference(raw,context,options));
+    return '【历史提及】';
+  })).join('\n');
+  return { refs, masked };
+}
+
+// Parse only the initial number list under the label. Typed IDs and Markdown
+// destinations are resolved by their own namespaces, never the nearby label.
+function collectLabeledRefs(text, methodIds, cognitionIds) {
+  const label = /关联(方法论卡片?|认知卡片?)(?:\*\*|__)?[ \t]*:(?:\*\*|__)?[ \t]*/g;
+  const separator = /(?:[ \t]*[、,/和与及][ \t]*|[ \t]+)/y;
+  const item = /(?:\[[^\]\n]*\]\([^)\n]*\)|(?:CF|M|C):\d{1,3}(?!\d)|(\d{3}(?:[ \t]*[-~—–][ \t]*\d{3})?)(?![\dA-Za-z_%]|[.]\d|[亿万千元年月日点]))/iy;
+  for (const m of text.matchAll(label)) {
+    const ids = m[1].startsWith('方法') ? methodIds : cognitionIds;
+    item.lastIndex = m.index + m[0].length;
+    let hit;
+    while ((hit=item.exec(text))) {
+      if (hit[1]) expandIdSegment(hit[1],ids);
+      separator.lastIndex = item.lastIndex;
+      if (!separator.test(text)) break;
+      item.lastIndex = separator.lastIndex;
+    }
+  }
+}
+
+function extractRefs(text, options = {}) {
   const methodIds = new Set();
   const cognitionIds = new Set();
   const conflictIds = new Set();
-  const s = String(text || '');
+  const { refs, masked:s } = historicalReferences(text,options);
 
-  for (const m of s.matchAll(/#method-(\d{3})/g)) methodIds.add(m[1]);
-  for (const m of s.matchAll(/#cognition-(\d{3})/g)) cognitionIds.add(m[1]);
-  for (const m of s.matchAll(/#conflict-(\d+)/g)) conflictIds.add(String(Number(m[1])));
+  for (const m of s.matchAll(/(?<![A-Za-z0-9_])(?:(M|C)[:：](\d{3})|CF[:：](\d{1,2}))(?![A-Za-z0-9_])/gi)) {
+    if (m[3]) { if (Number(m[3])) conflictIds.add(String(Number(m[3]))); }
+    else if (Number(m[2])) (m[1].toUpperCase() === 'M' ? methodIds : cognitionIds).add(m[2]);
+  }
+  for (const m of s.matchAll(/#method-(\d{3})(?![\dA-Za-z_])/gi)) if (Number(m[1])) methodIds.add(m[1]);
+  for (const m of s.matchAll(/#cognition-(\d{3})(?![\dA-Za-z_])/gi)) if (Number(m[1])) cognitionIds.add(m[1]);
+  for (const m of s.matchAll(/#conflict-(\d{1,2})(?![\dA-Za-z_])/gi)) if (Number(m[1])) conflictIds.add(String(Number(m[1])));
 
   for (const m of s.matchAll(/认知卡?\s*([0-9]{3}(?:(?:（[^）]{1,18}）)?[、/／,，\-—–~及和与\s]+(?:\[)?[0-9]{3}(?:\])?(?:\(#cognition-[0-9]{3}\))?)*)/g)) {
     expandIdSegment(m[1], cognitionIds);
   }
 
-  for (const m of s.matchAll(/冲突\s*(\d{1,2})/g)) {
+  for (const m of s.matchAll(/冲突\s*(\d{1,2})(?!\d)/g)) {
     const n = Number(m[1]);
     if (n >= 1 && n <= 99) conflictIds.add(String(n));
   }
@@ -172,43 +333,17 @@ function extractRefs(text) {
   for (const m of s.matchAll(/(?:方法论卡(?:片)?|(?<!认知)卡片)\s*([0-9]{3}(?:(?:（[^）]{1,18}）)?[、/／,，\-—–~及和与\s]+[0-9]{3})*)/g)) {
     expandIdSegment(m[1], methodIds);
   }
-  for (const m of s.matchAll(/关联方法论卡片[：:]\s*([^\n]+)/g)) {
-    const beforeCog = m[1].split(/关联认知卡|认知卡/)[0];
-    expandIdSegment(beforeCog, methodIds);
-  }
-  for (const m of s.matchAll(/关联认知卡[：:]\s*([^\n；;]+)/g)) {
-    const beforeMethod = m[1].split(/关联(?:方法论)?卡片|方法论卡/)[0];
-    expandIdSegment(beforeMethod, cognitionIds);
-  }
+  collectLabeledRefs(s,methodIds,cognitionIds);
 
   return {
+    ...(refs.length ? { historicalRefs:refs } : {}),
     methodIds: [...methodIds].sort(),
     cognitionIds: [...cognitionIds].sort(),
     conflictIds: [...conflictIds].sort((a, b) => Number(a) - Number(b)),
   };
 }
 
-function parseReviewVerdict(text) {
-  const s = String(text || '');
-  let delta = 0;
-  let scoreAfter = null;
-  const arrowM = s.match(/(\d\.\d+)\s*[→\->]+\s*(\d\.\d+)/);
-  if (arrowM) {
-    delta = Number((parseFloat(arrowM[2]) - parseFloat(arrowM[1])).toFixed(3));
-    scoreAfter = parseFloat(arrowM[2]);
-  } else {
-    const dM = s.match(/([+\-]\s*0\.\d+)/);
-    if (dM) delta = parseFloat(dM[1].replace(/\s+/g, ''));
-    const curM = s.match(/(?:维持|现值|仍为|不动)\s*(\d\.\d+)|(\d\.\d+)\s*(?:维持|不动)/);
-    if (curM) scoreAfter = parseFloat(curM[1] || curM[2]);
-  }
-  let verdict = 'hold_boundary';
-  if (/证伪|失效/.test(s) && delta < 0) verdict = 'falsified';
-  else if (/验证为真|验证通过|上调|兑现/.test(s) && delta > 0) verdict = 'confirmed';
-  else if (/不适用|不计验证|自滤|无场景/.test(s)) verdict = 'regime_na';
-  else if (/缺口|数据不足/.test(s)) verdict = 'data_gap';
-  return { verdict, legacy_delta: delta, legacy_score_after: scoreAfter };
-}
+const { parseReviewVerdict, projectReviewEvent } = require('./kb-review.cjs');
 
 function extractHeaderMeta(lines) {
   const headerLines = [];
@@ -618,6 +753,14 @@ function parseCognitionSource(rawText) {
         fields.factsEntries.push({ label: b.key, content: b.val });
       } else if (b.key === '来源') fields.source = b.val;
       else if (b.key === '证据等级') fields.evidenceLevelRaw = b.val;
+      else if (['valid_until','有效期至','next_check_date','下次复核日'].includes(b.key)) {
+        const field = ['valid_until','有效期至'].includes(b.key) ? 'validUntil' : 'nextCheckDate';
+        const value = b.val.trim();
+        if (!isoDay(value) || (fields[field] && fields[field] !== value)) {
+          throw new Error(`C:${idNum} 的${b.key}无效或冲突，请核对原件。`);
+        }
+        fields[field] = value;
+      }
       else if (/^产业含义/.test(b.key)) fields.industryImplications = b.val;
       else if (/^A\s*股映射/.test(b.key)) fields.aShareMapping = b.val;
       else if (b.key === '置信度') fields.confidence = b.val;
@@ -635,11 +778,11 @@ function parseCognitionSource(rawText) {
       .map((f) => (fields.factsEntries.length > 1 ? `- **${f.label}**：${f.content}` : f.content))
       .join('\n');
 
-    const evidenceGrades = [];
-    if (/(?:^|[^A-Za-z])A[+\-]?(?:$|[^A-Za-z])/.test(fields.evidenceLevelRaw)) evidenceGrades.push('A');
-    if (/(?:^|[^A-Za-z])B[+\-]?(?:$|[^A-Za-z])/.test(fields.evidenceLevelRaw)) evidenceGrades.push('B');
-    if (/(?:^|[^A-Za-z])C[+\-]?(?:$|[^A-Za-z])/.test(fields.evidenceLevelRaw)) evidenceGrades.push('C');
-    const primaryGrade = evidenceGrades[0] || 'C';
+    if (fields.validUntil && fields.nextCheckDate && fields.nextCheckDate > fields.validUntil) {
+      throw new Error(`C:${idNum} 的复核日晚于到期日，请在迁移前核对。`);
+    }
+    const evidenceGrades = extractEvidenceGrades(fields.evidenceLevelRaw);
+    const primaryGrade = explicitGrade(fields.evidenceLevelRaw) || evidenceGrades[0] || 'U';
 
     const pubDateMatch = fields.source.match(/(\d{4}-\d{2}-\d{2})/);
     const publishDate = pubDateMatch ? pubDateMatch[1] : ingestedAt;
@@ -695,6 +838,42 @@ function runMigration({ methodPath, cognitionPath, targetKbDir }) {
 
   const mParsed = parseMethodSource(mText);
   const cParsed = parseCognitionSource(cText);
+  // Validate all dates before creating the target directory or writing any card.
+  const schedules = new Map(cParsed.cards.map(card => {
+    const inferred = inferCognitionTopicsAndNodes(card);
+    let status = 'active';
+    if (card.isArchived) status = 'archived';
+    else if (card.updatedToId) status = 'superseded';
+    else if (card.isPartiallyFalsified) status = 'partially_falsified';
+
+    let validUntil = null;
+    let nextCheckDate = null;
+    const ttlPlan = computeCognitionTtl({
+      title: card.title,
+      facts: card.facts,
+      claimType: inferred.claim_type,
+      primaryGrade: card.primaryGrade,
+      batchTitle: card.batchTitle,
+      source: card.fields.source,
+    });
+    if (inferred.claim_type === 'event_calendar') {
+      validUntil = addDaysISO(card.ingestedAt, ttlPlan.ttlDays);
+      nextCheckDate = addDaysISO(card.ingestedAt, ttlPlan.checkDays);
+    } else if (status === 'active') {
+      const baseDate = card.updatedAt || card.ingestedAt;
+      validUntil = addDaysISO(baseDate, ttlPlan.ttlDays);
+      nextCheckDate = addDaysISO(baseDate, ttlPlan.checkDays);
+    }
+    // A derived schedule must never extend an explicit expiry on a legacy card.
+    if (card.fields.validUntil) validUntil = card.fields.validUntil;
+    if (card.fields.nextCheckDate) nextCheckDate = card.fields.nextCheckDate;
+    if (validUntil && nextCheckDate > validUntil) {
+      if (card.fields.nextCheckDate) throw new Error(`${card.id} 的复核日晚于建议有效期，须明确到期日。`);
+      else nextCheckDate = validUntil;
+    }
+
+    return [card, { status, validUntil, nextCheckDate }];
+  }));
 
   const dirs = [
     targetKbDir,
@@ -754,17 +933,16 @@ function runMigration({ methodPath, cognitionPath, targetKbDir }) {
       if (validCogNums.has(cid)) addRel('related_to', `C:${cid}`, '原文跨库互参');
     }
 
-    const chainIdSet = new Set();
     card.fields.reviewLogs.forEach((rl, idx) => {
       const v = parseReviewVerdict(`${rl.rawLabel} ${rl.content}`);
-      const chainBucket = rl.date ? `EC-${rl.date.slice(0, 7)}-DAILY` : 'EC-UNDATED';
-      chainIdSet.add(chainBucket);
+      const meta = projectReviewEvent({ ...v, note: rl.content, raw_label: rl.rawLabel });
       reviewEventsAll.push({
         event_id: `RV-${(rl.date || '00000000').replace(/-/g, '')}-M${card.idNum}-${String(idx + 1).padStart(2, '0')}`,
         date: rl.date || '',
         card_id: card.id,
         ledger_ref: rl.date ? `DAILY:${rl.date}` : '',
-        evidence_chain_id: chainBucket,
+        evidence_chain_id: '', evidence_verified: false,
+        recorded_at: null, purpose: meta.purpose,
         regime: tax.regimes[0] || 'all',
         verdict: v.verdict,
         legacy_delta: v.legacy_delta,
@@ -782,15 +960,14 @@ function runMigration({ methodPath, cognitionPath, targetKbDir }) {
     else if (card.isArchived) status = 'dormant_archived';
 
     let verificationTier = 'unverified';
-    if (card.fields.reviewLogs.length >= 3) verificationTier = 'live_multi_chain';
-    else if (card.fields.reviewLogs.length > 0) verificationTier = 'single_sample';
-    else if (/已核验/.test(`${card.rawHeading} ${card.fields.source}`)) verificationTier = 'literature_verified';
+    if (/已核验/.test(`${card.rawHeading} ${card.fields.source}`)) verificationTier = 'literature_verified';
 
     // 动态检测原文是否显式声明旧编号映射（无任何私库硬编码）
     let legacyAlias = null;
     const oldAliasM = `${card.rawHeading} ${card.fields.source}`.match(/(?:旧短线卡?|原旧库卡?|原编号)\s*(\d{3})/);
     if (oldAliasM && oldAliasM[1] !== card.idNum) {
-      legacyAlias = `LEGACY_${oldAliasM[1]}`;
+      const oldPrefix = /旧短线/.test(oldAliasM[0]) ? 'OLD_SHORT_' : 'LEGACY_';
+      legacyAlias = oldPrefix + oldAliasM[1];
       dynamicAliases.push({ old_id: legacyAlias, current_id: card.id, note: '原文声明历史编号映射' });
     }
 
@@ -816,7 +993,7 @@ function runMigration({ methodPath, cognitionPath, targetKbDir }) {
       epistemic: {
         verification_tier: verificationTier,
         review_event_count: card.fields.reviewLogs.length,
-        independent_chains: chainIdSet.size,
+        independent_chains: 0,
         backtest_status: 'not_run',
         pending_verify: card.isPendingVerify,
       },
@@ -917,21 +1094,7 @@ function runMigration({ methodPath, cognitionPath, targetKbDir }) {
     const refs = extractRefs(card.rawMarkdown);
     const entities = extractEntities(`${card.title} ${card.facts} ${card.aShareMapping} ${card.industryImplications}`);
 
-    let status = 'active';
-    if (card.isArchived) status = 'archived';
-    else if (card.updatedToId) status = 'superseded';
-    else if (card.isPartiallyFalsified) status = 'partially_falsified';
-
-    let validUntil = null;
-    let nextCheckDate = null;
-    if (inferred.claim_type === 'event_calendar') {
-      validUntil = addDaysISO(card.ingestedAt, 7);
-      nextCheckDate = addDaysISO(card.ingestedAt, 3);
-    } else if (status === 'active') {
-      const ttlDays = card.primaryGrade === 'A' && inferred.claim_type === 'fact' ? 180 : 90;
-      validUntil = addDaysISO(card.updatedAt || card.ingestedAt, ttlDays);
-      nextCheckDate = addDaysISO(card.updatedAt || card.ingestedAt, Math.min(60, ttlDays));
-    }
+    const { status, validUntil, nextCheckDate } = schedules.get(card);
 
     const relations = [];
     const relKeySet = new Set();
@@ -980,7 +1143,7 @@ function runMigration({ methodPath, cognitionPath, targetKbDir }) {
       updated_at: card.updatedAt,
       valid_until: validUntil,
       next_check_date: nextCheckDate,
-      evidence_grades: card.evidenceGrades.length > 0 ? card.evidenceGrades : ['C'],
+      evidence_grades: card.evidenceGrades,
       primary_grade: card.primaryGrade,
       legacy_grade: card.fields.evidenceLevelRaw,
       confidence_raw: card.fields.confidence,
@@ -1055,7 +1218,7 @@ function runMigration({ methodPath, cognitionPath, targetKbDir }) {
       '> 状态：`dirty`（已完成确定性卡片自动归集，核心共识摘要待审阅生成）。',
       '',
       '<!-- AUTO-GENERATED:START -->',
-      '（由 kb-sqlite 同步引擎自动填充）',
+      '（由本地索引同步引擎自动填充）',
       '<!-- AUTO-GENERATED:END -->',
     ].join('\n');
     const outPath = path.join(targetKbDir, 'topics', `T-${t.slug}.md`);
@@ -1349,6 +1512,10 @@ module.exports = {
   parseMethodSource,
   parseCognitionSource,
   extractRefs,
+  historicalReferences,
+  historicalMappings,
   parseReviewVerdict,
   extractReservedMissingIds,
+  extractEvidenceGrades,
+  computeCognitionTtl,
 };

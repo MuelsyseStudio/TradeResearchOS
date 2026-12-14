@@ -1,12 +1,53 @@
 'use strict';
 
+const { checkJudgmentChartEvidence } = require('./judgment-chart-evidence.cjs');
+
+const { formatAnchorTable } = require('./daily-review-anchors.cjs');
+const { prepareDailyWindows, formatRules } = require('./daily-review-window-service.cjs');
+
+const writerTransaction = require('./kb/kb-transaction.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { PATHS, pad3, sha256, loadWorkspace, parseMethodology, parseCognition, parseLedger } = require('./parser.cjs');
+const {
+  APP_ROOT,
+  resolveStateDirNoCreate,
+  hasThreeLibraries,
+  getActiveProjectRootReadOnly,
+} = require('./app-paths.cjs');
 const { safeAppendAuditLog } = require('./audit-trail.cjs');
-const { buildKbV2MutationPlan } = require('./kb/kb-writer.cjs');
-const { syncKbToSqlite } = require('./kb/kb-sqlite.cjs');
+const { buildKbV2MutationPlan, credibilityValidation, isRevokedCard } = require('./kb/kb-writer.cjs');
+const { candidateScore, parseTargetId, validateCandidate } = require('./kb/kb-candidate.cjs');
+const { syncPrimaryKnowledgeIndex, invalidateWorkspaceCache } = require('./knowledge-store.cjs');
+const { isValidCalendarDate } = require('./judgment-tracker.cjs');
+const {
+  FOUR_DIM_RULE_VERSION,
+  normalizeWorkspaceRootPath,
+  validateJudgmentStructure,
+} = require('./research-validator.cjs');
+const { resolveJudgmentEvidencePacket } = require('./reconcile-service.cjs');
+const {
+  getWorkspaceHashReadOnly,
+  getEvidenceRootDirReadOnly,
+  getEvidenceRootDirForWrite,
+  listWorkspaceEvidenceFilesReadOnly,
+  isValidEvidenceRelativePath,
+} = require('./evidence-snapshot-store.cjs');
+
+function pruneEmptyEvidenceDirs(startDir, stopRoot) {
+  const stopResolved = path.resolve(stopRoot);
+  let cur = path.resolve(startDir);
+  while (cur.startsWith(stopResolved + path.sep)) {
+    try {
+      if (fs.readdirSync(cur).length > 0) break;
+      fs.rmdirSync(cur);
+      cur = path.dirname(cur);
+    } catch {
+      break;
+    }
+  }
+}
 
 function isPathInsideDir(baseDir, targetPath) {
   if (!baseDir || !targetPath) return false;
@@ -14,9 +55,306 @@ function isPathInsideDir(baseDir, targetPath) {
   return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
+// ============================================================================
+// 日度复盘结构化 Sidecar JSON（Schema v2.0）原子读写辅助（零破坏十节台账 SSOT）
+// ============================================================================
+
+const DAILY_REVIEW_SIDECAR_SCHEMA_VERSION = '2.0';
+
+function escapeRegExp(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function detectLineEnding(text) {
+  if (typeof text !== 'string' || !text) return '\n';
+  const crlfMatches = text.match(/\r\n/g);
+  const crlfCount = crlfMatches ? crlfMatches.length : 0;
+  if (crlfCount === 0) return '\n';
+  const lfOnlyMatches = text.match(/(?<!\r)\n/g);
+  const lfOnlyCount = lfOnlyMatches ? lfOnlyMatches.length : 0;
+  return crlfCount >= lfOnlyCount ? '\r\n' : '\n';
+}
+
+function normalizeLineEndings(text, eol) {
+  if (typeof text !== 'string') return text;
+  const lf = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  return eol === '\r\n' ? lf.replace(/\n/g, '\r\n') : lf;
+}
+
+function extractMaxCognitionCardNum(content) {
+  let maxNum = null;
+  for (const m of String(content || '').matchAll(/^##\s+认知卡\s*(\d{1,4})\b/gm)) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n)) {
+      maxNum = maxNum === null ? n : Math.max(maxNum, n);
+    }
+  }
+  return maxNum;
+}
+
+const { renameSyncWithRetry: renameFileSyncWithRetry } = require('./atomic-rename.cjs');
+
+function atomicWriteTextStaged(destination, content) {
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
+  const temp = `${destination}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(temp, content, {encoding:'utf8',flush:true});
+    renameFileSyncWithRetry(temp, destination);
+  } finally {
+    try {
+      if (fs.existsSync(temp)) fs.unlinkSync(temp);
+    } catch {
+      // preserve original error
+    }
+  }
+}
+
+function atomicWriteBufferStaged(destination, buf) {
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
+  const temp = `${destination}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.restore.tmp`;
+  try {
+    fs.writeFileSync(temp, buf);
+    renameFileSyncWithRetry(temp, destination);
+  } finally {
+    try {
+      if (fs.existsSync(temp)) fs.unlinkSync(temp);
+    } catch {
+      // preserve original error
+    }
+  }
+}
+
+function resolveSidecarPacketsDirReadOnly(opts = {}) {
+  if (opts?.packetsDir && String(opts.packetsDir).trim()) {
+    return path.resolve(String(opts.packetsDir).trim());
+  }
+  const stateDir = resolveStateDirNoCreate();
+  const defaultPacketsDir = path.join(stateDir, 'market_packets');
+  const rawWs = opts?.workspaceId
+    ? String(opts.workspaceId).trim()
+    : String(getActiveProjectRootReadOnly() || '').trim();
+  if (!rawWs) return defaultPacketsDir;
+
+  const targetResolved = path.resolve(rawWs);
+  const envDataDir = process.env.SRW_DATA_DIR ? path.resolve(process.env.SRW_DATA_DIR) : null;
+  const defParent = path.resolve(APP_ROOT, '..');
+  const defRoot = envDataDir
+    ? envDataDir
+    : hasThreeLibraries(defParent)
+    ? defParent
+    : path.join(APP_ROOT, 'data');
+
+  if (targetResolved.toLowerCase() === path.resolve(defRoot).toLowerCase()) {
+    return defaultPacketsDir;
+  }
+  const subWsRoot = path.resolve(stateDir, 'workspaces');
+  const relSub = path.relative(subWsRoot, targetResolved);
+  if (relSub && !relSub.startsWith('..') && !path.isAbsolute(relSub) && !/[\\/]/.test(relSub)) {
+    const portableHash = crypto.createHash('sha256').update(`sub:${relSub.toLowerCase()}`).digest('hex').slice(0, 12);
+    return path.join(stateDir, `ws-sub-${portableHash}-market_packets`);
+  }
+  const hash = crypto.createHash('sha256').update(targetResolved.toLowerCase()).digest('hex').slice(0, 12);
+  return path.join(stateDir, `ws-${hash}-market_packets`);
+}
+
+function resolveDailyReviewSidecarPath(tradeDate, opts = {}) {
+  const cleanDate = String(tradeDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate) || !isValidCalendarDate(cleanDate)) {
+    return null;
+  }
+  return path.join(resolveSidecarPacketsDirReadOnly(opts), `${cleanDate}_review_structured.json`);
+}
+
+/**
+ * 纯只读加载同日结构化 Sidecar（历史 120+ 期无 Sidecar 时返回 null，绝不创建目录或抛错）
+ */
+function readDailyReviewSidecar(tradeDate, opts = {}) {
+  const filePath = resolveDailyReviewSidecarPath(tradeDate, opts);
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 原子写入同日结构化 Sidecar（market_packets/YYYY-MM-DD_review_structured.json）
+ */
+function prepareDailyReviewSidecar(tradeDate, sidecar, opts = {}) {
+  const cleanDate = String(tradeDate || sidecar?.tradeDate || '').trim();
+  const filePath = resolveDailyReviewSidecarPath(cleanDate, opts);
+  if (!filePath) {
+    throw new Error(`无效的 Sidecar 交易日期：${tradeDate}`);
+  }
+  if (!sidecar || typeof sidecar !== 'object' || Array.isArray(sidecar)) {
+    throw new Error('structuredSidecar 必须为合法 JSON 对象。');
+  }
+  const payload = {
+    ...sidecar,
+    schemaVersion: String(sidecar.schemaVersion || DAILY_REVIEW_SIDECAR_SCHEMA_VERSION),
+    tradeDate: cleanDate,
+    savedAt: new Date().toISOString(),
+  };
+  const serialized = JSON.stringify(payload, null, 2) + '\n';
+  return {
+    serialized,
+    ok: true,
+    tradeDate: cleanDate,
+    path: filePath,
+    schemaVersion: payload.schemaVersion,
+    bytes: Buffer.byteLength(serialized, 'utf8'),
+    sidecar: payload,
+  };
+}
+
+function writeDailyReviewSidecar(tradeDate, sidecar, opts = {}) {
+  const {serialized,...res} = prepareDailyReviewSidecar(tradeDate,sidecar,opts);
+  atomicWriteTextStaged(res.path,serialized);
+  return res;
+}
+
+/**
+ * 将第十节结构化 SOP 浓缩为紧凑 Markdown 子行（保持 `- **次日跟踪锚**：①..⑤` 单行契约零破坏）
+ */
+function formatNextDaySopMarkdownLines(nextDaySop) {
+  if (!nextDaySop || typeof nextDaySop !== 'object') return [];
+  const lines = [];
+  const oneLine = (s) => String(s || '').replace(/[\r\n]+/g, ' ').trim();
+
+  const timeline = Array.isArray(nextDaySop.timeline)
+    ? nextDaySop.timeline.filter((x) => x && (x.window || x.timeWindow || x.title || x.focus))
+    : [];
+  if (timeline.length > 0) {
+    const desc = timeline
+      .slice(0, 6)
+      .map((t) => {
+        const win = oneLine(t.window || t.timeWindow || t.title);
+        const title = t.title && t.title !== win ? `(${oneLine(t.title)})` : t.focus ? `(${oneLine(t.focus)})` : '';
+        const checksStr = Array.isArray(t.checks) ? t.checks.map(oneLine).filter(Boolean).join('、') : '';
+        const body = oneLine(t.check || checksStr || t.signal || t.triggerCondition || t.detail || t.action || t.observationAction);
+        const act = t.action && oneLine(t.action) !== body ? `→${oneLine(t.action)}` : '';
+        const abort = t.abortCondition ? `｜放弃：${oneLine(t.abortCondition)}` : '';
+        return `${win}${title}：${body}${act}${abort}`;
+      })
+      .join('；');
+    lines.push(`- **开盘观察时间轴 SOP（09:25–11:00）**：${desc}`);
+  }
+
+  const grid = Array.isArray(nextDaySop.exposureGrid)
+    ? nextDaySop.exposureGrid.filter((x) => x && (x.condition || x.scenario || x.marketCondition || x.band || x.range || x.positionRange || x.observationCap))
+    : [];
+  if (grid.length > 0) {
+    const desc = grid
+      .slice(0, 5)
+      .map((g) => {
+        const cond = oneLine(g.condition || g.scenario || g.marketCondition);
+        const cap = oneLine(g.band || g.range || g.positionRange || g.observationCap || '从严');
+        const note = oneLine(g.note || (g.existingPositionPolicy || g.newProbePolicy ? `持仓：${oneLine(g.existingPositionPolicy || '沿防守锚跟踪')}；新观察：${oneLine(g.newProbePolicy || '等共振确认')}` : ''));
+        return `${cond}→${cap}${note ? `（${note}）` : ''}`;
+      })
+      .join('；');
+    lines.push(`- **二维条件仓位观察栅格**：${desc}`);
+  }
+
+  const anchorOnly = Array.isArray(nextDaySop.anchorOnlyStocks) ? nextDaySop.anchorOnlyStocks.filter((x) => x && (x.name || x.code)) : [];
+  if (anchorOnly.length > 0) {
+    const desc = anchorOnly
+      .slice(0, 8)
+      .map((a) => `${oneLine(a.name || a.code)}${a.code ? `(${oneLine(a.code)})` : ''}[${oneLine(a.reason || '仅作定价观察锚')}]`)
+      .join('、');
+    lines.push(`- **定价观察锚隔离（仅作定价观察锚·不入可交易候选席位）**：${desc}`);
+  }
+
+  const candidates = Array.isArray(nextDaySop.watchCandidates) ? nextDaySop.watchCandidates.filter((x) => x && (x.name || x.code)) : [];
+  if (candidates.length > 0) {
+    const desc = candidates
+      .slice(0, 6)
+      .map((c) => {
+        const parts = [
+          c.role ? `角色:${oneLine(c.role)}` : '',
+          c.theme ? `线:${oneLine(c.theme)}` : '',
+          c.resonanceLock ? `共振锁:${oneLine(c.resonanceLock)}` : '',
+          c.observationZone || c.observeZone ? `观察区:${oneLine(c.observationZone || c.observeZone)}` : '',
+          c.defenseAnchor || c.existingDefense || c.existingDefenseAnchor ? `持仓防守:${oneLine(c.defenseAnchor || c.existingDefense || c.existingDefenseAnchor)}` : '',
+          c.nextDayErrorAnchor || c.newTrialErrorStop || c.tPlusOneFirstWindowAbort ? `T+1首窗纠错:${oneLine(c.nextDayErrorAnchor || c.newTrialErrorStop || c.tPlusOneFirstWindowAbort)}` : '',
+          c.atrGuard ? `ATR护栏:${oneLine(c.atrGuard)}` : '',
+        ].filter(Boolean);
+        return `${oneLine(c.name || c.code)}${c.code ? `(${oneLine(c.code)})` : ''}${parts.length ? `〔${parts.join('｜')}〕` : ''}`;
+      })
+      .join('；');
+    lines.push(`- **重点观察候选（客观观察区与失效边界·非投资建议）**：${desc}`);
+  }
+
+  const negatives = Array.isArray(nextDaySop.negativeList)
+    ? nextDaySop.negativeList.filter((x) => (typeof x === 'string' && x.trim()) || (x && (x.target || x.reason)))
+    : [];
+  if (negatives.length > 0) {
+    const desc = negatives
+      .slice(0, 6)
+      .map((n) => (typeof n === 'string' ? oneLine(n) : `${oneLine(n.target || '排除项')}（${oneLine(n.reason || '不参与')}）`))
+      .join('；');
+    lines.push(`- **「不参与」负面清单**：${desc}`);
+  }
+
+  return lines;
+}
+
+function collectDailyReviewSidecarWrites(action, payload = {}) {
+  const writes = [];
+  const pushOne = (p, fallbackDate) => {
+    if (!p || typeof p !== 'object') return;
+    const tradeDate = String(p.date || p.structuredSidecar?.tradeDate || fallbackDate || todayISO()).trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(tradeDate) || !isValidCalendarDate(tradeDate)) return;
+    const sc =
+      p.structuredSidecar && typeof p.structuredSidecar === 'object' && !Array.isArray(p.structuredSidecar)
+        ? p.structuredSidecar
+        : p.nextDaySop && typeof p.nextDaySop === 'object' && !Array.isArray(p.nextDaySop)
+        ? {
+            schemaVersion: DAILY_REVIEW_SIDECAR_SCHEMA_VERSION,
+            tradeDate,
+            nextDaySop: p.nextDaySop,
+          }
+        : null;
+    if (!sc) return;
+    writes.push({
+      tradeDate,
+      sidecar: cloneForPrecheck(sc),
+      packetsDir: p.packetsDir ? String(p.packetsDir).trim() : null,
+    });
+  };
+  if (action === 'ledger.createDailyReview') {
+    pushOne(payload, payload?.date);
+  } else if (action === 'batch.commitOperations' && Array.isArray(payload?.operations)) {
+    for (const op of payload.operations) {
+      if (op && op.action === 'ledger.createDailyReview') {
+        pushOne(op.payload, payload?.date);
+      }
+    }
+  }
+  return writes;
+}
+
 /**
  * 版本号递增（如 v3.14 -> v3.15, v1.3 -> v1.4）
  */
+// V1 stores the score on the parsed card. Adapt it to the shared V2 validation contract.
+function legacyScoreCard(card) {
+  return card && { ...card, legacy_credibility: { score: candidateScore(card.credibilityScore) } };
+}
+
+function adjustedScore(score, delta) {
+  return score == null ? null : Math.max(0, Math.min(1, Number((score + delta).toFixed(2))));
+}
+
+function reviewTrace(payload, delta) {
+  const chain = String(payload.evidenceChainId || '').trim();
+  const trace = chain ? ` <!-- evidence-chain: ${encodeURIComponent(chain)} delta: ${delta} -->` : '';
+  const override = payload.humanOverrideConfirmed === true && typeof payload.overrideReason === 'string' && payload.overrideReason.trim();
+  return (override ? `（人工保护覆盖：${override.replace(/[\r\n]+/g, ' ')}）` : '') + trace;
+}
+
 function bumpMinorVersion(ver) {
   const m = String(ver || '').match(/^v(\d+)\.(\d+)$/);
   if (!m) return 'v1.0';
@@ -121,97 +459,26 @@ function buildUnifiedDiff(oldText, newText, fileName) {
   return { fileName, added, removed, hunks };
 }
 
-/**
- * 快速行比对：利用唯一行作为同步锚点，O(N) 处理 5000 行大文件无卡顿
- */
-function computeLineOps(a, b, baseOffset) {
-  // 建立 b 中每行的出现位置表
-  const bPos = new Map();
-  b.forEach((line, idx) => {
-    if (!bPos.has(line)) bPos.set(line, []);
-    bPos.get(line).push(idx);
-  });
-
-  const ops = [];
-  let i = 0;
-  let j = 0;
-  while (i < a.length && j < b.length) {
-    if (a[i] === b[j]) {
-      ops.push({ type: 'eq', oldLine: baseOffset + i + 1, newLine: baseOffset + j + 1, text: a[i] });
-      i++;
-      j++;
-      continue;
-    }
-    // 尝试在局部窗口内向前寻找同步点
-    let bestI = -1;
-    let bestJ = -1;
-    let bestDist = Infinity;
-
-    const searchMaxA = Math.min(a.length, i + 60);
-    for (let ti = i; ti < searchMaxA; ti++) {
-      const candidates = bPos.get(a[ti]);
-      if (!candidates) continue;
-      for (const tj of candidates) {
-        if (tj < j || tj > j + 120) continue;
-        // 优先找连续2行匹配或非空行匹配
-        const isGood = a[ti].trim().length > 0 || (ti + 1 < a.length && tj + 1 < b.length && a[ti + 1] === b[tj + 1]);
-        if (!isGood) continue;
-        const dist = (ti - i) + (tj - j);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestI = ti;
-          bestJ = tj;
-        }
-        break;
-      }
-      if (bestDist <= 4) break;
-    }
-
-    if (bestI !== -1) {
-      while (i < bestI) {
-        ops.push({ type: 'del', oldLine: baseOffset + i + 1, newLine: baseOffset + j + 1, text: a[i] });
-        i++;
-      }
-      while (j < bestJ) {
-        ops.push({ type: 'add', oldLine: baseOffset + i + 1, newLine: baseOffset + j + 1, text: b[j] });
-        j++;
-      }
-    } else {
-      // 未找到近距同步点：先消耗一对修改行
-      ops.push({ type: 'del', oldLine: baseOffset + i + 1, newLine: baseOffset + j + 1, text: a[i] });
-      ops.push({ type: 'add', oldLine: baseOffset + i + 1, newLine: baseOffset + j + 1, text: b[j] });
-      i++;
-      j++;
-    }
-  }
-  while (i < a.length) {
-    ops.push({ type: 'del', oldLine: baseOffset + i + 1, newLine: baseOffset + j + 1, text: a[i] });
-    i++;
-  }
-  while (j < b.length) {
-    ops.push({ type: 'add', oldLine: baseOffset + i + 1, newLine: baseOffset + j + 1, text: b[j] });
-    j++;
-  }
-  return ops;
-}
+const { computeLineOps } = require('./line-diff.cjs');
 
 /**
  * 更新方法论卡片库头部元数据（版本、同步日期、修订摘要、总数）
  */
 function updateMethodologyHeader(content, { oldVersion, newVersion, date, summaryLine, totalTitles, activeCount, conflictCount, maxId, cogVersion, ledgerVersion }) {
+  const newline = detectLineEnding(content);
   let out = content;
   // 1. HTML 注释首行
   out = out.replace(
-    /^<!-- 项目现行文档 \|[^\n]+-->/,
+    /^<!-- 项目现行文档 \|[^\r\n]+-->/,
     `<!-- 项目现行文档 | 同步日期: ${date} | 版本: ${newVersion} | 基线: ${oldVersion} | ${summaryLine.slice(0, 80)} -->`
   );
   // 2. 版本前缀行
   out = out.replace(
-    new RegExp(`^> 版本：${oldVersion.replace('.', '\\.')}（`, 'm'),
+    new RegExp(`^> 版本：${escapeRegExp(oldVersion)}（`, 'm'),
     `> 版本：${newVersion}（${date} ${newVersion}：${summaryLine}；`
   );
   // 3. 同步日期行 + 插入最新修订摘要（仅更新日期与基线，保留原行末尾的保留号/缺号声明等用户注记）
-  out = out.replace(/^> 同步日期：([^\n]*)$/m, (_full, rest) => {
+  out = out.replace(/^> 同步日期：([^\r\n]*)$/m, (_full, rest) => {
     let lineBody = String(rest || '').trim();
     if (/^\d{4}-\d{2}-\d{2}/.test(lineBody)) {
       lineBody = lineBody.replace(/^\d{4}-\d{2}-\d{2}/, date);
@@ -225,19 +492,19 @@ function updateMethodologyHeader(content, { oldVersion, newVersion, date, summar
     } else if (!/基线/.test(lineBody)) {
       lineBody = `${lineBody.replace(/[。.]\s*$/, '')}；基线：${oldVersion}。`;
     }
-    return `> 同步日期：${lineBody}\n> ${newVersion} 修订摘要（${date}，通过三库工作台确认落库）：${summaryLine}`;
+    return `> 同步日期：${lineBody}${newline}> ${newVersion} 修订摘要（${date}，通过三库工作台确认落库）：${summaryLine}`;
   });
   // 4. 配套现行文件
   if (cogVersion && ledgerVersion) {
     const curDirSlash = PATHS.currentDir.replace(/\\/g, '/');
     out = out.replace(
-      /^> 配套现行文件：[^\n]+/m,
+      /^> 配套现行文件：[^\r\n]+/m,
       `> 配套现行文件：[行业前沿认知库 ${cogVersion}](<${curDirSlash}/行业前沿认知库.md>)；[研判与复盘台账 ${ledgerVersion}](<${curDirSlash}/研判与复盘台账.md>)。历史记录中的版本、旧库映射和“已核验”字样按当时记录解释，不自动等于本轮重验通过。`
     );
   }
   // 5. 索引行和目录统计行（仅更新计算数值，完整保留原文声明的保留号、撤销号与历史说明，绝不注入固定私库文本）
   if (totalTitles != null && activeCount != null && conflictCount != null && maxId) {
-    out = out.replace(/^(> 编号\d{3}—)\d{3}([^\n]*)$/m, (_full, prefix, rest) => {
+    out = out.replace(/^(> 编号\d{3}—)\d{3}([^\r\n]*)$/m, (_full, prefix, rest) => {
       let updated = `${prefix}${maxId}${rest}`;
       updated = updated.replace(/\d+个保留标题/, `${totalTitles}个保留标题`);
       updated = updated.replace(/未撤销条目\d+个/, `未撤销条目${activeCount}个`);
@@ -256,20 +523,21 @@ function updateMethodologyHeader(content, { oldVersion, newVersion, date, summar
 /**
  * 更新认知库头部元数据
  */
-function updateCognitionHeader(content, { oldVersion, newVersion, date, summaryLine, totalCount, methodVersion, ledgerVersion }) {
+function updateCognitionHeader(content, { oldVersion, newVersion, date, summaryLine, totalCount, maxCardNum, methodVersion, ledgerVersion }) {
+  const newline = detectLineEnding(content);
   let out = content;
   out = out.replace(
     /^> 版本：v\d+(?:\.\d+)*（[^）]+）。/m,
     `> 版本：${newVersion}（${date}）。`
   );
   out = out.replace(
-    /^> 同步日期：[^\n]+/m,
-    `> 同步日期：${date}；全库共${totalCount}张。\n> ${newVersion} 修订摘要（${date}，通过三库工作台确认落库）：${summaryLine}`
+    /^> 同步日期：[^\r\n]+/m,
+    `> 同步日期：${date}；全库共${totalCount}张。${newline}> ${newVersion} 修订摘要（${date}，通过三库工作台确认落库）：${summaryLine}`
   );
   if (methodVersion && ledgerVersion) {
     const curDirSlash = PATHS.currentDir.replace(/\\/g, '/');
     out = out.replace(
-      /^> 配套现行文件：[^\n]+/m,
+      /^> 配套现行文件：[^\r\n]+/m,
       `> 配套现行文件：[方法论卡片库 ${methodVersion}](<${curDirSlash}/方法论卡片库.md>)；[研判与复盘台账 ${ledgerVersion}](<${curDirSlash}/研判与复盘台账.md>)。文件版本不代表所有事实截至同步日仍然有效。`
     );
   }
@@ -277,9 +545,13 @@ function updateCognitionHeader(content, { oldVersion, newVersion, date, summaryL
     /^## 完整目录（更新至\d{4}-\d{2}-\d{2}）/m,
     `## 完整目录（更新至${date}）`
   );
+  const resolvedMaxNum =
+    Number.isFinite(Number(maxCardNum)) && Number(maxCardNum) >= 0
+      ? Number(maxCardNum)
+      : (extractMaxCognitionCardNum(out) ?? totalCount ?? 0);
   out = out.replace(
-    /^认知卡001—\d{3}均可定位。/m,
-    `认知卡001—${pad3(totalCount)}均可定位。`
+    /^认知卡001—\d{3,4}均可定位。/m,
+    `认知卡001—${pad3(resolvedMaxNum)}均可定位。`
   );
   return out;
 }
@@ -288,19 +560,43 @@ function updateCognitionHeader(content, { oldVersion, newVersion, date, summaryL
  * 更新台账头部元数据
  */
 function updateLedgerHeader(content, { oldVersion, newVersion, date, summaryLine, latestDailyDate, methodVersion, cogVersion }) {
+  const newline = detectLineEnding(content);
   let out = content;
-  out = out.replace(
-    new RegExp(`^> 版本：${oldVersion.replace('.', '\\.')}（`, 'm'),
-    `> 版本：${newVersion}（${date} ${newVersion}：${summaryLine}；`
-  );
-  out = out.replace(
-    /^> 同步日期：[^\n]+/m,
-    `> 同步日期：${date}；基线：${oldVersion}，最新日度正文为${latestDailyDate || date}。\n> ${newVersion} 修订摘要（${date}，通过三库工作台确认落库）：${summaryLine}`
-  );
+  const oldVerStr = String(oldVersion || '');
+  const oldVerParenRe =
+    oldVerStr && oldVerStr !== 'unknown'
+      ? new RegExp(`^>\\s*版本[：:]\\s*${escapeRegExp(oldVerStr)}（`, 'm')
+      : null;
+
+  if (oldVerParenRe && oldVerParenRe.test(out)) {
+    out = out.replace(oldVerParenRe, `> 版本：${newVersion}（${date} ${newVersion}：${summaryLine}；`);
+  } else if (/^>\s*版本[：:][^\r\n]*/m.test(out)) {
+    out = out.replace(
+      /^>\s*版本[：:][^\r\n]*/m,
+      `> 版本：${newVersion}（${date} ${newVersion}：${summaryLine}）。`
+    );
+  } else {
+    const firstBreak = out.indexOf(newline);
+    const insertAt = firstBreak >= 0 ? firstBreak + newline.length : 0;
+    const headerBlock = [
+      `> 版本：${newVersion}（${date} ${newVersion}：${summaryLine}）。`,
+      `> 同步日期：${date}；基线：${oldVerStr || 'v1.0'}，最新日度正文为${latestDailyDate || date}。`,
+      `> ${newVersion} 修订摘要（${date}，通过三库工作台确认落库）：${summaryLine}`,
+    ].join(newline) + newline;
+    out = out.slice(0, insertAt) + headerBlock + out.slice(insertAt);
+    return out;
+  }
+
+  if (/^>\s*同步日期[：:][^\r\n]*/m.test(out)) {
+    out = out.replace(
+      /^>\s*同步日期[：:][^\r\n]*/m,
+      `> 同步日期：${date}；基线：${oldVerStr || 'v1.0'}，最新日度正文为${latestDailyDate || date}。${newline}> ${newVersion} 修订摘要（${date}，通过三库工作台确认落库）：${summaryLine}`
+    );
+  }
   if (methodVersion && cogVersion) {
     const curDirSlash = PATHS.currentDir.replace(/\\/g, '/');
     out = out.replace(
-      /^> 关联文件：[^\n]+/m,
+      /^>\s*关联文件[：:][^\r\n]+/m,
       `> 关联文件：[方法论卡片库.md](<${curDirSlash}/方法论卡片库.md>) ${methodVersion}；[行业前沿认知库.md](<${curDirSlash}/行业前沿认知库.md>) ${cogVersion}（文档同步日期${date}；“卡片XXX”与“认知卡XXX”分别指对应库，局部明确标记的旧库引用除外）。历史正文的版本标记保留当时含义。`
     );
   }
@@ -311,35 +607,224 @@ function updateLedgerHeader(content, { oldVersion, newVersion, date, summaryLine
  * 在完整目录表的末尾插入新的 TOC 行
  */
 function appendTocRows(content, newRows) {
-  const lines = content.split(/\r?\n/);
-  const tocStart = lines.findIndex((l) => /^## 完整目录/.test(l));
+  const lines = [...content.matchAll(/[^\n]*\n|[^\n]+$/g)];
+  const tocStart = lines.findIndex((line) => /^## 完整目录/.test(line[0]));
   if (tocStart === -1) return content;
 
   let lastTableRow = -1;
   for (let i = tocStart + 1; i < lines.length; i++) {
-    if (lines[i].startsWith('| H')) lastTableRow = i;
-    else if (lastTableRow !== -1 && !lines[i].startsWith('|')) break;
+    if (/^\s*\|/.test(lines[i][0])) lastTableRow = i;
+    else if (lastTableRow !== -1 && !lines[i][0].startsWith('|')) break;
   }
   if (lastTableRow === -1) return content;
-  lines.splice(lastTableRow + 1, 0, ...newRows);
-  return lines.join('\n');
+  const row = lines[lastTableRow];
+  const offset = row.index + row[0].length;
+  const newline = content.match(/\r?\n/)?.[0] || '\n';
+  const insert = (row[0].endsWith('\n') ? '' : newline) + newRows.join(newline) + newline;
+  return content.slice(0, offset) + insert + content.slice(offset);
 }
 
 /**
  * 生成写盘变更计划（不触碰磁盘，用于确认门预览）
  */
-function buildMutationPlan(action, payload, virtualState = null) {
+const BACKFILL_VERDICTS = Object.freeze({
+  confirmed: 'verified_pass', verified_pass: 'verified_pass',
+  falsified: 'verified_fail', verified_fail: 'verified_fail',
+  partial: 'partial', inconclusive: 'inconclusive',
+});
+
+function buildJudgmentBackfill(content, payload, date) {
+  const rawKey = String(payload.recordKey || '').trim();
+  const recordKey = rawKey.startsWith('#') ? rawKey : '#' + rawKey;
+  const targetAnchorId = String(payload.targetAnchorId || payload.anchorId || '').trim();
+  const verdict = BACKFILL_VERDICTS[payload.verdict || 'inconclusive'];
+  const evidence = String(payload.evidenceSummary || '').trim();
+  const errors = [];
+  if (!isValidCalendarDate(date)) errors.push('回填日期必须为有效的 YYYY-MM-DD。');
+  if (!/^#(?:\d+[a-zA-Z]*|S01-F)$/.test(recordKey)) errors.push('请填写有效研判或前瞻编号。');
+  const prefix = recordKey === '#S01-F' ? 'forward:' : 'judgment:';
+  if (targetAnchorId && (!targetAnchorId.startsWith(prefix + recordKey + ':') || !/^[\w:#-]+$/.test(targetAnchorId))) {
+    errors.push('回填目标观察锚与记录编号不一致。');
+  }
+  if (!Object.values(BACKFILL_VERDICTS).includes(verdict)) errors.push('核验裁定无效。');
+  if (!evidence) errors.push('客观证据摘要不能为空。');
+  if (errors.length) return { errors };
+
+  const newline = content.match(/\r?\n/)?.[0] || '\n';
+  const heading = `复盘回填 ${recordKey}（${date}）`;
+  const slug = (targetAnchorId || recordKey).replace(/[^\w-]+/g, '-').slice(0, 52).toLowerCase();
+  const base = `l-backfill-${slug}-${date.replaceAll('-', '')}`;
+  let anchor = base;
+  for (let suffix = 2; content.includes(`id="${anchor}"`); suffix++) anchor = `${base}-${suffix}`;
+  const verdictLabel = { verified_pass: '成立', verified_fail: '证伪', partial: '部分成立', inconclusive: '待核/样本不足' }[verdict];
+  const singleLine = (value) => String(value).replace(/[\r\n]+/g, ' ').trim();
+  const block = [
+    '', '---', '', `<a id="${anchor}"></a>`, '', `## ${heading}`, '',
+    targetAnchorId && `<!-- anchor-id: ${targetAnchorId} verdict: ${verdict} -->`,
+    `- 回填日期：${date}`,
+    `- 关联记录：${recordKey}`,
+    `- 核验裁定：**${verdictLabel}**（\`${verdict}\`）`,
+    `- 客观证据摘要：${singleLine(evidence)}`,
+    `- 知识库联动影响：${singleLine(payload.impactNote || '无新增方法论或认知库联动变动')}`,
+    payload.dataSource && `- 证据来源口径：${singleLine(payload.dataSource)}`,
+  ].filter((line) => typeof line === 'string').join(newline);
+
+  const tocRow = `| H2 | [${escapeTocTitle(heading)}](#${anchor}) | ${date} 复盘回填（${verdictLabel}） | — |`;
+  const withSection = content + (content.endsWith('\n') ? '' : newline) + block + newline;
+  let after = appendTocRows(content, [tocRow]);
+  after = after + withSection.slice(content.length);
+  if (after === withSection) {
+    const toc = /^## 完整目录[^\r\n]*\r?\n/m.exec(content);
+    let offset;
+    if (toc) {
+      offset = toc.index + toc[0].length;
+    } else {
+      const headerMatch = /^(?:(?:<!--[\s\S]*?-->\r?\n)?(?:#[^\r\n]*\r?\n)?(?:(?:>[^\r\n]*|<!--[^\r\n]*-->|[ \t]*)\r?\n)*)/.exec(content);
+      offset = headerMatch ? headerMatch[0].length : Math.max(0, content.indexOf(newline) + newline.length);
+    }
+    const table = [toc ? '' : '## 完整目录', '', '| 级别 | 条目 | 状态 | 源文行号 |', '|---|---|---|---|',
+      tocRow, '', ''].join(newline);
+    after = after.slice(0, offset) + table + after.slice(offset);
+  }
+
+  const { stats } = parseLedger(after);
+  const oldVersion = parseLedger(content).meta.version;
+  const newVersion = bumpMinorVersion(oldVersion);
+  const summaryLine = `${heading}（研判 ${stats.judgmentCount} 条，复盘回填 ${stats.backfillCount} 条，日度复盘 ${stats.dailyReviewCount} 条）`;
+  after = updateLedgerHeader(after, {
+    oldVersion,
+    newVersion,
+    date,
+    summaryLine,
+    latestDailyDate: stats.latestDailyDate || undefined,
+  });
+  after = normalizeLineEndings(after, newline);
+  return { errors, after, oldVersion, newVersion, heading };
+}
+
+const anchorPlanBindings = new WeakMap();
+const TRUSTED_RESTORE_PLANS = new WeakSet();
+const FOUR_DIM_GATED_ACTIONS = Object.freeze(new Set(['ledger.createJudgment']));
+
+function cloneForPrecheck(value) {
+  try {
+    return structuredClone(value);
+  } catch {
+    return JSON.parse(JSON.stringify(value ?? {}));
+  }
+}
+
+function collectFourDimGatedEntries(action, payload) {
+  if (FOUR_DIM_GATED_ACTIONS.has(action)) {
+    return [{ opIndex: 0, gatedIndex: 0, action, payload: cloneForPrecheck(payload || {}) }];
+  }
+  if (action === 'batch.commitOperations' && Array.isArray(payload?.operations)) {
+    const gated = [];
+    payload.operations.forEach((op, opIndex) => {
+      if (op && FOUR_DIM_GATED_ACTIONS.has(op.action)) {
+        gated.push({
+          opIndex,
+          gatedIndex: gated.length,
+          action: op.action,
+          payload: cloneForPrecheck(op.payload || {}),
+          opTicket: op.fourDimPrecheckTicket ?? op.precheckTicket ?? null,
+          opResearchPacket: op.researchPacket,
+          opEvidenceVersion: op.evidenceVersion,
+          opEvidencePacketId: op.evidencePacketId,
+          opEvidenceRef: op.evidenceRef,
+          opResearchPacketRef: op.researchPacketRef,
+          opSourceJobId: op.sourceJobId,
+          opAnalysisBrief: op.analysisBrief,
+          opDepthTier: op.depthTier,
+          opToday: op.today,
+          opConfirmKeepDrift: op.confirmKeepDrift,
+        });
+      }
+    });
+    return gated;
+  }
+  return [];
+}
+
+function planBaseHashes(plan) {
+  return Object.fromEntries(Object.entries(plan.files || {}).map(([key, file]) => [key, sha256(file.before)]));
+}
+
+function anchorPlanFingerprint(plan) {
+  return sha256(JSON.stringify([plan.action, plan.files]));
+}
+
+function preservePlanFileLineEndings(filesMap) {
+  if (!filesMap || typeof filesMap !== 'object') return;
+  for (const f of Object.values(filesMap)) {
+    if (!f || f.preserveBytes || f.deleteAfter === true || f.anchorInternal) continue;
+    if (f.existedBefore === false) continue;
+    if (typeof f.before === 'string' && f.before.length > 0 && typeof f.after === 'string') {
+      const eol = detectLineEnding(f.before);
+      f.after = normalizeLineEndings(f.after, eol);
+    }
+  }
+}
+
+function buildMutationPlan(action, payload = {}) {
+  const anchorService = require('./observation-anchor-service.cjs');
+  const approval = anchorService.validateAnchorApproval(action, payload);
+  const plan = buildRawMutationPlan(action, payload);
+  if (plan?.ok && PATHS.kbMode === 'v2') require('./kb/kb-governance.cjs').attachRecords(plan,payload);
+  if (plan && plan.files) {
+    preservePlanFileLineEndings(plan.files);
+  }
+  if (approval) {
+    plan.anchorApprovalRequired = true;
+    anchorPlanBindings.set(plan, { payload: structuredClone(payload), fingerprint: anchorPlanFingerprint(plan) });
+  }
+  const gatedEntries = collectFourDimGatedEntries(action, payload);
+  if (gatedEntries.length > 0) {
+    plan.fourDimPrecheckRequired = true;
+    plan.fourDimRuleVersion = FOUR_DIM_RULE_VERSION;
+    plan.fourDimGatedOpIndices = gatedEntries.map((e) => e.opIndex);
+    Object.defineProperty(plan, 'fourDimGatedEntries', { value: gatedEntries, enumerable: false });
+  }
+  const sidecarWrites = collectDailyReviewSidecarWrites(action, payload);
+  if (plan.ok && sidecarWrites.length > 0) {
+    plan.sidecarWrites = sidecarWrites;
+    if (!Array.isArray(plan.summaryBullets)) plan.summaryBullets = [];
+    plan.summaryBullets.push(
+      `同步旁挂原子落盘结构化 Sidecar：${sidecarWrites.map((s) => `market_packets/${s.tradeDate}_review_structured.json`).join('、')}（Schema v${sidecarWrites[0]?.sidecar?.schemaVersion || DAILY_REVIEW_SIDECAR_SCHEMA_VERSION}）。`
+    );
+  }
+  return plan;
+}
+
+function bindAnchorMutationPreview(plan) {
+  const binding = anchorPlanBindings.get(plan);
+  const baseHashes = planBaseHashes(plan);
+  if (binding && plan.ok) {
+    require('./observation-anchor-service.cjs').recordAnchorApprovalPreview(plan.action, binding.payload, baseHashes);
+  }
+  return baseHashes;
+}
+
+function buildRawMutationPlan(action, payload, virtualState = null) {
+  if (!virtualState && action === 'kb.reviewClaims' && PATHS.kbMode === 'v2') {
+    return require('./kb/kb-governance.cjs').reviewPlan(PATHS.kbDir,payload,{todayISO,buildUnifiedDiff});
+  }
+  if (payload.date !== undefined && !isValidCalendarDate(payload.date)) {
+    return { ok: false, action, date: payload.date, validationErrors: ['请填写有效的 YYYY-MM-DD 日期。'], summaryBullets: [], diffs: [], files: {} };
+  }
   if (!virtualState && PATHS.kbMode === 'v2') {
     return buildKbV2MutationPlan(action, payload || {}, {
       kbDir: PATHS.kbDir,
       paths: PATHS,
       todayISO,
       buildUnifiedDiff,
+      buildJudgmentBackfill,
       bumpMinorVersion,
       appendTocRows,
       updateLedgerHeader,
       escapeTocTitle,
       parseLedger,
+      formatNextDaySopMarkdownLines,
     });
   }
 
@@ -376,7 +861,7 @@ function buildMutationPlan(action, payload, virtualState = null) {
     for (let i = 0; i < ops.length; i++) {
       const op = ops[i];
       if (!op || !op.action || op.action === 'batch.commitOperations') continue;
-      const subPlan = buildMutationPlan(op.action, { ...(op.payload || {}), date }, { mOrig: mCur, cOrig: cCur, lOrig: lCur });
+      const subPlan = buildRawMutationPlan(op.action, { ...(op.payload || {}), date }, { mOrig: mCur, cOrig: cCur, lOrig: lCur });
       if (!subPlan.ok) {
         allErrors.push(`第 ${i + 1} 项 (${op.action}) 失败：${subPlan.validationErrors.join('；')}`);
         continue;
@@ -428,6 +913,8 @@ function buildMutationPlan(action, payload, virtualState = null) {
       };
     }
 
+    preservePlanFileLineEndings(batchFiles);
+
     const diffs = Object.entries(batchFiles).map(([key, f]) => ({
       key,
       label: f.label,
@@ -455,6 +942,7 @@ function buildMutationPlan(action, payload, virtualState = null) {
   // 1. 新增方法论卡片
   // =========================================================================
   if (action === 'methodology.createCard') {
+    validationErrors.push(...validateCandidate(action, payload));
     const existingIds = new Set((ws.methodology.cards || []).map((c) => c.id));
     const reservedIds = new Set(
       Array.isArray(ws.methodology.stats?.reservedMissing) ? ws.methodology.stats.reservedMissing : []
@@ -479,7 +967,7 @@ function buildMutationPlan(action, payload, virtualState = null) {
       const oldVer = ws.methodology.meta.version;
       const newVer = bumpMinorVersion(oldVer);
       const batchNote = payload.batchNote?.trim() || '日常维护批次';
-      const cred = Number.isFinite(Number(payload.credibility)) ? Number(payload.credibility) : 0.5;
+      const cred = candidateScore(payload.credibility);
       const headingTitle = `卡片 ${id} | ${payload.system.trim()}（${payload.topic.trim()}）【${date} 入库，${batchNote}】`;
 
       const cardBlock = [
@@ -491,7 +979,7 @@ function buildMutationPlan(action, payload, virtualState = null) {
         `- 适用条件：${(payload.applicableConditions || '待补充具体适用条件').trim()}`,
         `- 失效信号：${payload.invalidationSignals.trim()}`,
         `- 历史案例：${(payload.historicalCases || '待实盘验证补充').trim()}`,
-        `- 可信度：${cred}`,
+        `- 可信度：${cred ?? '未评级'}`,
         `- 来源：${payload.source.trim()}`,
       ]
         .filter((x) => x !== null)
@@ -579,18 +1067,20 @@ function buildMutationPlan(action, payload, virtualState = null) {
   // 3. 方法论卡片可信度复盘调整
   // =========================================================================
   else if (action === 'methodology.adjustCredibility') {
-    const card = ws.methodology.cards.find((c) => c.id === payload.cardId);
+    const normCid = parseTargetId(payload.cardId, 'M');
+    const card = ws.methodology.cards.find((c) => c.id === normCid);
     if (!card) validationErrors.push(`未找到方法论卡片 ${payload.cardId}。`);
     if (!payload.reason?.trim()) validationErrors.push('必须填写复盘验证依据或维持说明。');
+    const { delta, errors } = credibilityValidation(payload, legacyScoreCard(card), normCid, card?.reviewLogs);
+    validationErrors.push(...errors);
 
     if (validationErrors.length === 0) {
       const oldVer = ws.methodology.meta.version;
       const newVer = bumpMinorVersion(oldVer);
-      const delta = Number(payload.delta || 0); // +0.1 | -0.15 | 0
-      const oldScore = card.credibilityScore ?? 0.5;
-      const newScore = Math.max(0, Math.min(1, Number((oldScore + delta).toFixed(2))));
-      const retireTag = newScore < 0.3 ? '【待淘汰】' : '';
-      const modeLabel = delta > 0 ? `验证为真（${oldScore}→${newScore}，+${delta}）` : delta < 0 ? `证伪（${oldScore}→${newScore}，${delta}）` : `维持现值（${oldScore}）`;
+      const oldScore = candidateScore(card.credibilityScore);
+      const newScore = adjustedScore(oldScore, delta);
+      const retireTag = card.isArchived ? '【封存】' : card.isHighPaused ? '【高位暂停】' : newScore != null && newScore < 0.3 ? '【待淘汰】' : '';
+      const modeLabel = oldScore == null ? '维持（未评级）' : delta > 0 ? `验证为真（${oldScore}→${newScore}，+${delta}）` : delta < 0 ? `证伪（${oldScore}→${newScore}，${delta}）` : `维持现值（${oldScore}）`;
 
       const lines = mOrig.split(/\r?\n/);
       // 找到卡片内的 `- 可信度：` 行
@@ -601,14 +1091,15 @@ function buildMutationPlan(action, payload, virtualState = null) {
           break;
         }
       }
-      if (credLineIdx === -1) {
+      if (credLineIdx === -1 && delta !== 0) {
         validationErrors.push(`卡片 ${card.id} 正文中未定位到可信度字段行。`);
       } else {
         if (delta !== 0) {
           const shortNote = payload.shortNote?.trim() || `${date}复盘${delta > 0 ? `+${delta}` : delta}`;
           lines[credLineIdx] = `- 可信度：${newScore}${retireTag}（${shortNote}）`;
         }
-        const reviewLine = `- 复盘记录 ${date}：${modeLabel}——${payload.reason.trim()}`;
+        const refTag = payload.ledgerRef ? `[${String(payload.ledgerRef).trim()}] ` : '';
+        const reviewLine = `- 复盘记录 ${date}：${modeLabel}——${refTag}${payload.reason.trim()}${reviewTrace(payload, delta)}`;
         lines.splice(card.endLine, 0, reviewLine);
 
         let mNext = lines.join('\n');
@@ -631,9 +1122,98 @@ function buildMutationPlan(action, payload, virtualState = null) {
           versionAfter: newVer,
         };
         summaryBullets.push(`方法论卡片库 ${oldVer} → ${newVer}：卡片 ${card.id} ${modeLabel}，并追加 ${date} 复盘记录行。`);
-        if (newScore < 0.3) {
+        if (delta !== 0 && newScore != null && newScore < 0.3 && !card.isArchived) {
           summaryBullets.push(`⚠️ 卡片 ${card.id} 可信度降至 ${newScore} (<0.3)，已自动附加【待淘汰】标记，待用户裁决。`);
         }
+      }
+    }
+  }
+
+  // =========================================================================
+  // 3b. 方法论卡片设立 / 更新定时观察锚（v1 单文件兼容回退）
+  // =========================================================================
+  else if (action === 'methodology.upsertObservationAnchor') {
+    const normCid = pad3(String(payload.cardId || '').replace(/\D/g, ''));
+    const card = ws.methodology.cards.find((c) => c.id === payload.cardId || c.id === normCid);
+    if (!card) validationErrors.push(`未找到方法论卡片 ${payload.cardId}。`);
+    if (isRevokedCard(card)) validationErrors.push(`已撤销的方法论卡 M:${normCid} 不可写入观察锚。`);
+    const removeAnchorId = String(payload.removeAnchorId || '').trim();
+    const rawAnchor = payload.anchor && typeof payload.anchor === 'object' ? payload.anchor : payload;
+    if ([removeAnchorId, rawAnchor.id].some((id) => id && !/^[\w:-]{1,100}$/.test(String(id)))) {
+      validationErrors.push('观察锚 ID 只能含字母、数字、冒号、短横线与下划线。');
+    }
+    if (!removeAnchorId) {
+      if (!String(rawAnchor.title || '').trim()) validationErrors.push('观察锚标题 title 不能为空。');
+      if (!isValidCalendarDate(String(rawAnchor.due_date || rawAnchor.dueDate || '').trim())) {
+        validationErrors.push('观察锚到期日期 due_date 必须为 YYYY-MM-DD 格式。');
+      }
+    }
+
+    if (validationErrors.length === 0 && card) {
+      const oldVer = ws.methodology.meta.version;
+      const newVer = bumpMinorVersion(oldVer);
+      const lines = mOrig.split(/\r?\n/);
+      let opDesc = '';
+
+      if (removeAnchorId) {
+        let removed = false;
+        for (let i = card.startLine - 1; i < card.endLine; i++) {
+          if (lines[i].includes(`- 定时观察锚[${removeAnchorId}]`)) {
+            lines.splice(i, 1);
+            removed = true;
+            break;
+          }
+        }
+        if (!removed) validationErrors.push(`未在卡片 ${card.id} 中找到观察锚 ${removeAnchorId}。`);
+        opDesc = `移除观察锚 ${removeAnchorId}`;
+      } else {
+        const anchorId = String(rawAnchor.id || `OA-M${card.id}-${Date.now().toString(36).slice(-4)}`).trim();
+        const dueDateVal = String(rawAnchor.due_date || rawAnchor.dueDate || '').trim();
+        const checkType = String(rawAnchor.check_type || rawAnchor.checkType || 'mixed').trim();
+        const tickers = Array.isArray(rawAnchor.tickers)
+          ? rawAnchor.tickers.join(',')
+          : String(rawAnchor.tickers || '').trim();
+        const passVal = String(rawAnchor.pass_criteria || rawAnchor.passCriteria || '').trim();
+        const failVal = String(rawAnchor.fail_criteria || rawAnchor.failCriteria || '').trim();
+        const noteVal = String(rawAnchor.note || '').trim();
+        const encode = (value) => value.replace(/[%｜\r\n]/g, (char) => ({'%': '%25', '｜': '%FF5C', '\r': '%0D', '\n': '%0A'})[char]);
+        const anchorLine = `- 定时观察锚[${anchorId}]：[esc]${encode(String(rawAnchor.title || '').trim())}｜到期：${dueDateVal}｜类型：${encode(checkType)}${tickers ? `｜标的：${encode(tickers)}` : ''}${passVal ? `｜成立：${encode(passVal)}` : ''}${failVal ? `｜证伪：${encode(failVal)}` : ''}${noteVal ? `｜备注：${encode(noteVal)}` : ''}`;
+
+        let updatedIdx = -1;
+        for (let i = card.startLine - 1; i < card.endLine; i++) {
+          if (lines[i].includes(`- 定时观察锚[${anchorId}]`)) {
+            updatedIdx = i;
+            break;
+          }
+        }
+        if (updatedIdx !== -1) {
+          lines[updatedIdx] = anchorLine;
+          opDesc = `更新观察锚 ${anchorId}（到期 ${dueDateVal}）`;
+        } else {
+          lines.splice(card.endLine, 0, anchorLine);
+          opDesc = `新增观察锚 ${anchorId}（到期 ${dueDateVal}）`;
+        }
+      }
+
+      if (validationErrors.length === 0) {
+        let mNext = lines.join('\n');
+        mNext = updateMethodologyHeader(mNext, {
+          oldVersion: oldVer,
+          newVersion: newVer,
+          date,
+          summaryLine: `更新卡片 ${card.id} 观察锚：${opDesc}`,
+          cogVersion: ws.cognition.meta.version,
+          ledgerVersion: ws.ledger.meta.version,
+        });
+        files.methodology = {
+          path: PATHS.methodology,
+          label: '方法论卡片库.md',
+          before: mOrig,
+          after: mNext,
+          versionBefore: oldVer,
+          versionAfter: newVer,
+        };
+        summaryBullets.push(`方法论卡片库 ${oldVer} → ${newVer}：卡片 ${card.id} ${opDesc}。`);
       }
     }
   }
@@ -751,13 +1331,15 @@ function buildMutationPlan(action, payload, virtualState = null) {
     const id = ws.cognition.stats.nextCardId;
     if (!payload.title?.trim()) validationErrors.push('请填写认知卡主题标题。');
     if (!payload.facts?.trim()) validationErrors.push('事实/要点必填。');
-    if (!payload.evidenceLevel?.trim() || !/[ABC]/.test(payload.evidenceLevel)) {
-      validationErrors.push('证据等级必填且须包含 A / B / C 级别（认知库铁律①）。');
-    }
+    // validateCandidate uses explicitGrade and checks the original suggestion and review basis.
+    validationErrors.push(...validateCandidate(action, payload));
     if (!payload.invalidationConditions?.trim()) {
       validationErrors.push('失效/更新条件必填（认知库铁律②，写不出不得入库）。');
     }
     if (!payload.source?.trim()) validationErrors.push('来源必填。');
+    if ([payload.validUntil, payload.nextCheckDate].some((value) => value != null && !isValidCalendarDate(value))) {
+      validationErrors.push('认知卡到期和复核日期必须为有效日期。');
+    }
 
     if (validationErrors.length === 0) {
       const oldVer = ws.cognition.meta.version;
@@ -784,7 +1366,10 @@ function buildMutationPlan(action, payload, virtualState = null) {
         `- 证据等级：${payload.evidenceLevel.trim()}`,
         `- 产业含义（分析）：${(payload.industryImplications || '待补充产业含义分析').trim()}`,
         `- A 股映射（分析）：${(payload.aShareMapping || '待补充 A 股映射分析').trim()}`,
-        `- 置信度：${(payload.confidence || '中').trim()}`,
+        ...(payload.confidence?.trim() ? [`- 置信度：${payload.confidence.trim()}`] : []),
+        ...(payload.evidenceBasis?.trim() ? [`- 审核依据：${payload.evidenceBasis.trim()}`] : []),
+        ...(payload.validUntil ? [`- valid_until：${payload.validUntil}`] : []),
+        ...(payload.nextCheckDate ? [`- next_check_date：${payload.nextCheckDate}`] : []),
         `- 失效/更新条件：${payload.invalidationConditions.trim()}`,
         `- 关联方法论卡片：${relParts.join('、') || '待关联'}${relatedCogLinks ? `；关联认知卡：${relatedCogLinks}` : ''}。`,
         `- 更新日志：${date} 正式入库（${payload.batchName?.trim() || '日常维护批次'}）。`,
@@ -804,12 +1389,17 @@ function buildMutationPlan(action, payload, virtualState = null) {
 
       let cNext = appendTocRows(cOrig, tocRows) + appendBody;
       const summaryLine = `新增认知卡 ${id}（${payload.title.trim()}，证据等级 ${payload.evidenceLevel.trim().slice(0, 12)}）`;
+      const maxCardNum = Math.max(
+        Number(id) || 0,
+        ...(ws.cognition.cards || []).map((c) => Number(c.num) || 0)
+      );
       cNext = updateCognitionHeader(cNext, {
         oldVersion: oldVer,
         newVersion: newVer,
         date,
         summaryLine,
         totalCount: ws.cognition.stats.totalCount + 1,
+        maxCardNum,
         methodVersion: ws.methodology.meta.version,
         ledgerVersion: ws.ledger.meta.version,
       });
@@ -835,6 +1425,9 @@ function buildMutationPlan(action, payload, virtualState = null) {
     if (action === 'cognition.appendAmendment' && !payload.content?.trim()) {
       validationErrors.push('增订内容不能为空。');
     }
+    if (action === 'cognition.markStatus' && [payload.validUntil, payload.nextCheckDate].some((value) => value != null && !isValidCalendarDate(value))) {
+      validationErrors.push('认知卡到期和复核日期必须为有效日期。');
+    }
     if (action === 'cognition.markStatus' && !payload.statusType) {
       validationErrors.push('请选择状态标记类型。');
     }
@@ -850,30 +1443,40 @@ function buildMutationPlan(action, payload, virtualState = null) {
         lines.splice(card.endLine, 0, `- ${date} 增订（${note}）：${payload.content.trim()}`);
         summaryLine = `增订认知卡 ${card.id}（${note}，不覆盖原数据）`;
       } else {
+        const statusDetail = String(payload.statusDetail || payload.reason || '').trim();
         let badge = '';
-        if (payload.statusType === 'updated' && payload.targetCardId) {
-          badge = `【已更新→卡号${pad3(payload.targetCardId)}】`;
-        } else if (payload.statusType === 'falsified') {
-          badge = `【⚠️部分证伪 ${date}：${(payload.statusDetail || '待补充依据').trim()}】`;
+        if ((payload.statusType === 'updated' || payload.statusType === 'superseded') && payload.targetCardId) {
+          badge = `【已更新→卡号${pad3(String(payload.targetCardId).replace(/\D/g, ''))}】`;
+        } else if (payload.statusType === 'superseded') {
+          badge = `【${date} 已替代：${statusDetail || '待补充新卡引用'}】`;
+        } else if (payload.statusType === 'falsified' || payload.statusType === 'partially_falsified') {
+          badge = `【⚠️部分证伪 ${date}：${statusDetail || '待补充依据'}】`;
         } else if (payload.statusType === 'archived') {
           badge = `【${date} 整卡归档】`;
+        } else if (payload.statusType === 'extend' || payload.statusType === 'active') {
+          badge = `【${date} 复核延期${payload.validUntil ? `至 ${payload.validUntil}` : ''}】`;
+          for (const [field, value] of [['valid_until', payload.validUntil], ['next_check_date', payload.nextCheckDate]]) {
+            if (value) lines.splice(card.endLine, 0, `- ${field}：${value}`);
+          }
         }
         if (badge) {
           lines[card.startLine - 1] = `${lines[card.startLine - 1]}${badge}`;
-          if (payload.statusDetail?.trim()) {
-            lines.splice(card.endLine, 0, `- ${date} 状态更新：${badge} ${payload.statusDetail.trim()}`);
+          if (statusDetail) {
+            lines.splice(card.endLine, 0, `- ${date} 状态更新：${badge} ${statusDetail}`);
           }
         }
         summaryLine = `更新认知卡 ${card.id} 状态标记为 ${badge}`;
       }
 
       let cNext = lines.join('\n');
+      const maxCardNum = (ws.cognition.cards || []).reduce((m, c) => Math.max(m, Number(c.num) || 0), 0);
       cNext = updateCognitionHeader(cNext, {
         oldVersion: oldVer,
         newVersion: newVer,
         date,
         summaryLine,
         totalCount: ws.cognition.stats.totalCount,
+        maxCardNum,
         methodVersion: ws.methodology.meta.version,
         ledgerVersion: ws.ledger.meta.version,
       });
@@ -909,12 +1512,14 @@ function buildMutationPlan(action, payload, virtualState = null) {
       lines.splice(card.startLine - 1, card.endLine - card.startLine + 1, ...replacementLines);
       let cNext = lines.join('\n');
       const summaryLine = payload.summary?.trim() || `定向修订认知卡 ${card.id}`;
+      const maxCardNum = (ws.cognition.cards || []).reduce((m, c) => Math.max(m, Number(c.num) || 0), 0);
       cNext = updateCognitionHeader(cNext, {
         oldVersion: oldVer,
         newVersion: newVer,
         date,
         summaryLine,
         totalCount: ws.cognition.stats.totalCount,
+        maxCardNum,
         methodVersion: ws.methodology.meta.version,
         ledgerVersion: ws.ledger.meta.version,
       });
@@ -935,6 +1540,8 @@ function buildMutationPlan(action, payload, virtualState = null) {
   // 9. 台账新增标的研判记录（工作模式二）
   // =========================================================================
   else if (action === 'ledger.createJudgment') {
+    const evidence = checkJudgmentChartEvidence(payload);
+    if (evidence.error) validationErrors.push(evidence.error);
     const recordKey = payload.recordKey?.trim() || ws.ledger.stats.nextJudgmentKey;
     if (!payload.target?.trim()) validationErrors.push('请填写标的名称与代码。');
     if (!payload.conclusion?.trim()) validationErrors.push('请填写一句话综合结论。');
@@ -960,9 +1567,13 @@ function buildMutationPlan(action, payload, virtualState = null) {
         '',
         `## ${heading}`,
         '',
+        evidence.id ? `- 看图证据快照：${evidence.id}` : null,
         `- 标的：${payload.target.trim()}`,
         `- 研判日期：${date}（数据截止：${payload.dataCutoff?.trim() || date}）`,
         `- 评分：${payload.score ?? '待定'} / 10（仅供研究，不构成投资建议）`,
+        payload.direction ? `- 研判方向：${String(payload.direction).trim()}` : null,
+        payload.degradedDraft === true ? `- 降级草稿标记：degradedDraft: true（数据包质量降级生成，自动排除出正式研判绩效统计分母）` : null,
+        payload.isSimulation === true ? `- 模拟盘标记：isSimulation: true（自动排除出正式研判绩效统计分母）` : null,
         `- 市场状态与双线定位：${(payload.marketState || '趋势池 / 短线池分别管理').trim()}`,
         `- 一句话结论：${payload.conclusion.trim()}`,
         payload.industryPosition?.trim() ? `- 产业定位：${payload.industryPosition.trim()}` : null,
@@ -1002,6 +1613,25 @@ function buildMutationPlan(action, payload, virtualState = null) {
   }
 
   // =========================================================================
+  // 9b. 台账追加标的研判 / 前瞻观察锚复盘回填（v1 兼容回退，历史正文与 ①-⑧ 原样保留）
+  // =========================================================================
+  else if (action === 'ledger.appendJudgmentBackfill') {
+    const backfill = buildJudgmentBackfill(lOrig, payload, date);
+    validationErrors.push(...backfill.errors);
+    if (!backfill.errors.length) {
+      files.ledger = {
+        path: PATHS.ledger,
+        label: '研判与复盘台账.md',
+        before: lOrig,
+        after: backfill.after,
+        versionBefore: backfill.oldVersion,
+        versionAfter: backfill.newVersion,
+      };
+      summaryBullets.push(`研判与复盘台账追加 ${backfill.heading}。`);
+    }
+  }
+
+  // =========================================================================
   // 10. 台账新增每日 A 股复盘（工作模式四 + 可选原子联动方法论库可信度）
   // =========================================================================
   else if (action === 'ledger.createDailyReview') {
@@ -1011,6 +1641,8 @@ function buildMutationPlan(action, payload, virtualState = null) {
     }
     if (!payload.headline?.trim()) validationErrors.push('请填写当日盘面一句话定性标题。');
     if (!payload.marketFacts?.trim()) validationErrors.push('请填写指数与盘面事实（含数据来源）。');
+    const windows = prepareDailyWindows({ ...payload, date }, ws.ledger.dailyReviews, { workspaceId: PATHS.projectRoot });
+    validationErrors.push(...windows.errors);
 
     if (validationErrors.length === 0) {
       const oldLVer = ws.ledger.meta.version;
@@ -1018,34 +1650,37 @@ function buildMutationPlan(action, payload, virtualState = null) {
       const anchor = `l-daily-${date.replaceAll('-', '')}`;
       const heading = `复盘记录 ${date}（${payload.headline.trim()}）`;
 
-      const anchorChecks = Array.isArray(payload.anchorChecks) ? payload.anchorChecks : [];
-      const anchorTable =
-        anchorChecks.length > 0
-          ? [
-              '| 锚 | 预设 | 当日证据 | 判定 |',
-              '|---|---|---|---|',
-              ...anchorChecks.map(
-                (r) =>
-                  `| ${String(r.anchor || '').replaceAll('|', '｜')} | ${String(r.preset || '').replaceAll('|', '｜')} | ${String(r.evidence || '待核').replaceAll('|', '｜')} | **${String(r.verdict || '未判定')}** |`
-              ),
-            ].join('\n')
-          : '- 无上期预设跟踪锚需核对。';
+      const anchorTable = formatAnchorTable(windows.checks);
 
       const credAdjusts = Array.isArray(payload.credibilityAdjustments)
         ? payload.credibilityAdjustments.filter((x) => x.cardId)
         : [];
 
-      const credSectionLines =
-        credAdjusts.length > 0
-          ? credAdjusts.map((adj) => {
-              const card = ws.methodology.cards.find((c) => c.id === adj.cardId);
-              const oldScore = card?.credibilityScore ?? 0.5;
-              const delta = Number(adj.delta || 0);
-              const newScore = Math.max(0, Math.min(1, Number((oldScore + delta).toFixed(2))));
-              const tag = delta > 0 ? `${oldScore}→${newScore}，+${delta}` : delta < 0 ? `${oldScore}→${newScore}，${delta}` : `${oldScore}维持`;
-              return `- ${adj.cardId}（${tag}）：${(adj.reason || '按框架记录').trim()}`;
-            })
-          : ['- 本日无卡片可信度数值调整（全部高频卡维持现值）。'];
+      // Use the same validated transition in the ledger and card, including repeat entries.
+      const historyByCard = new Map();
+      const scoresByCard = new Map();
+      const transitions = [];
+      const credSectionLines = [];
+      for (const adj of credAdjusts) {
+        const cid = parseTargetId(adj.cardId, 'M');
+        if (!cid) { validationErrors.push('日复盘可信度调整须使用方法论编号。'); continue; }
+        const card = ws.methodology.cards.find(c => c.id === cid);
+        const history = historyByCard.get(cid) || [...(card?.reviewLogs || [])];
+        const { delta, errors } = credibilityValidation(adj, legacyScoreCard(card), cid, history, { daily: true });
+        if (!card && (payload.syncMethodology !== false || delta !== 0)) errors.push(`未找到方法论卡 M:${cid}。`);
+        if (errors.length) { validationErrors.push(...errors); continue; }
+        const oldScore = scoresByCard.get(cid) ?? candidateScore(card?.credibilityScore);
+        const newScore = adjustedScore(oldScore, delta);
+        const tag = oldScore == null ? '未评级' : delta > 0 ? `${oldScore}→${newScore}，+${delta}` : delta < 0 ? `${oldScore}→${newScore}，${delta}` : `${oldScore}维持`;
+        credSectionLines.push(`- ${cid}（${tag}）：${(adj.reason || '按框架记录').trim()}`);
+        if (payload.syncMethodology !== false) {
+          history.push({ evidence_chain_id: String(adj.evidenceChainId || '').trim(), legacy_delta: delta });
+          historyByCard.set(cid, history);
+          scoresByCard.set(cid, newScore);
+          transitions.push({ adj, card, delta, oldScore, newScore });
+        }
+      }
+      if (!credAdjusts.length) credSectionLines.push('- 本日无卡片可信度数值调整（全部高频卡维持现值）。');
 
       const block = [
         '',
@@ -1087,36 +1722,31 @@ function buildMutationPlan(action, payload, virtualState = null) {
         '### 十、评分与下一交易日观察（仅供研究，不构成投资建议）',
         `- **${date.slice(5)}盘面评分：${payload.score ?? '5.0'}/10**。${(payload.scoreReason || '').trim()}`,
         `- **市场状态**：${(payload.marketState || '待标注').trim()}`,
-        `- **次日跟踪锚**：${(payload.nextAnchors || '① 待补充次日关键观察锚').trim()}`,
+        `- **次日跟踪锚**：${(payload.nextAnchors || '① 待补充次日关键观察锚').trim().split(/\r?\n/)[0]}`,
+        ...formatNextDaySopMarkdownLines(payload.nextDaySop || payload.structuredSidecar?.nextDaySop || null),
         '',
         `**缺口登记（更新）**：${(payload.gaps || '无新增数据缺口').trim()}`,
         '',
         `**优化建议（待拍板，不得擅自落库）**：①-⑧维持待拍板，未拍板规则不自动执行。`,
+        formatRules(windows.rules),
       ]
         .filter((x) => x !== null)
         .join('\n');
 
       // 如果有需要同步回写方法论卡片库的条目，原子联动修改方法论库
       let finalMVer = ws.methodology.meta.version;
-      if (credAdjusts.length > 0 && payload.syncMethodology !== false) {
+      if (transitions.length > 0) {
         const oldMVer = ws.methodology.meta.version;
         const newMVer = bumpMinorVersion(oldMVer);
         finalMVer = newMVer;
 
         const mLines = mOrig.split(/\r?\n/);
         // 为避免行号偏移，按卡片在文件中的 endLine 从后往前修改！
-        const sortedAdjusts = [...credAdjusts]
-          .map((adj) => ({ adj, card: ws.methodology.cards.find((c) => c.id === adj.cardId) }))
-          .filter((x) => x.card)
-          .sort((a, b) => b.card.endLine - a.card.endLine);
-
+        transitions.sort((a, b) => b.card.endLine - a.card.endLine);
         const changedIds = [];
-        for (const { adj, card } of sortedAdjusts) {
-          const delta = Number(adj.delta || 0);
-          const oldScore = card.credibilityScore ?? 0.5;
-          const newScore = Math.max(0, Math.min(1, Number((oldScore + delta).toFixed(2))));
-          const retireTag = newScore < 0.3 ? '【待淘汰】' : '';
-          const modeLabel = delta > 0 ? `验证为真（${oldScore}→${newScore}）` : delta < 0 ? `证伪（${oldScore}→${newScore}）` : `维持（${oldScore}）`;
+        for (const { adj, card, delta, oldScore, newScore } of transitions) {
+          const retireTag = card.isArchived ? '【封存】' : card.isHighPaused ? '【高位暂停】' : newScore != null && newScore < 0.3 ? '【待淘汰】' : '';
+          const modeLabel = oldScore == null ? '维持（未评级）' : delta > 0 ? `验证为真（${oldScore}→${newScore}）` : delta < 0 ? `证伪（${oldScore}→${newScore}）` : `维持（${oldScore}）`;
 
           if (delta !== 0) {
             for (let i = card.startLine - 1; i < card.endLine; i++) {
@@ -1126,7 +1756,7 @@ function buildMutationPlan(action, payload, virtualState = null) {
               }
             }
           }
-          mLines.splice(card.endLine, 0, `- 复盘记录 ${date}：${modeLabel}——${(adj.reason || '见台账同日复盘').trim()}`);
+          mLines.splice(card.endLine, 0, `- 复盘记录 ${date}：${modeLabel}——${(adj.reason || '见台账同日复盘').trim()}${reviewTrace(adj, delta)}`);
           changedIds.push(card.id);
         }
 
@@ -1186,15 +1816,15 @@ function buildMutationPlan(action, payload, virtualState = null) {
 
     const curDirSlash = PATHS.currentDir.replace(/\\/g, '/');
     const mNext = mOrig.replace(
-      /^> 配套现行文件：[^\n]+/m,
+      /^> 配套现行文件：[^\r\n]+/m,
       `> 配套现行文件：[行业前沿认知库 ${cVer}](<${curDirSlash}/行业前沿认知库.md>)；[研判与复盘台账 ${lVer}](<${curDirSlash}/研判与复盘台账.md>)。历史记录中的版本、旧库映射和“已核验”字样按当时记录解释，不自动等于本轮重验通过。`
     );
     const cNext = cOrig.replace(
-      /^> 配套现行文件：[^\n]+/m,
+      /^> 配套现行文件：[^\r\n]+/m,
       `> 配套现行文件：[方法论卡片库 ${mVer}](<${curDirSlash}/方法论卡片库.md>)；[研判与复盘台账 ${lVer}](<${curDirSlash}/研判与复盘台账.md>)。文件版本不代表所有事实截至同步日仍然有效。`
     );
     const lNext = lOrig.replace(
-      /^> 关联文件：[^\n]+/m,
+      /^> 关联文件：[^\r\n]+/m,
       `> 关联文件：[方法论卡片库.md](<${curDirSlash}/方法论卡片库.md>) ${mVer}；[行业前沿认知库.md](<${curDirSlash}/行业前沿认知库.md>) ${cVer}（文档同步日期${date}；“卡片XXX”与“认知卡XXX”分别指对应库，局部明确标记的旧库引用除外）。历史正文的版本标记保留当时含义。`
     );
 
@@ -1293,12 +1923,16 @@ function buildMutationPlan(action, payload, virtualState = null) {
       lines.splice(startIdx, card.endLine - startIdx);
       const filtered = lines.filter((l) => !l.includes(`(#cognition-${cid})`));
       let cNext = filtered.join('\n').replace(/\n{3,}/g, '\n\n');
+      const remainingMaxNum = (ws.cognition.cards || [])
+        .filter((c) => c.id !== cid)
+        .reduce((m, c) => Math.max(m, Number(c.num) || 0), 0);
       cNext = updateCognitionHeader(cNext, {
         oldVersion: oldVer,
         newVersion: newVer,
         date,
         summaryLine: `移出认知卡 ${cid}（${reason}）`,
         totalCount: Math.max(0, ws.cognition.stats.totalCount - 1),
+        maxCardNum: remainingMaxNum,
         methodVersion: ws.methodology.meta.version,
         ledgerVersion: ws.ledger.meta.version,
       });
@@ -1308,6 +1942,8 @@ function buildMutationPlan(action, payload, virtualState = null) {
   } else {
     validationErrors.push(`不支持的写库操作：${action}`);
   }
+
+  preservePlanFileLineEndings(files);
 
   const diffs = Object.entries(files).map(([key, f]) => ({
     key,
@@ -1353,15 +1989,256 @@ function extractMutationTargetIds(plan, entries) {
   return [...ids];
 }
 
+function assertRecoveryCleanForWriter(operationLabel, opts = {}) {
+  if (opts && opts._internalRecovery === true) return;
+  const { assertRestoreRecoveryClean } = require('./backup-zip-service.cjs');
+  assertRestoreRecoveryClean(operationLabel);
+}
+
+/**
+ * 共享写入边界四维结构预检强重验（覆盖 HTTP index.cjs 与团子 slime-bot.cjs 所有入口）
+ * - 合法 backup restore 仅通过模块私有 WeakSet（TRUSTED_RESTORE_PLANS）识别放行；
+ * - 外部严禁伪造 restore_* 动作或任何 skip/bypass 标志跳过四维强重验。
+ */
+function enforceFourDimPrecheckOnCommit(plan, opts = {}) {
+  if (TRUSTED_RESTORE_PLANS.has(plan)) return null;
+  const actionStr = String(plan?.action || '').trim();
+  if (/^restore_/i.test(actionStr)) {
+    throw Object.assign(new Error('禁止外部伪造备份恢复通道绕过共享写入校验（FOUR_DIM_PRECHECK_REQUIRED）'), {
+      code: 'FOUR_DIM_PRECHECK_REQUIRED',
+      statusCode: 403,
+    });
+  }
+
+  const gatedFromPlan = Array.isArray(plan?.fourDimGatedEntries) ? plan.fourDimGatedEntries : null;
+  const batchHasManualGated =
+    actionStr === 'batch.commitOperations' &&
+    Array.isArray(plan.operations || opts.operations) &&
+    (plan.operations || opts.operations).some((op) => op && FOUR_DIM_GATED_ACTIONS.has(op.action));
+  const mustVerify =
+    FOUR_DIM_GATED_ACTIONS.has(actionStr) ||
+    Boolean(gatedFromPlan && gatedFromPlan.length > 0) ||
+    plan.fourDimPrecheckRequired === true ||
+    batchHasManualGated ||
+    opts.requireFourDimPrecheck === true;
+  if (!mustVerify) return null;
+
+  const currentWorkspaceRoot = PATHS.projectRoot;
+  const curNorm = normalizeWorkspaceRootPath(currentWorkspaceRoot);
+  if (opts.expectedWorkspaceRoot) {
+    const expNorm = normalizeWorkspaceRootPath(opts.expectedWorkspaceRoot);
+    if (!expNorm || expNorm !== curNorm) {
+      throw Object.assign(new Error('提交目标工作区与当前活动工作区不一致（WORKSPACE_MISMATCH）'), {
+        code: 'WORKSPACE_MISMATCH',
+        statusCode: 409,
+        details: { expectedWorkspaceRoot: expNorm, currentWorkspaceRoot: curNorm },
+      });
+    }
+  }
+
+  const entriesToVerify = gatedFromPlan
+    ? gatedFromPlan
+    : batchHasManualGated
+    ? (plan.operations || opts.operations)
+        .map((op, opIndex) => ({ op, opIndex }))
+        .filter(({ op }) => op && FOUR_DIM_GATED_ACTIONS.has(op.action))
+        .map(({ op, opIndex }, gatedIndex) => ({
+          opIndex,
+          gatedIndex,
+          action: op.action,
+          payload: op.payload || {},
+          opTicket: op.fourDimPrecheckTicket ?? op.precheckTicket ?? null,
+          opResearchPacket: op.researchPacket,
+          opEvidenceVersion: op.evidenceVersion,
+          opEvidencePacketId: op.evidencePacketId,
+          opEvidenceRef: op.evidenceRef,
+          opResearchPacketRef: op.researchPacketRef,
+          opSourceJobId: op.sourceJobId,
+          opAnalysisBrief: op.analysisBrief,
+          opDepthTier: op.depthTier,
+          opToday: op.today,
+          opConfirmKeepDrift: op.confirmKeepDrift,
+        }))
+    : [{ opIndex: 0, gatedIndex: 0, action: actionStr, payload: plan.payload || opts.payload || opts.draft || {} }];
+
+  const lookupByOp = (mapObj, opIndex) => {
+    if (!mapObj || typeof mapObj !== 'object') return undefined;
+    if (Object.prototype.hasOwnProperty.call(mapObj, opIndex)) return mapObj[opIndex];
+    if (Object.prototype.hasOwnProperty.call(mapObj, String(opIndex))) return mapObj[String(opIndex)];
+    return undefined;
+  };
+  const ticketsByOp = opts.precheckTicketsByOpIndex || opts.fourDimPrecheckTicketsByOpIndex || null;
+  const ticketsArr = Array.isArray(opts.precheckTickets)
+    ? opts.precheckTickets
+    : Array.isArray(opts.fourDimPrecheckTickets)
+    ? opts.fourDimPrecheckTickets
+    : null;
+  const isMulti = entriesToVerify.length > 1;
+
+  const receipts = [];
+  for (const entry of entriesToVerify) {
+    const entryPayload = entry.payload || {};
+    const evidence = checkJudgmentChartEvidence(entryPayload);
+    if (evidence.error) {
+      throw Object.assign(new Error(evidence.error), { statusCode: 422, code: 'INVALID_CHART_EVIDENCE' });
+    }
+    const opIdx = Number.isInteger(entry.opIndex) ? entry.opIndex : 0;
+    const gatedIdx = Number.isInteger(entry.gatedIndex) ? entry.gatedIndex : receipts.length;
+    const ticket =
+      lookupByOp(ticketsByOp, opIdx) ??
+      (ticketsArr ? ticketsArr[gatedIdx] : undefined) ??
+      entry.opTicket ??
+      entryPayload.fourDimPrecheckTicket ??
+      entryPayload.precheckTicket ??
+      opts.fourDimPrecheckTicket ??
+      opts.precheckTicket ??
+      plan.fourDimPrecheckTicket ??
+      plan.precheckTicket ??
+      null;
+
+    if (ticket && typeof ticket === 'object' && ticket.workspaceRoot) {
+      const ticketRoot = normalizeWorkspaceRootPath(ticket.workspaceRoot);
+      if (ticketRoot && curNorm && ticketRoot !== curNorm) {
+        throw Object.assign(new Error('预检上下文归属工作区与当前写入工作区不一致（WORKSPACE_MISMATCH）'), {
+          code: 'WORKSPACE_MISMATCH',
+          statusCode: 409,
+          opIndex: opIdx,
+          details: { ticketWorkspaceRoot: ticketRoot, expectedWorkspaceRoot: curNorm, opIndex: opIdx },
+        });
+      }
+    }
+
+    const perOpPacket = lookupByOp(opts.researchPacketsByOpIndex, opIdx) ?? entry.opResearchPacket ?? entryPayload.researchPacket;
+    const researchPacket = isMulti
+      ? (perOpPacket ?? opts.researchPacket ?? plan.researchPacket ?? null)
+      : (opts.researchPacket ?? perOpPacket ?? plan.researchPacket ?? null);
+    const perOpVer = lookupByOp(opts.evidenceVersionsByOpIndex, opIdx) ?? entry.opEvidenceVersion ?? entryPayload.evidenceVersion;
+    const evidenceVersion = isMulti ? (perOpVer ?? opts.evidenceVersion ?? null) : (opts.evidenceVersion ?? perOpVer ?? null);
+    const evidencePacketId = isMulti
+      ? (entry.opEvidencePacketId ?? entryPayload.evidencePacketId ?? opts.evidencePacketId ?? null)
+      : (opts.evidencePacketId ?? entry.opEvidencePacketId ?? entryPayload.evidencePacketId ?? null);
+    const researchPacketRef = isMulti
+      ? (entry.opResearchPacketRef ?? entryPayload.researchPacketRef ?? opts.researchPacketRef ?? null)
+      : (opts.researchPacketRef ?? entry.opResearchPacketRef ?? entryPayload.researchPacketRef ?? null);
+    const evidenceRef = isMulti
+      ? (entry.opEvidenceRef ?? entryPayload.evidenceRef ?? opts.evidenceRef ?? null)
+      : (opts.evidenceRef ?? entry.opEvidenceRef ?? entryPayload.evidenceRef ?? null);
+    const sourceJobId = isMulti
+      ? (entry.opSourceJobId ?? entryPayload.sourceJobId ?? opts.sourceJobId ?? null)
+      : (opts.sourceJobId ?? entry.opSourceJobId ?? entryPayload.sourceJobId ?? null);
+
+    const resolvedEv = resolveJudgmentEvidencePacket(researchPacket, {
+      evidencePacketId,
+      evidenceRef,
+      researchPacketRef,
+      sourceJobId,
+      workspaceRoot: curNorm,
+      evidenceVersion,
+    });
+    if (resolvedEv.workspaceMismatch) {
+      throw Object.assign(new Error(resolvedEv.error || '证据数据包引用跨工作区冲突（WORKSPACE_MISMATCH）'), {
+        code: 'WORKSPACE_MISMATCH',
+        statusCode: 409,
+        opIndex: opIdx,
+        details: { ...(resolvedEv.details || {}), opIndex: opIdx },
+      });
+    }
+    if (resolvedEv.refConflict) {
+      throw Object.assign(new Error(resolvedEv.error || '证据引用与内联数据包冲突（EVIDENCE_REF_MISMATCH）'), {
+        code: resolvedEv.errorCode || 'EVIDENCE_REF_MISMATCH',
+        statusCode: 409,
+        opIndex: opIdx,
+        details: { ...(resolvedEv.details || {}), opIndex: opIdx },
+      });
+    }
+
+    const liveAudit = validateJudgmentStructure(entryPayload, {
+      getKbCardDetail: require('./knowledge-store.cjs').getWorkspaceCardDetail,
+      depthTier: isMulti ? (entry.opDepthTier || entryPayload.depthTier || opts.depthTier) : (opts.depthTier || entry.opDepthTier || entryPayload.depthTier),
+      analysisBrief: isMulti ? (entry.opAnalysisBrief ?? entryPayload.analysisBrief ?? opts.analysisBrief ?? null) : (opts.analysisBrief ?? entry.opAnalysisBrief ?? entryPayload.analysisBrief ?? null),
+      researchPacket: resolvedEv.packet,
+      evidencePacketId: resolvedEv.evidencePacketId,
+      evidenceRef,
+      researchPacketRef,
+      sourceJobId: resolvedEv.sourceJobId || sourceJobId,
+      evidenceVersion,
+      evidenceWorkspaceRoot: curNorm,
+      confirmKeepDrift: Boolean(opts.confirmKeepDrift === true || entry.opConfirmKeepDrift === true || entryPayload.confirmKeepDrift === true || plan.confirmKeepDrift === true),
+      edition: opts.edition,
+      today: isMulti ? (entry.opToday || entryPayload.today || opts.today) : (opts.today || entry.opToday || entryPayload.today),
+      marketContext: opts.marketContext || entryPayload.marketContext,
+      etfContext: opts.etfContext || entryPayload.etfContext,
+      reviewDate: opts.reviewDate || entryPayload.reviewDate,
+      isEtfTarget: opts.isEtfTarget ?? entryPayload.isEtfTarget,
+    });
+
+    if (!liveAudit.ok) {
+      const failedChecks = liveAudit.checks.filter((c) => !c.passed && c.severity === 'blocking');
+      throw Object.assign(
+        new Error(`落盘核验未通过（${failedChecks.map((c) => `${c.name}: ${c.message}`).join('；')}）`),
+        {
+          code: liveAudit.reconcile?.evidenceErrorCode || 'FOUR_DIM_PRECHECK_REQUIRED',
+          statusCode: 422,
+          opIndex: opIdx,
+          details: {
+            blockingCount: liveAudit.blockingCount,
+            reconcileDriftCount: liveAudit.reconcile?.driftCount || 0,
+            failedChecks: failedChecks.map((c) => ({ id: c.id, dimension: c.dimension, name: c.name, message: c.message })),
+            opIndex: opIdx,
+          },
+        }
+      );
+    }
+
+    receipts.push({
+      opIndex: opIdx,
+      action: entry.action,
+      ruleVersion: liveAudit.ruleVersion,
+      draftHash: liveAudit.draftHash,
+      evidenceVersion: resolvedEv.evidenceVersion,
+      workspaceRoot: curNorm,
+      verifiedAt: liveAudit.checkedAt,
+    });
+  }
+
+  return receipts;
+}
+
 /**
  * 执行写盘前原子备份，然后安全落盘（统一在业务写入边界落审计日志）
  */
 function commitMutationPlan(plan, opts = {}) {
+  return writerTransaction.exclusive(() => commitMutationLocked(plan, opts));
+}
+
+function commitMutationLocked(plan, opts) {
+  assertRecoveryCleanForWriter('writer.commitMutationPlan', opts);
   if (!plan.ok) {
     throw new Error(`校验未通过：${plan.validationErrors.join('；')}`);
   }
-  const entries = Object.entries(plan.files || {});
-  if (entries.length === 0) {
+  if(PATHS.kbMode==='v2') require('./kb/kb-writer.cjs').assertRelationTargets(plan);
+  const fourDimReceipts = enforceFourDimPrecheckOnCommit(plan, opts);
+  const anchorService = require('./observation-anchor-service.cjs');
+  const binding = anchorPlanBindings.get(plan);
+  let approval = null;
+  if (binding || plan.anchorApprovalRequired || anchorService.identifiesAnchorApproval(plan.action, plan) ||
+    anchorService.identifiesAnchorApproval(plan.action, plan.payload)) {
+    if (!binding || binding.fingerprint !== anchorPlanFingerprint(plan)) {
+      throw Object.assign(new Error('观察锚审批缺少可信写入计划。'), { statusCode: 409 });
+    }
+    approval = anchorService.validateAnchorApproval(plan.action, binding.payload);
+    const expectedRoot = opts.expectedWorkspaceRoot;
+    const approvedRoot = approval.context.workspaceRoot;
+    if (typeof expectedRoot !== 'string' || !expectedRoot ||
+      path.relative(path.resolve(expectedRoot), approvedRoot) !== '') {
+      throw Object.assign(new Error('观察锚审批提交的工作区与预览不一致。'), { statusCode: 409 });
+    }
+    const hashes = planBaseHashes(plan);
+    anchorService.assertApprovalHashes(approval.record.previewBaseHashes, hashes);
+    anchorService.assertApprovalHashes(opts.expectedBaseHashes, hashes);
+  }
+  if (!Object.keys(plan.files || {}).length || (!TRUSTED_RESTORE_PLANS.has(plan) &&
+      !Object.values(plan.files).some(f => f.deleteAfter || f.existedBefore === false || f.before !== f.after))) {
     return { committed: false, message: '无文件变更', backupId: null, auditRecorded: false, auditError: null };
   }
 
@@ -1379,18 +2256,53 @@ function commitMutationPlan(plan, opts = {}) {
   const randHex = crypto.randomBytes(2).toString('hex');
   const backupId = `${stamp}_${randHex}_${plan.action.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
   const backupPath = path.join(PATHS.backupsDir, backupId);
+  const finalPlan = { ...plan, operationId: backupId, files: { ...plan.files } };
+  // Capture the exact bytes that will reach disk, including mixed or CRLF line endings.
+  if (!TRUSTED_RESTORE_PLANS.has(plan)) {
+    for (const f of Object.values(finalPlan.files)) {
+      if (!f || f.preserveBytes || f.deleteAfter === true || f.anchorInternal || f.existedBefore === false) continue;
+      if (typeof f.after !== 'string') continue;
+      const sourceForEol =
+        typeof f.before === 'string' && f.before.length > 0
+          ? f.before
+          : fs.existsSync(f.path)
+          ? fs.readFileSync(f.path, 'utf8')
+          : '';
+      if (sourceForEol) {
+        f.after = normalizeLineEndings(f.after, detectLineEnding(sourceForEol));
+      }
+    }
+  }
+
+  if (plan.kbMode === 'v2' || PATHS.kbMode === 'v2') {
+    if (!TRUSTED_RESTORE_PLANS.has(plan)) {
+      for (const file of Object.values(finalPlan.files)) {
+        if (file.existedBefore === false && !file.deleteAfter &&
+            /^cards[\\/](?:methodology|cognition)[\\/][MC]-\d+\.md$/i.test(path.relative(PATHS.kbDir,file.path))) {
+          file.after = require('./kb/kb-edits.cjs').patchScalars(file.after,{ approved_at:now.toISOString() });
+        }
+      }
+    }
+    require('./kb/kb-identities.cjs').addWaterEntry(finalPlan, PATHS.kbDir);
+    try { require('./kb/kb-versions.cjs').appendRevisionPlan(finalPlan, PATHS.kbDir, now.toISOString()); }
+    catch (error) { throw Object.assign(error, { statusCode: 409, code: 'CONFLICT_MODIFIED' }); }
+  }
+  if (TRUSTED_RESTORE_PLANS.has(plan)) plan.files = finalPlan.files;
+  const entries = Object.entries(finalPlan.files);
+  const anchorCommit = approval ? anchorService.prepareAnchorCommit(approval, backupId) : null;
+  if (anchorCommit) entries.push(...Object.entries(anchorCommit.files));
 
   // 乐观锁冲突检查：避免双标签页或自动化写盘并发覆盖（Lost Update）
-  if (!opts.skipConflictCheck) {
+  if (approval || !opts.skipConflictCheck) {
     for (const [, f] of entries) {
       if (f.existedBefore === false && fs.existsSync(f.path)) {
         const conflictErr = new Error(`写入冲突：新建文件「${f.label}」在预览后已存在，请刷新后重新预览确认。`);
         conflictErr.statusCode = 409;
         throw conflictErr;
       }
-      if (f.existedBefore !== false && typeof f.before === 'string' && fs.existsSync(f.path)) {
-        const diskNow = fs.readFileSync(f.path, 'utf8');
-        if (sha256(diskNow) !== sha256(f.before)) {
+      if (f.existedBefore !== false && typeof f.before === 'string') {
+        const diskNow = fs.existsSync(f.path) ? fs.readFileSync(f.path, 'utf8') : null;
+        if (diskNow === null || sha256(diskNow) !== sha256(f.before)) {
           const conflictErr = new Error(`写入冲突：文件「${f.label}」在预览后已被其他操作修改，请刷新后重新预览确认。`);
           conflictErr.statusCode = 409;
           throw conflictErr;
@@ -1401,16 +2313,24 @@ function commitMutationPlan(plan, opts = {}) {
 
   fs.mkdirSync(backupPath, { recursive: true });
 
+  const hasKb = PATHS.kbMode === 'v2' && fs.existsSync(path.join(PATHS.kbDir, 'kb.manifest.yaml'));
   const manifest = {
-    backupId,
+    backupId, operationId: backupId, workspaceRoot: PATHS.projectRoot, workspaceHash: getWorkspaceHashReadOnly(),
+    commitState: { source: 'ready', index: hasKb ? 'pending' : 'skipped',
+      mirror: hasKb && !TRUSTED_RESTORE_PLANS.has(plan) ? 'pending' : 'skipped', audit: opts.skipAudit ? 'skipped' : 'pending' },
+    auditPayload: { category: opts.category || (String(plan.action).startsWith('restore_') ? 'backup_restore' : 'library_mutation'),
+      action: plan.action, summary: plan.summaryBullets?.join('；') || plan.action, backupId,
+      targetIds: opts.targetIds?.length ? opts.targetIds : extractMutationTargetIds(plan, entries), actor: opts.actor || 'local_user' },
     createdAt: now.toISOString(),
     action: plan.action,
     kbMode: plan.kbMode || PATHS.kbMode || 'v1',
     summary: plan.summaryBullets || [],
+    ...(fourDimReceipts ? { fourDimPrecheck: fourDimReceipts } : {}),
     files: [],
   };
 
   for (const [key, f] of entries) {
+    if (f.anchorInternal) continue;
     // 1. 写入原件备份（兼容 v1 扁平文件名与 v2 子路径单卡安全扁平化文件名）
     const backupFileName =
       f.backupFileName ||
@@ -1419,7 +2339,7 @@ function commitMutationPlan(plan, opts = {}) {
         : f.label);
     const bakFile = path.join(backupPath, backupFileName);
     if (f.existedBefore !== false) {
-      fs.writeFileSync(bakFile, f.before, 'utf8');
+      fs.writeFileSync(bakFile, f.before, {encoding:'utf8',flush:true});
     }
     manifest.files.push({
       key,
@@ -1435,76 +2355,67 @@ function commitMutationPlan(plan, opts = {}) {
       versionAfter: f.versionAfter,
     });
   }
-  fs.writeFileSync(path.join(backupPath, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+  const manifestPath = path.join(backupPath, 'manifest.json');
 
-  // 2. 原子写回三库（先写唯一随机 .tmp 再 rename 覆盖，遇 Windows 文件占用短退避重试，中途失败立即回滚）
-  const renameWithRetry = (src, dest) => {
-    let lastErr = null;
-    for (let i = 0; i < 4; i++) {
-      try {
-        fs.renameSync(src, dest);
-        return;
-      } catch (e) {
-        lastErr = e;
-        if (e && (e.code === 'EPERM' || e.code === 'EBUSY') && i < 3) {
-          const until = Date.now() + 20 * (i + 1);
-          while (Date.now() < until) { /* wait */ }
-          continue;
-        }
-        break;
-      }
+  // 2. 原子写回三库与旁挂 Sidecar（先写唯一随机 .tmp 再 rename 覆盖，遇 Windows 文件占用短退避重试，中途失败立即回滚）
+  const writeStaged = atomicWriteTextStaged;
+  const sidecarWrites = [
+    ...(Array.isArray(plan.sidecarWrites) ? plan.sidecarWrites : []),
+    ...(opts?.structuredSidecar && typeof opts.structuredSidecar === 'object' && !Array.isArray(opts.structuredSidecar)
+      ? [
+          {
+            tradeDate: String(opts.structuredSidecar.tradeDate || plan.date || todayISO()).trim(),
+            sidecar: opts.structuredSidecar,
+            packetsDir: opts.packetsDir || null,
+          },
+        ]
+      : []),
+  ];
+  const writtenSidecars = sidecarWrites.map(scReq => {
+    const sc = prepareDailyReviewSidecar(scReq.tradeDate, scReq.sidecar, {
+      packetsDir: scReq.packetsDir || opts?.packetsDir || null,
+      workspaceId: opts?.workspaceId || PATHS.projectRoot,
+    });
+    const existedBefore = fs.existsSync(sc.path);
+    const before = existedBefore ? fs.readFileSync(sc.path, 'utf8') : null;
+    if (existedBefore) {
+      const dir = path.join(backupPath,'sidecars');
+      fs.mkdirSync(dir,{recursive:true});
+      fs.writeFileSync(path.join(dir,sc.tradeDate + '_review_structured.json'),before,{flush:true});
     }
-    throw lastErr;
-  };
-  const written = [];
+    return { ...sc,existedBefore,before,after:sc.serialized };
+  });
+  const sources = [...entries.map(([,f]) => f),...writtenSidecars];
+  const tx = writerTransaction.prepare(backupId,sources);
   try {
-    for (const [, f] of entries) {
-      if (f.deleteAfter === true) {
-        if (fs.existsSync(f.path)) {
-          fs.unlinkSync(f.path);
-        }
-        written.push(f);
-      } else {
-        fs.mkdirSync(path.dirname(f.path), { recursive: true });
-        const tmpPath = `${f.path}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-        fs.writeFileSync(tmpPath, f.after, 'utf8');
-        renameWithRetry(tmpPath, f.path);
-        written.push(f);
-      }
+    for (const f of sources) {
+      if (f.deleteAfter) {
+        if (fs.existsSync(f.path)) fs.unlinkSync(f.path);
+      } else writeStaged(f.path, f.after);
     }
-  } catch (err) {
-    for (let i = written.length - 1; i >= 0; i--) {
-      const f = written[i];
-      try {
-        if (f.existedBefore === false) {
-          if (fs.existsSync(f.path)) fs.unlinkSync(f.path);
-        } else {
-          fs.mkdirSync(path.dirname(f.path), { recursive: true });
-          const tmpPath = `${f.path}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.rollback.tmp`;
-          fs.writeFileSync(tmpPath, f.before, 'utf8');
-          renameWithRetry(tmpPath, f.path);
-        }
-      } catch {
-        // best effort rollback
-      }
+    if (writtenSidecars.length > 0) {
+      manifest.sidecars = writtenSidecars.map((s) => ({
+        tradeDate: s.tradeDate,
+        fileName: `${s.tradeDate}_review_structured.json`,
+        targetPath: s.path,
+        schemaVersion: s.schemaVersion,
+        bytes: s.bytes,
+        existedBefore: s.existedBefore,
+      }));
     }
-    throw err;
+    if (anchorCommit) manifest.anchorReceipt = anchorCommit.receipt;
+    writeStaged(manifestPath, JSON.stringify(manifest, null, 2));
+    writerTransaction.finish(tx);
+  } catch (error) {
+    try { writerTransaction.resolveJournal(); }
+    catch (recovery) {
+      throw Object.assign(new Error('写入失败，自动恢复未完成。' + recovery.message),
+        {statusCode:503,code:'WORKSPACE_RECOVERY_REQUIRED',cause:error});
+    }
+    throw error;
   }
 
-  // 2b. KB v2 写后自动 15ms 增量同步 SQLite 并按需刷新活视图成员表
-  let kbSync = null;
-  let kbSyncError = null;
-  const touchesKb =
-    plan.kbMode === 'v2' ||
-    PATHS.kbMode === 'v2' ||
-    entries.some(([, f]) => isPathInsideDir(PATHS.kbDir, f.path));
-  if (touchesKb && fs.existsSync(path.join(PATHS.kbDir, 'kb.manifest.yaml'))) {
-    try {
-      kbSync = syncKbToSqlite(PATHS.kbDir, { forceRebuild: false, refreshTopics: true });
-    } catch (syncErr) {
-      kbSyncError = syncErr?.message || String(syncErr);
-    }
-  }
+  const projections = runMutationProjections(manifest, manifestPath, false);
 
   // 自动滚动清理超出配额的历史快照（保留最近 50 份，避免长期挂机磁盘膨胀）
   try {
@@ -1515,6 +2426,8 @@ function commitMutationPlan(plan, opts = {}) {
     if (allDirs.length > 50) {
       for (const oldDir of allDirs.slice(0, allDirs.length - 50)) {
         try {
+          const record = JSON.parse(fs.readFileSync(path.join(PATHS.backupsDir, oldDir, 'manifest.json'), 'utf8'));
+          if (Object.values(record.commitState || {}).includes('pending')) continue;
           fs.rmSync(path.join(PATHS.backupsDir, oldDir), { recursive: true, force: true });
         } catch {
           // non-fatal
@@ -1525,45 +2438,89 @@ function commitMutationPlan(plan, opts = {}) {
     // non-fatal
   }
 
-  // 3. 共享写入边界审计落档（绝不因审计异常抛出 500 掩盖已落盘事实，显式返回状态）
-  let auditRecorded = false;
-  let auditError = null;
-  if (!opts.skipAudit) {
-    const category =
-      opts.category || (String(plan.action || '').startsWith('restore_') ? 'backup_restore' : 'library_mutation');
-    const summaryText =
-      (Array.isArray(plan.summaryBullets) && plan.summaryBullets.length > 0
-        ? plan.summaryBullets.join('；')
-        : `写入三库变更 (${plan.action})`) || '';
-    const targetIds = Array.isArray(opts.targetIds) && opts.targetIds.length > 0
-      ? opts.targetIds
-      : extractMutationTargetIds(plan, entries);
-    const aud = safeAppendAuditLog({
-      category,
-      action: String(plan.action || 'mutate.commit'),
-      summary: summaryText,
-      targetIds,
-      backupId,
-      actor: opts.actor || 'local_user',
-    });
-    auditRecorded = aud.ok;
-    auditError = aud.error;
-  }
+  // 2c. 显式失效版本化 WorkspaceSnapshot 缓存并推送 workspace_epoch 事件
+  const touchedKinds = [...new Set(entries.map(([k]) => String(k || '').split('_')[0]).filter(Boolean))];
+  const nextEpoch = invalidateWorkspaceCache(String(plan.action || 'commit'), touchedKinds);
 
   return {
     committed: true,
     backupId,
+    workspaceEpoch: nextEpoch,
     manifest,
-    auditRecorded,
-    ...(kbSync ? { kbSync } : {}),
-    ...(kbSyncError ? { kbSyncError } : {}),
-    ...(auditError ? { auditError } : {}),
+    ...(fourDimReceipts ? { fourDimPrecheck: fourDimReceipts } : {}),
+    ...(anchorCommit ? { anchorReceipt: anchorCommit.receipt } : {}),
+    ...(writtenSidecars.length > 0
+      ? {
+          sidecars: writtenSidecars.map(({ beforeContent, ...rest }) => rest),
+          sidecarPath: writtenSidecars[0].path,
+        }
+      : {}),
+    ...projections,
   };
 }
 
-/**
- * 列出所有历史快照备份
- */
+function runMutationProjections(manifest, file, retry) {
+  const state = manifest.commitState;
+  const result = { operationId: manifest.operationId, commitState: state };
+  if (state.index === 'pending') {
+    try {
+      const sync = syncPrimaryKnowledgeIndex(PATHS.kbDir, { forceRebuild: retry, refreshTopics: true });
+      result.kbSync = sync;
+      if (!sync.ok || sync.sqliteAvailable === false) throw new Error('索引尚未就绪。');
+      state.index = 'ready';
+    } catch (error) { result.kbSyncError = error.message; }
+  }
+  if (state.mirror === 'pending' && state.index === 'ready') {
+    try {
+      const deletedRelPaths = manifest.files.filter(f => f.deleteAfter && f.relToProject.startsWith('kb/'))
+        .map(f => f.relToProject.slice(3)).filter(rel => !fs.existsSync(path.join(PATHS.kbDir, rel)));
+      const sync = require('./kb/kb-ssot-guard.cjs').syncPrimaryKbToMirror({
+        primaryDir: PATHS.kbDir, rebuildMirrorSqlite: true, forceRebuild: retry, deletedRelPaths,
+      });
+      result.ssotSync = sync;
+      if (sync.ok && sync.skipped) state.mirror = 'skipped';
+      else if (sync.ok && sync.inSync === true) state.mirror = 'ready';
+    } catch (error) { result.ssotSync = { ok: false, error: error.message }; }
+  }
+  if (state.audit === 'pending') {
+    try {
+      const audit = require('./audit-trail.cjs');
+      if (retry && audit.queryAuditTrail({ q: manifest.operationId, all: true }).items?.some(e => e.backupId === manifest.operationId)) {
+        state.audit = 'ready';
+      } else {
+        const aud = safeAppendAuditLog(manifest.auditPayload);
+        if (aud.ok) state.audit = 'ready';
+        else result.auditError = aud.error;
+      }
+    } catch (error) { result.auditError = error.message; }
+  }
+  result.auditRecorded = state.audit === 'ready';
+  // The first manifest already persists all pending work. Never turn a committed edit into an HTTP error.
+  try { atomicWriteTextStaged(file, JSON.stringify(manifest, null, 2)); }
+  catch (error) { result.checkpointError = error.message; }
+  return result;
+}
+
+function retryMutationProjections(operationId) {
+  return writerTransaction.exclusive(() => retryMutationLocked(operationId));
+}
+
+function retryMutationLocked(operationId) {
+  assertRecoveryCleanForWriter('writer.retryMutationProjections');
+  if (!/^\d{8}-\d{9}_[a-f0-9]{4}_[a-zA-Z0-9_-]+$/.test(operationId || '')) {
+    throw Object.assign(new Error('无效提交编号。'), { statusCode: 400 });
+  }
+  const file = path.join(PATHS.backupsDir, operationId, 'manifest.json');
+  if (!fs.existsSync(file)) throw Object.assign(new Error('未找到原始提交。'), { statusCode: 404 });
+  const manifest = JSON.parse(fs.readFileSync(file,'utf8'));
+  if (manifest.operationId !== operationId || manifest.workspaceHash !== getWorkspaceHashReadOnly() ||
+      path.relative(PATHS.projectRoot, manifest.workspaceRoot) !== '' || manifest.commitState?.source !== 'ready') {
+    throw Object.assign(new Error('提交与当前工作区不匹配。'), { statusCode: 409 });
+  }
+  const result = runMutationProjections(manifest, file, true);
+  return { ok: true, ...result, workspaceEpoch: invalidateWorkspaceCache('projection_retry') };
+}
+
 function listBackups() {
   if (!fs.existsSync(PATHS.backupsDir)) return [];
   return fs
@@ -1585,12 +2542,22 @@ function listBackups() {
  * 一键回滚指定快照备份（兼容三库 Markdown 与 ZIP 还原前状态快照，失败自动回滚）
  */
 function restoreBackup(backupId, opts = {}) {
+  assertRecoveryCleanForWriter('writer.restoreBackup', opts);
   if (!backupId || /[\\/]/.test(backupId)) throw new Error('非法的备份 ID');
   const backupPath = path.join(PATHS.backupsDir, backupId);
   const mPath = path.join(backupPath, 'manifest.json');
   if (!fs.existsSync(mPath)) throw new Error(`未找到备份：${backupId}`);
 
   const manifest = JSON.parse(fs.readFileSync(mPath, 'utf8'));
+  if (manifest.workspaceRoot && path.relative(PATHS.projectRoot, manifest.workspaceRoot) !== '') {
+    throw Object.assign(new Error('该还原快照属于其他工作区。'), { statusCode: 409 });
+  }
+  if (manifest.workspaceHash && manifest.workspaceHash !== getWorkspaceHashReadOnly()) {
+    throw Object.assign(new Error('该还原快照的工作区归属与当前工作区不一致。'), { statusCode: 409 });
+  }
+  if (manifest.anchorReceipt && path.relative(PATHS.projectRoot, manifest.anchorReceipt.workspaceRoot) !== '') {
+    throw Object.assign(new Error('该观察锚备份属于其他工作区。'), { statusCode: 409 });
+  }
   const safeCurrentRoot = path.resolve(PATHS.currentDir);
   const safeKbRoot = path.resolve(PATHS.kbDir);
   const safeStateRoot = path.resolve(PATHS.stateDir);
@@ -1627,6 +2594,7 @@ function restoreBackup(backupId, opts = {}) {
     if (!bakFileName || /[\\/]/.test(bakFileName)) continue;
 
     const relNorm = String(item.relToProject || label || '').replace(/\\/g, '/');
+    if (relNorm === 'kb/meta/identities.json' || relNorm === 'kb/events/versions.jsonl' || relNorm === 'kb/events/records.jsonl') continue;
     const isKbFile =
       relNorm.startsWith('kb/') || (item.targetPath && isPathInsideDir(safeKbRoot, item.targetPath));
 
@@ -1716,34 +2684,197 @@ function restoreBackup(backupId, opts = {}) {
     });
   }
 
+  // 若快照包含工作空间证据快照与图片 Blob 记录（如多卷备份 pre-zip-restore-*），一并准备可回滚的证据恢复队列
+  const evidenceSnapDir = path.join(backupPath, 'evidence_snapshots');
+  const evidenceRestores = [];
+  const hasEvidenceRecords =
+    manifest.managesEvidence === true ||
+    (Array.isArray(manifest.evidenceFiles) && manifest.evidenceFiles.length > 0) ||
+    fs.existsSync(evidenceSnapDir);
+
+  if (hasEvidenceRecords) {
+    const targetEvidenceRoot = path.resolve(getEvidenceRootDirReadOnly());
+    const plannedEvRelPaths = new Set();
+
+    for (const ev of manifest.evidenceFiles || []) {
+      const relPath = String(ev?.relPath || '').replace(/\\/g, '/');
+      if (!isValidEvidenceRelativePath(relPath)) continue;
+      const targetPath = path.resolve(targetEvidenceRoot, ...relPath.split('/'));
+      if (!isPathInsideDir(targetEvidenceRoot, targetPath)) continue;
+      plannedEvRelPaths.add(relPath);
+      const existedNow = fs.existsSync(targetPath);
+
+      if (ev.existedBefore === false) {
+        evidenceRestores.push({
+          relPath,
+          src: null,
+          targetPath,
+          shouldDelete: true,
+          existed: existedNow,
+          prevBuf: existedNow ? fs.readFileSync(targetPath) : null,
+        });
+        continue;
+      }
+      const src = path.resolve(evidenceSnapDir, ...relPath.split('/'));
+      if (!isPathInsideDir(evidenceSnapDir, src) || !fs.existsSync(src)) continue;
+      evidenceRestores.push({
+        relPath,
+        src,
+        targetPath,
+        shouldDelete: false,
+        existed: existedNow,
+        prevBuf: existedNow ? fs.readFileSync(targetPath) : null,
+      });
+    }
+
+    // 清理快照留存之后在当前工作空间新写入的孤儿证据文件，确保完整回到快照时点态
+    if (manifest.managesEvidence === true || Array.isArray(manifest.evidenceFiles)) {
+      for (const liveEv of listWorkspaceEvidenceFilesReadOnly()) {
+        if (plannedEvRelPaths.has(liveEv.relPath)) continue;
+        const targetPath = path.resolve(liveEv.fullPath);
+        if (!isPathInsideDir(targetEvidenceRoot, targetPath)) continue;
+        evidenceRestores.push({
+          relPath: liveEv.relPath,
+          src: null,
+          targetPath,
+          shouldDelete: true,
+          existed: true,
+          prevBuf: fs.readFileSync(targetPath),
+        });
+      }
+    }
+  }
+
+  // 准备旁挂结构化 Sidecar 的可回滚恢复队列，并在还原前同步快照进反向撤销备份（B2），确保“撤销回滚”绝不丢失 Sidecar
+  const sidecarBakDir = path.join(backupPath, 'sidecars');
+  const sidecarRestores = [];
+  for (const sc of manifest.sidecars || []) {
+    const safeDate = String(sc?.tradeDate || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(safeDate)) continue;
+    const defaultPath = resolveDailyReviewSidecarPath(safeDate, { workspaceId: PATHS.projectRoot });
+    const targetPath =
+      sc.targetPath && isPathInsideDir(safeStateRoot, sc.targetPath)
+        ? path.resolve(sc.targetPath)
+        : defaultPath;
+    if (!targetPath) continue;
+    const shouldDelete = sc.existedBefore === false;
+    const bakSrc = path.join(sidecarBakDir, `${safeDate}_review_structured.json`);
+    if (!shouldDelete && !fs.existsSync(bakSrc)) continue;
+    const existedNow = fs.existsSync(targetPath);
+    const prevContent = existedNow ? fs.readFileSync(targetPath, 'utf8') : null;
+    sidecarRestores.push({
+      tradeDate: safeDate,
+      fileName: `${safeDate}_review_structured.json`,
+      targetPath,
+      bakSrc: shouldDelete ? null : bakSrc,
+      shouldDelete,
+      existedNow,
+      prevContent,
+      schemaVersion: sc.schemaVersion || DAILY_REVIEW_SIDECAR_SCHEMA_VERSION,
+    });
+  }
+
   const mdLabels = Object.values(files).map((f) => f.label);
   const stLabels = stateRestores.map((s) => s.label);
-  if (mdLabels.length === 0 && stLabels.length === 0) {
+  const evLabels = evidenceRestores.map((e) => e.relPath);
+  const scLabels = sidecarRestores.map((s) => s.fileName);
+  if (mdLabels.length === 0 && stLabels.length === 0 && evLabels.length === 0 && scLabels.length === 0) {
     throw new Error(`快照 ${backupId} 不包含可恢复的档案文件`);
   }
 
   let mdRes = { committed: false, backupId: null, manifest: null, auditRecorded: false, auditError: null };
+  let restorePlan = null;
   if (mdLabels.length > 0) {
-    const restorePlan = {
+    restorePlan = {
       ok: true,
       kbMode: touchesKb ? 'v2' : undefined,
       action: `restore_${backupId.slice(0, 20)}`,
       date: todayISO(),
       validationErrors: [],
       summaryBullets: [
-        `从快照 ${backupId} 恢复 ${mdLabels.join('、')}${stLabels.length ? ` 及 ${stLabels.length} 份研究状态` : ''}`,
+        `从快照 ${backupId} 恢复 ${mdLabels.join('、')}${stLabels.length ? ` 及 ${stLabels.length} 份研究状态` : ''}${evLabels.length ? ` 与 ${evLabels.length} 份证据快照/图片` : ''}${scLabels.length ? ` 与 ${scLabels.length} 份结构化 Sidecar` : ''}`,
       ],
-      files,
+      files: {
+        ...files,
+        ...require('./observation-anchor-service.cjs').prepareAnchorRestore(backupId, manifest.anchorReceipt),
+      },
     };
+    TRUSTED_RESTORE_PLANS.add(restorePlan);
     mdRes = commitMutationPlan(restorePlan, {
       category: 'backup_restore',
       actor: opts.actor || 'local_user',
-      targetIds: [backupId, ...mdLabels, ...stLabels],
+      targetIds: [backupId, ...mdLabels, ...stLabels, ...evLabels, ...scLabels],
     });
+  } else if (scLabels.length > 0) {
+    const now = new Date();
+    const stamp = now.toISOString().replace(/[:.]/g, '-');
+    const undoBackupId = `${stamp}_restore_${backupId.slice(0, 20)}`;
+    const undoBackupPath = path.join(PATHS.backupsDir, undoBackupId);
+    fs.mkdirSync(undoBackupPath, { recursive: true });
+    const undoManifest = {
+      backupId: undoBackupId,
+      createdAt: now.toISOString(),
+      action: `restore_${backupId.slice(0, 20)}`,
+      kbMode: PATHS.kbMode || 'v1',
+      summary: [`从快照 ${backupId} 恢复 ${scLabels.length} 份结构化 Sidecar`],
+      files: [],
+    };
+    atomicWriteTextStaged(path.join(undoBackupPath, 'manifest.json'), JSON.stringify(undoManifest, null, 2));
+    mdRes = {
+      committed: true,
+      backupId: undoBackupId,
+      manifest: undoManifest,
+      auditRecorded: false,
+      auditError: null,
+    };
   }
 
-  // 恢复关联状态文件（如发生异常立即回滚状态文件及刚写入的三库 Markdown）
+  // 在删除或覆盖当前磁盘上的 Sidecar 之前，先把还原前现有的 Sidecar 快照进本次反向撤销备份（B2）
+  if (mdRes.backupId && sidecarRestores.length > 0) {
+    const undoBackupPath = path.join(PATHS.backupsDir, mdRes.backupId);
+    const undoManifestPath = path.join(undoBackupPath, 'manifest.json');
+    const undoSidecarsDir = path.join(undoBackupPath, 'sidecars');
+    const undoSidecarEntries = [];
+    for (const sr of sidecarRestores) {
+      let parsedSchema = sr.schemaVersion;
+      if (sr.existedNow && sr.prevContent != null) {
+        fs.mkdirSync(undoSidecarsDir, { recursive: true });
+        fs.writeFileSync(path.join(undoSidecarsDir, sr.fileName), sr.prevContent, 'utf8');
+        try {
+          const parsedPrev = JSON.parse(sr.prevContent);
+          if (parsedPrev?.schemaVersion) parsedSchema = String(parsedPrev.schemaVersion);
+        } catch {
+          // ignore malformed sidecar metadata
+        }
+      }
+      undoSidecarEntries.push({
+        tradeDate: sr.tradeDate,
+        fileName: sr.fileName,
+        targetPath: sr.targetPath,
+        schemaVersion: parsedSchema,
+        bytes: sr.prevContent != null ? Buffer.byteLength(sr.prevContent, 'utf8') : 0,
+        existedBefore: sr.existedNow,
+      });
+    }
+    const baseUndoManifest =
+      mdRes.manifest && typeof mdRes.manifest === 'object'
+        ? mdRes.manifest
+        : fs.existsSync(undoManifestPath)
+        ? JSON.parse(fs.readFileSync(undoManifestPath, 'utf8'))
+        : null;
+    if (baseUndoManifest) {
+      baseUndoManifest.sidecars = undoSidecarEntries;
+      mdRes.manifest = baseUndoManifest;
+      atomicWriteTextStaged(undoManifestPath, JSON.stringify(baseUndoManifest, null, 2));
+    }
+  }
+
+  // 恢复关联状态文件、证据快照/Blob 与旁挂结构化 Sidecar（如发生异常立即回滚）
   const touchedStates = [];
+  const touchedEvidence = [];
+  const touchedSidecars = [];
+  const restoredSidecars = [];
+  const writeEvidenceRoot = evidenceRestores.length > 0 ? path.resolve(getEvidenceRootDirForWrite()) : null;
   try {
     for (const item of stateRestores) {
       if (item.shouldDelete) {
@@ -1753,25 +2884,85 @@ function restoreBackup(backupId, opts = {}) {
         touchedStates.push(item);
       } else {
         const nextBuf = fs.readFileSync(item.src);
-        const tmpPath = `${item.targetPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.restore.tmp`;
-        fs.writeFileSync(tmpPath, nextBuf);
-        fs.renameSync(tmpPath, item.targetPath);
+        atomicWriteBufferStaged(item.targetPath, nextBuf);
         touchedStates.push(item);
       }
     }
+    for (const item of evidenceRestores) {
+      if (item.shouldDelete) {
+        if (fs.existsSync(item.targetPath)) {
+          fs.unlinkSync(item.targetPath);
+          if (writeEvidenceRoot) pruneEmptyEvidenceDirs(path.dirname(item.targetPath), writeEvidenceRoot);
+        }
+        touchedEvidence.push(item);
+      } else {
+        const nextBuf = fs.readFileSync(item.src);
+        atomicWriteBufferStaged(item.targetPath, nextBuf);
+        touchedEvidence.push(item);
+      }
+    }
+    for (const sr of sidecarRestores) {
+      if (sr.shouldDelete) {
+        if (fs.existsSync(sr.targetPath)) fs.unlinkSync(sr.targetPath);
+        touchedSidecars.push(sr);
+        restoredSidecars.push(`${sr.fileName} (removed)`);
+      } else if (sr.bakSrc && fs.existsSync(sr.bakSrc)) {
+        atomicWriteTextStaged(sr.targetPath, fs.readFileSync(sr.bakSrc, 'utf8'));
+        touchedSidecars.push(sr);
+        restoredSidecars.push(`${sr.fileName} (restored)`);
+      }
+    }
   } catch (err) {
+    for (let i = touchedSidecars.length - 1; i >= 0; i--) {
+      const sr = touchedSidecars[i];
+      try {
+        if (sr.existedNow && sr.prevContent != null) {
+          atomicWriteTextStaged(sr.targetPath, sr.prevContent);
+        } else if (!sr.existedNow && fs.existsSync(sr.targetPath)) {
+          fs.unlinkSync(sr.targetPath);
+        }
+      } catch {
+        // best effort
+      }
+    }
+    for (let i = touchedEvidence.length - 1; i >= 0; i--) {
+      const item = touchedEvidence[i];
+      try {
+        if (item.existed && item.prevBuf) {
+          atomicWriteBufferStaged(item.targetPath, item.prevBuf);
+        } else if (!item.existed && fs.existsSync(item.targetPath)) {
+          fs.unlinkSync(item.targetPath);
+          if (writeEvidenceRoot) pruneEmptyEvidenceDirs(path.dirname(item.targetPath), writeEvidenceRoot);
+        }
+      } catch {
+        // best effort
+      }
+    }
     for (let i = touchedStates.length - 1; i >= 0; i--) {
       const item = touchedStates[i];
       try {
-        if (item.existed && item.prevBuf) fs.writeFileSync(item.targetPath, item.prevBuf);
+        if (item.existed && item.prevBuf) atomicWriteBufferStaged(item.targetPath, item.prevBuf);
         else if (!item.existed && fs.existsSync(item.targetPath)) fs.unlinkSync(item.targetPath);
       } catch {
         // best effort
       }
     }
-    for (const f of Object.values(files)) {
+    const rollbackMdFiles = Object.values(restorePlan ? restorePlan.files : files);
+    for (let i = rollbackMdFiles.length - 1; i >= 0; i--) {
+      const f = rollbackMdFiles[i];
       try {
-        fs.writeFileSync(f.path, f.before, 'utf8');
+        if (f.existedBefore === false) {
+          if (fs.existsSync(f.path)) fs.unlinkSync(f.path);
+        } else {
+          atomicWriteTextStaged(f.path, f.before);
+        }
+      } catch {
+        // best effort
+      }
+    }
+    if ((touchesKb || PATHS.kbMode === 'v2') && fs.existsSync(path.join(PATHS.kbDir, 'kb.manifest.yaml'))) {
+      try {
+        syncPrimaryKnowledgeIndex(PATHS.kbDir, { forceRebuild: true, refreshTopics: false });
       } catch {
         // best effort
       }
@@ -1779,33 +2970,90 @@ function restoreBackup(backupId, opts = {}) {
     throw new Error(`快照状态恢复失败，已完整回滚：${err.message}`);
   }
 
-  if (mdLabels.length === 0 && stLabels.length > 0) {
+  if (mdLabels.length === 0 && (stLabels.length > 0 || evLabels.length > 0 || scLabels.length > 0)) {
+    const effectiveBackupId = mdRes.backupId || backupId;
     const aud = safeAppendAuditLog({
       category: 'backup_restore',
       action: `restore_${backupId.slice(0, 20)}`,
-      summary: `从快照 ${backupId} 恢复 ${stLabels.length} 份研究状态文件`,
-      targetIds: [backupId, ...stLabels],
-      backupId,
+      summary: `从快照 ${backupId} 恢复 ${stLabels.length} 份研究状态文件、${evLabels.length} 份证据快照/图片与 ${scLabels.length} 份结构化 Sidecar`,
+      targetIds: [backupId, ...stLabels, ...evLabels, ...scLabels],
+      backupId: effectiveBackupId,
       actor: opts.actor || 'local_user',
     });
+    const nextEpoch = invalidateWorkspaceCache('backup_restore', ['state', 'evidence', 'sidecar']);
     mdRes = {
       committed: true,
-      backupId,
-      manifest,
+      backupId: effectiveBackupId,
+      workspaceEpoch: nextEpoch,
+      manifest: mdRes.manifest || manifest,
       auditRecorded: aud.ok,
       ...(aud.error ? { auditError: aud.error } : {}),
     };
+  } else if (touchedStates.length > 0 || touchedEvidence.length > 0 || restoredSidecars.length > 0) {
+    mdRes.workspaceEpoch = invalidateWorkspaceCache('backup_restore', ['ledger', 'state', 'evidence', 'sidecar']);
+  }
+
+  // 还原成功路径统一安全联动刷新记忆索引、ETF 缓存与 KB v2 SSOT 镜像（惰性 require + try/catch 零循环依赖）
+  try {
+    const memoryMod = require('./memory/index.cjs');
+    if (typeof memoryMod?.onMemoryWorkspaceRestored === 'function') {
+      memoryMod.onMemoryWorkspaceRestored();
+    }
+  } catch {
+    // non-fatal
+  }
+  try {
+    const etfMod = require('./etf-flow-engine.cjs');
+    if (typeof etfMod?.clearEtfCaches === 'function') {
+      etfMod.clearEtfCaches();
+    }
+  } catch {
+    // non-fatal
+  }
+  let ssotSync = null;
+  if ((touchesKb || PATHS.kbMode === 'v2') && fs.existsSync(path.join(PATHS.kbDir, 'kb.manifest.yaml'))) {
+    try {
+      const kbSsotGuard = require('./kb/kb-ssot-guard.cjs');
+      if (typeof kbSsotGuard?.syncPrimaryKbToMirror === 'function') {
+        const deletedRelPaths = Object.values(files)
+          .filter((f) => f && f.deleteAfter === true && isPathInsideDir(PATHS.kbDir, f.path))
+          .map((f) => path.relative(PATHS.kbDir, f.path).replace(/\\/g, '/'));
+        ssotSync = kbSsotGuard.syncPrimaryKbToMirror({
+          primaryDir: PATHS.kbDir,
+          rebuildMirrorSqlite: true,
+          deletedRelPaths,
+        });
+      }
+    } catch {
+      // non-fatal
+    }
   }
 
   return {
     ...mdRes,
     restoredMarkdown: mdLabels,
     restoredState: stLabels,
+    restoredEvidence: evLabels,
+    ...(restoredSidecars.length > 0 ? { restoredSidecars } : {}),
+    ...(ssotSync ? { ssotSync } : {}),
   };
 }
 
 module.exports = {
+  retryMutationProjections,
+  FOUR_DIM_GATED_ACTIONS,
+  DAILY_REVIEW_SIDECAR_SCHEMA_VERSION,
+  detectLineEnding,
+  normalizeLineEndings,
+  updateCognitionHeader,
+  updateLedgerHeader,
+  buildJudgmentBackfill,
+  resolveDailyReviewSidecarPath,
+  readDailyReviewSidecar,
+  writeDailyReviewSidecar,
+  formatNextDaySopMarkdownLines,
   buildMutationPlan,
+  bindAnchorMutationPreview,
   commitMutationPlan,
   listBackups,
   restoreBackup,

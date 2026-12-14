@@ -1,0 +1,1459 @@
+/* ============================================================================
+   Industry Studio — Institutional Buy-Side Workbench Styles
+   Strictly scoped with `istudio-` prefix; uses ONLY theme.css variables so
+   paper_light / tv_light / tv_dark / midnight_dark all render crisply.
+   ============================================================================ */
+
+.istudio-root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg);
+  color: var(--text);
+  overflow: hidden;
+}
+
+.istudio-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 16px 28px;
+}
+
+.istudio-canvas {
+  max-width: 1520px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* --- Top Command Header --- */
+.istudio-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 16px;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  flex-shrink: 0;
+}
+
+.istudio-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 380px;
+  flex-wrap: wrap;
+}
+
+.istudio-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.istudio-title-input {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  padding: 4px 8px;
+  min-width: 170px;
+  max-width: 320px;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.istudio-title-input:hover {
+  border-color: var(--border);
+  background: var(--bg-soft);
+}
+
+.istudio-title-input:focus {
+  border-color: var(--navy);
+  background: var(--bg-elev);
+  outline: none;
+}
+
+.istudio-mono {
+  font-family: var(--font-mono);
+}
+
+.istudio-slug-badge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: var(--radius);
+  background: var(--bg-soft);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+}
+
+.istudio-topic-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: var(--radius);
+  background: var(--teal-soft);
+  color: var(--teal);
+  border: 1px solid color-mix(in srgb, var(--teal) 30%, transparent);
+}
+
+.istudio-save-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+}
+
+.istudio-save-pill-clean {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+
+.istudio-save-pill-dirty {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.istudio-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+/* --- Buttons & Inputs --- */
+.istudio-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, border-color 0.14s, color 0.14s, opacity 0.14s;
+}
+
+.istudio-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--navy);
+}
+
+.istudio-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.istudio-btn-xs {
+  padding: 3px 7px;
+  font-size: 11px;
+}
+
+.istudio-btn-icon {
+  padding: 4px 6px;
+}
+
+.istudio-btn-primary {
+  background: var(--accent-fill-navy);
+  border-color: var(--accent-fill-navy);
+  color: var(--accent-ink-on-navy);
+}
+
+.istudio-btn-primary:hover:not(:disabled) {
+  background: var(--accent-fill-navy-hover);
+  border-color: var(--accent-fill-navy-hover);
+  color: var(--accent-ink-on-navy);
+}
+
+.istudio-btn-teal {
+  background: var(--teal-soft);
+  border-color: color-mix(in srgb, var(--teal) 45%, transparent);
+  color: var(--teal);
+}
+
+.istudio-btn-teal:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--teal) 22%, var(--bg-elev));
+  border-color: var(--teal);
+}
+
+.istudio-btn-amber {
+  background: var(--amber-soft);
+  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+  color: var(--amber);
+}
+
+.istudio-btn-amber:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--amber) 22%, var(--bg-elev));
+  border-color: var(--amber);
+}
+
+.istudio-btn-danger {
+  background: var(--bg-elev);
+  border-color: color-mix(in srgb, var(--crimson) 40%, var(--border));
+  color: var(--crimson);
+}
+
+.istudio-btn-danger:hover:not(:disabled) {
+  background: var(--crimson-soft);
+  border-color: var(--crimson);
+}
+
+.istudio-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+}
+
+.istudio-btn-ghost:hover:not(:disabled) {
+  background: var(--bg-soft);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.istudio-input,
+.istudio-select,
+.istudio-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: inherit;
+  font-size: 12.5px;
+  color: var(--text);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 5px 8px;
+  transition: border-color 0.14s, background 0.14s;
+}
+
+.istudio-input:hover,
+.istudio-select:hover,
+.istudio-textarea:hover {
+  border-color: var(--border-strong);
+}
+
+.istudio-input:focus,
+.istudio-select:focus,
+.istudio-textarea:focus {
+  border-color: var(--navy);
+  outline: none;
+}
+
+.istudio-input-sm,
+.istudio-select-sm {
+  font-size: 11.5px;
+  padding: 3px 7px;
+}
+
+.istudio-textarea {
+  resize: vertical;
+  min-height: 54px;
+  line-height: 1.5;
+}
+
+.istudio-field-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-bottom: 3px;
+}
+
+/* --- Lock Indicator Badge --- */
+.istudio-lock-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.istudio-lock-btn-locked {
+  background: var(--navy-soft);
+  border-color: color-mix(in srgb, var(--navy) 45%, transparent);
+  color: var(--navy);
+}
+
+.istudio-lock-btn-ai {
+  background: var(--bg-soft);
+  border-color: var(--border);
+  color: var(--text-muted);
+}
+
+.istudio-lock-btn:hover {
+  border-color: var(--navy);
+}
+
+/* --- Material Ingestion Strip --- */
+.istudio-ingest-panel {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.istudio-ingest-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg-soft);
+  border-bottom: 1px solid var(--border);
+}
+
+.istudio-ingest-body {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.istudio-ingest-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.istudio-seg-group {
+  display: inline-flex;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 2px;
+  gap: 2px;
+}
+
+.istudio-seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: calc(var(--radius) - 2px);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.istudio-seg-btn:hover {
+  color: var(--text);
+}
+
+.istudio-seg-btn-active {
+  background: var(--accent-fill-navy);
+  color: var(--accent-ink-on-navy);
+}
+
+.istudio-seg-btn-active:hover {
+  color: var(--accent-ink-on-navy);
+}
+
+.istudio-dropzone {
+  border: 1.5px dashed var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--bg);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.istudio-dropzone-over {
+  border-color: var(--teal);
+  background: var(--teal-soft);
+}
+
+.istudio-pdf-pages-box {
+  border: 1px solid color-mix(in srgb, var(--teal) 35%, var(--border));
+  background: var(--bg);
+  border-radius: var(--radius);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.istudio-page-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.istudio-page-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+  max-width: 260px;
+  transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.istudio-page-chip-chain {
+  border-color: color-mix(in srgb, var(--teal) 55%, transparent);
+}
+
+.istudio-page-chip-selected {
+  background: var(--teal-soft);
+  border-color: var(--teal);
+  color: var(--teal);
+  font-weight: 600;
+}
+
+.istudio-page-chip-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 130px;
+}
+
+/* --- Pending Merge Banner --- */
+.istudio-merge-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  border-radius: var(--radius);
+  background: var(--amber-soft);
+  border: 1px solid color-mix(in srgb, var(--amber) 50%, transparent);
+  color: var(--amber);
+}
+
+/* --- Always-Visible Audit Status Strip --- */
+.istudio-audit-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow-x: auto;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+}
+
+.istudio-audit-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding-right: 10px;
+  border-right: 1px solid var(--border);
+}
+
+.istudio-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.istudio-badge-red {
+  background: var(--crimson-soft);
+  color: var(--crimson);
+}
+
+.istudio-badge-yellow {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.istudio-badge-green {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+
+.istudio-badge-navy {
+  background: var(--navy-soft);
+  color: var(--navy);
+}
+
+.istudio-badge-teal {
+  background: var(--teal-soft);
+  color: var(--teal);
+}
+
+.istudio-badge-violet {
+  background: var(--violet-soft);
+  color: var(--violet);
+}
+
+.istudio-badge-muted {
+  background: var(--bg-soft);
+  color: var(--text-muted);
+}
+
+.istudio-audit-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.istudio-audit-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.istudio-audit-pill:hover {
+  filter: brightness(0.96);
+}
+
+.istudio-audit-pill-red {
+  background: var(--crimson-soft);
+  border-color: color-mix(in srgb, var(--crimson) 40%, transparent);
+  color: var(--crimson);
+}
+
+.istudio-audit-pill-yellow {
+  background: var(--amber-soft);
+  border-color: color-mix(in srgb, var(--amber) 40%, transparent);
+  color: var(--amber);
+}
+
+/* --- Main Workspace Tabs --- */
+.istudio-tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0;
+}
+
+.istudio-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.istudio-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: color 0.14s, border-color 0.14s, background 0.14s;
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+
+.istudio-tab-btn:hover {
+  color: var(--text);
+  background: var(--bg-soft);
+}
+
+.istudio-tab-btn-active {
+  color: var(--navy);
+  border-bottom-color: var(--navy);
+  background: var(--bg-elev);
+}
+
+.istudio-tab-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-soft);
+  color: var(--text-muted);
+}
+
+.istudio-tab-btn-active .istudio-tab-count {
+  background: var(--navy-soft);
+  color: var(--navy);
+}
+
+/* --- Tab 1: Split Chain Gallery + Chain Nodes --- */
+.istudio-chain-split {
+  display: grid;
+  grid-template-columns: minmax(340px, 44%) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 1080px) {
+  .istudio-chain-split {
+    grid-template-columns: 1fr;
+  }
+}
+
+.istudio-panel {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.istudio-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-soft);
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+
+.istudio-panel-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.istudio-panel-body {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* --- Gallery Panel --- */
+.istudio-thumb-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+}
+
+.istudio-thumb-card {
+  flex: 0 0 116px;
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  overflow: hidden;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  transition: border-color 0.14s, box-shadow 0.14s;
+}
+
+.istudio-thumb-card:hover {
+  border-color: var(--border-strong);
+}
+
+.istudio-thumb-card-active {
+  border-color: var(--navy);
+  box-shadow: 0 0 0 2px var(--navy-soft);
+}
+
+.istudio-thumb-img-wrap {
+  position: relative;
+  height: 68px;
+  background: var(--bg-soft);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.istudio-thumb-img-wrap img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.istudio-thumb-page {
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(15, 23, 42, 0.78);
+  color: #ffffff;
+}
+
+.istudio-thumb-warn {
+  position: absolute;
+  right: 4px;
+  top: 4px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--amber);
+  box-shadow: 0 0 0 1.5px var(--bg-elev);
+}
+
+.istudio-thumb-caption {
+  padding: 4px 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.istudio-viewer-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.istudio-viewer-stage {
+  position: relative;
+  min-height: 280px;
+  max-height: 460px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+}
+
+.istudio-viewer-img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
+  transform-origin: center top;
+  transition: transform 0.14s ease-out;
+  cursor: zoom-in;
+  box-shadow: var(--shadow-sm);
+}
+
+.istudio-meta-collapse {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.istudio-meta-collapse-head {
+  width: 100%;
+  border: none;
+  background: var(--bg-soft);
+  color: var(--text);
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+}
+
+.istudio-meta-grid {
+  padding: 10px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.istudio-meta-full {
+  grid-column: 1 / -1;
+}
+
+/* --- Chain Node Cards --- */
+.istudio-node-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.istudio-node-card-selected {
+  border-color: var(--teal);
+  box-shadow: 0 0 0 2px var(--teal-soft);
+}
+
+.istudio-node-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 11px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-soft);
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+
+.istudio-rank-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: var(--radius);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 800;
+  background: var(--navy-soft);
+  color: var(--navy);
+  border: 1px solid color-mix(in srgb, var(--navy) 35%, transparent);
+}
+
+.istudio-rank-pill-top {
+  background: var(--amber-soft);
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 50%, transparent);
+}
+
+.istudio-node-body {
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.istudio-form-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.istudio-form-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .istudio-form-grid-3,
+  .istudio-form-grid-2,
+  .istudio-meta-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* --- Tickers & Fundamentals Strip --- */
+.istudio-tickers-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 9px;
+  border-radius: var(--radius);
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.istudio-ticker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.istudio-ticker-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+}
+
+.istudio-ticker-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: var(--navy);
+  font-weight: 700;
+  font-size: 12.5px;
+  padding: 0;
+  cursor: pointer;
+}
+
+.istudio-ticker-link:hover {
+  text-decoration: underline;
+}
+
+.istudio-metrics-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.istudio-metric-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--bg-soft);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+}
+
+.istudio-metric-val {
+  font-weight: 700;
+  color: var(--text);
+}
+
+.istudio-metric-missing {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.istudio-linked-imgs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.istudio-img-link-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 11px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.istudio-img-link-chip-on {
+  background: var(--teal-soft);
+  border-color: var(--teal);
+  color: var(--teal);
+  font-weight: 600;
+}
+
+/* --- Tab 2: Supply/Demand 5-Step Sheet --- */
+.istudio-sheet-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.istudio-step-card {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.istudio-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 13px;
+  background: var(--bg-soft);
+  border-bottom: 1px solid var(--border);
+}
+
+.istudio-step-body {
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+/* Physical Fact vs Forecast Split */
+.istudio-ff-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .istudio-ff-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.istudio-fact-col {
+  border: 1px solid color-mix(in srgb, var(--emerald) 38%, var(--border));
+  border-top: 2px solid var(--emerald);
+  border-radius: var(--radius);
+  background: var(--bg);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.istudio-forecast-col {
+  border: 1.5px dashed color-mix(in srgb, var(--amber) 70%, var(--border));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--amber-soft) 24%, var(--bg));
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.istudio-ff-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.istudio-fact-item {
+  background: var(--bg-elev);
+  border: 1px solid color-mix(in srgb, var(--emerald) 32%, var(--border));
+  border-radius: var(--radius);
+  padding: 8px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.istudio-forecast-item {
+  background: var(--bg-elev);
+  border: 1px dashed color-mix(in srgb, var(--amber) 65%, var(--border));
+  border-radius: var(--radius);
+  padding: 8px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.istudio-item-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.istudio-inline-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: var(--radius);
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--crimson-soft);
+  color: var(--crimson);
+  border: 1px solid color-mix(in srgb, var(--crimson) 35%, transparent);
+}
+
+.istudio-inline-caution {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: var(--radius);
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--amber-soft);
+  color: var(--amber);
+  border: 1px solid color-mix(in srgb, var(--amber) 35%, transparent);
+}
+
+/* --- Tab 3: Catalyst Matrix Cards --- */
+.istudio-cat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 490px), 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.istudio-cat-card {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--navy);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.istudio-cat-type1 {
+  border-top-color: var(--navy);
+}
+.istudio-cat-type2 {
+  border-top-color: var(--crimson);
+}
+.istudio-cat-type3 {
+  border-top-color: var(--teal);
+}
+.istudio-cat-type4 {
+  border-top-color: var(--emerald);
+}
+.istudio-cat-type5 {
+  border-top-color: var(--violet);
+}
+
+.istudio-cat-head {
+  padding: 9px 12px;
+  background: var(--bg-soft);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.istudio-cat-body {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.istudio-frontrun-box {
+  padding: 8px 9px;
+  border-radius: var(--radius);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 7px;
+}
+
+@media (max-width: 720px) {
+  .istudio-frontrun-box {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* --- Highlight Pulse (from Audit Strip Jump) --- */
+@keyframes istudioPulseRing {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--crimson) 60%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--crimson) 22%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--crimson) 0%, transparent);
+  }
+}
+
+.istudio-highlight-pulse {
+  border-color: var(--crimson) !important;
+  animation: istudioPulseRing 1.2s ease-out 2;
+}
+
+/* --- Modals & Lightbox --- */
+.istudio-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(10, 14, 22, 0.64);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.istudio-modal {
+  width: min(1040px, 100%);
+  max-height: 88vh;
+  max-height: 88dvh;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.istudio-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 16px;
+  background: var(--bg-soft);
+  border-bottom: 1px solid var(--border);
+}
+
+.istudio-modal-body {
+  padding: 14px 16px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+}
+
+.istudio-modal-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 16px;
+  background: var(--bg-soft);
+  border-top: 1px solid var(--border);
+}
+
+/* --- Merge Proposal Diff Cards --- */
+.istudio-merge-item {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.istudio-merge-item-conflict {
+  border-color: color-mix(in srgb, var(--amber) 70%, var(--border));
+}
+
+.istudio-merge-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--bg-soft);
+  border-bottom: 1px solid var(--border);
+}
+
+.istudio-merge-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 9px 10px;
+}
+
+@media (max-width: 760px) {
+  .istudio-merge-compare {
+    grid-template-columns: 1fr;
+  }
+}
+
+.istudio-merge-box {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  padding: 7px 9px;
+  font-size: 11.5px;
+  overflow-x: auto;
+}
+
+.istudio-merge-pre {
+  margin: 4px 0 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-secondary);
+}
+
+/* --- Unified Diff Viewer --- */
+.istudio-diff-viewer {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  max-height: 400px;
+  overflow: auto;
+  padding: 6px 0;
+}
+
+.istudio-diff-line {
+  padding: 0 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.istudio-diff-add {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+
+.istudio-diff-del {
+  background: var(--crimson-soft);
+  color: var(--crimson);
+}
+
+.istudio-diff-hunk {
+  background: var(--navy-soft);
+  color: var(--navy);
+  font-weight: 700;
+}
+
+/* --- Lightbox --- */
+.istudio-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 1400;
+  background: rgba(8, 12, 20, 0.88);
+  display: flex;
+  flex-direction: column;
+  padding: 16px;
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.istudio-lightbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: #f1f5f9;
+  padding-bottom: 10px;
+}
+
+.istudio-lightbox-canvas {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.istudio-lightbox-img {
+  max-width: 96%;
+  max-height: 82vh;
+  border-radius: 6px;
+  transition: transform 0.14s ease-out;
+}
+
+/* --- Empty / Cold-Start Launcher --- */
+.istudio-empty {
+  padding: 28px 18px;
+  text-align: center;
+  color: var(--text-muted);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--bg);
+  font-size: 12.5px;
+}
+
+.istudio-launcher-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--bg-elev);
+  border: 1px solid color-mix(in srgb, var(--teal) 35%, var(--border));
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+}
+
+.istudio-spin {
+  animation: istudioSpin 1s linear infinite;
+}
+
+@keyframes istudioSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .istudio-highlight-pulse {
+    animation: none;
+  }
+  .istudio-spin {
+    animation-duration: 3.2s;
+  }
+}

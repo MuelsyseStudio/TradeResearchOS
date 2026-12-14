@@ -16,49 +16,17 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import { IS_OPEN_SOURCE_EDITION } from '../config/edition';
+import { IS_COMMERCIAL_EDITION, IS_EMAIL_APPROVAL_EDITION, RESEARCH_ONLY_MODE } from '../config/edition';
 import { useI18n } from '../i18n';
 
-export type UserRolePreset = 'wave_research' | 'short_term_a' | 'all_features';
+import {
+  loadUserUiPrefs,
+  saveUserUiPrefs,
+  type UserRolePreset,
+  type UserUiPreferences,
+} from '../utils/userUiPrefs';
 
-export interface UserUiPreferences {
-  onboarded: boolean;
-  role: UserRolePreset;
-  focusProMode: boolean;
-}
-
-const UI_PREFS_KEY = 'srw_ui_role_prefs_v1';
-
-export function loadUserUiPrefs(): UserUiPreferences {
-  try {
-    const raw = localStorage.getItem(UI_PREFS_KEY);
-    if (raw) {
-      const p = JSON.parse(raw);
-      if (p && typeof p === 'object') {
-        return {
-          onboarded: Boolean(p.onboarded),
-          role: ['wave_research', 'short_term_a', 'all_features'].includes(p.role) ? p.role : 'wave_research',
-          focusProMode: Boolean(p.focusProMode),
-        };
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return {
-    onboarded: false,
-    role: 'wave_research',
-    focusProMode: false,
-  };
-}
-
-export function saveUserUiPrefs(prefs: UserUiPreferences): void {
-  try {
-    localStorage.setItem(UI_PREFS_KEY, JSON.stringify(prefs));
-  } catch {
-    // ignore
-  }
-}
+export { loadUserUiPrefs, saveUserUiPrefs, type UserRolePreset, type UserUiPreferences };
 
 interface RoleOnboardingModalProps {
   open: boolean;
@@ -100,15 +68,26 @@ const ROLE_CARDS: {
   },
   {
     id: 'all_features',
-    title: '全功能工作台（全部开启）',
-    subtitle: '同时展示投研模式、短线作战中枢、情报进化与策略回测实验室',
+    title: RESEARCH_ONLY_MODE ? '完整投研工作台（12 大模块全开）' : '全功能工作台（全部开启）',
+    subtitle: RESEARCH_ONLY_MODE
+      ? '同时展示三库体系、全球行情、市场温度、情报进化与策略回测实验室'
+      : '同时展示投研模式、短线作战中枢、情报进化与策略回测实验室',
     icon: <Layers size={18} color="var(--teal)" />,
-    highlights: [
-      '保留全部侧栏导航与多市场视角，自由在投研模式与短线模式之间一键热切',
-      '适合需要全栈投研、复盘归因与 Python 策略回测的专业用户',
-    ],
+    highlights: RESEARCH_ONLY_MODE
+      ? [
+          '保留全部 12 个核心投研导航模块与多市场视角，聚焦中长线与体系化投研',
+          '适合需要三库沉淀、情报提纯、复盘归因与 Python 策略回测的投研用户',
+        ]
+      : [
+          '保留全部侧栏导航与多市场视角，自由在投研模式与短线模式之间一键热切',
+          '适合需要全栈投研、复盘归因与 Python 策略回测的专业用户',
+        ],
   },
 ];
+
+const VISIBLE_ROLE_CARDS = RESEARCH_ONLY_MODE
+  ? ROLE_CARDS.filter((c) => c.id !== 'short_term_a')
+  : ROLE_CARDS;
 
 const STARTER_TICKERS = [
   { secid: '1.600519', code: '600519', secuCode: '600519.SH', name: '贵州茅台', marketKind: 'CN' as const, currency: 'CNY' as const, group: 'A股核心', note: '消费蓝筹代表' },
@@ -226,6 +205,7 @@ export const RoleOnboardingModal: React.FC<RoleOnboardingModalProps> = ({
                   ? t('选择主工作流，自动精简侧边栏并按你的习惯初始化界面', 'Choose your workflow to customize navigation')
                   : step === 2
                   ? t('勾选 3–5 只初始观察标的，进入工作台立即看到实时行情与 K 线', 'Pick starter tickers to see live quotes immediately')
+                  : IS_EMAIL_APPROVAL_EDITION ? t('可选填大模型密钥，也可以稍后配置', 'Optionally configure your AI key now or later')
                   : t('可选填大模型密钥或授权码（均可跳过，稍后随时配置）', 'Optionally configure AI key or license (both skippable)')}
               </div>
             </div>
@@ -276,7 +256,7 @@ export const RoleOnboardingModal: React.FC<RoleOnboardingModalProps> = ({
           {step === 1 && (
             <>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {ROLE_CARDS.map((card) => {
+                {VISIBLE_ROLE_CARDS.map((card) => {
                   const selected = role === card.id;
                   return (
                     <button
@@ -370,7 +350,7 @@ export const RoleOnboardingModal: React.FC<RoleOnboardingModalProps> = ({
                   {selectedSecids.length === STARTER_TICKERS.length ? '全部取消' : '全选 5 只示例股'}
                 </button>
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: 8 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 200px), 1fr))', gap: 8 }}>
                 {STARTER_TICKERS.map((stk) => {
                   const checked = selectedSecids.includes(stk.secid);
                   return (
@@ -438,7 +418,7 @@ export const RoleOnboardingModal: React.FC<RoleOnboardingModalProps> = ({
                 </div>
               </div>
 
-              {!IS_OPEN_SOURCE_EDITION && (
+              {IS_COMMERCIAL_EDITION && !IS_EMAIL_APPROVAL_EDITION && (
               <div className="panel panel-pad" style={{ background: 'var(--bg-soft)' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 700, fontSize: 13, marginBottom: 6 }}>
                   <KeyRound size={15} color="var(--amber)" />

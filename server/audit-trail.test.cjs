@@ -117,6 +117,7 @@ const { fetchDailyMarketPacket } = require('./market-fetcher.cjs');
 
     // Path A: Live close 80 <= stop 95 -> MUST trigger high-severity stop alert!
     const triggeredRes = await computeTradeLedgerAnalytics(starterWs, {
+      asOfDate: '2026-11-24',
       withMarketData: true,
       fetchDailySeries: async () => ({
         secid: '1.600519',
@@ -136,6 +137,7 @@ const { fetchDailyMarketPacket } = require('./market-fetcher.cjs');
 
     // Path B: Live close 105 > stop 95 -> verified_ok, zero stop alerts
     const okRes = await computeTradeLedgerAnalytics(starterWs, {
+      asOfDate: '2026-11-24',
       withMarketData: true,
       fetchDailySeries: async () => ({
         secid: '1.600519',
@@ -150,6 +152,7 @@ const { fetchDailyMarketPacket } = require('./market-fetcher.cjs');
 
     // Path C: Missing / failed quote -> MUST report unverified (NEVER claim healthy using cost 100!)
     const unverifiedRes = await computeTradeLedgerAnalytics(starterWs, {
+      asOfDate: '2026-11-24',
       withMarketData: true,
       fetchDailySeries: async () => null,
     });

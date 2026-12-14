@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { useI18n } from '../i18n';
+import { triggerXueqiuLoginWindow } from './XueqiuLoginModal';
 import { CRYPTO_ENABLED, IS_CN_EDITION } from '../config/edition';
 import type { DataSourceChannelId, DataSourceConfigResponse } from '../types';
 
@@ -81,6 +82,10 @@ const PRESET_I18N: Record<string, { labelEn: string; descEn: string }> = {
     labelEn: 'Free Default (EastMoney + Tencent 5-Level Book)',
     descEn: 'Zero-key out of the box: real-time quotes, 1m intraday, multi-timeframe K-lines & 5-level order book. L2 10-level & tick slots stay ready for paid adapters.',
   },
+  'cn_quotes:xueqiu_cookie': {
+    labelEn: 'Xueqiu Quotes (Reuse Workbench Cookie · Quote / 5-Level / Intraday / K-Line)',
+    descEn: 'Personal edition zero-config alternative: reuses your encrypted Xueqiu session Cookie for real-time quotes, 5-level book, intraday & adjusted K-lines, auto-falling back to EastMoney/Tencent on expiry.',
+  },
   'cn_quotes:tushare_pro': {
     labelEn: 'Tushare Pro Token',
     descEn: 'Enter your Tushare Pro Token for official daily adjusted K-lines & quotes; uncovered intraday order books auto-fallback to public feeds.',
@@ -96,6 +101,10 @@ const PRESET_I18N: Record<string, { labelEn: string; descEn: string }> = {
   'cn_short_term:default_eastmoney': {
     labelEn: 'Free Default (EastMoney Tape Sprite / Limit Pools / LHB)',
     descEn: 'Zero-key ready: tape sprite alerts, limit-up/down pools, streak ladder & Dragon-Tiger list. Seal-flow intraday curves reserve paid slots.',
+  },
+  'cn_short_term:xueqiu_short_term': {
+    labelEn: 'Xueqiu Short-Term Heat (Hot Stocks / Attention Surge + EastMoney Limit/LHB)',
+    descEn: 'Personal edition zero-config alternative: maps Xueqiu hot stocks & attention surges into the short-term sprite feed while EastMoney automatically supplements limit pools, auction & Dragon-Tiger data.',
   },
   'cn_short_term:custom_http': {
     labelEn: 'Custom High-Speed Short-Term Signals API',
@@ -173,6 +182,16 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
   const [showContracts, setShowContracts] = useState(false);
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
   const [sendingTestWebhook, setSendingTestWebhook] = useState(false);
+  const [xqStatus, setXqStatus] = useState<{
+    allowed: boolean;
+    enabled: boolean;
+    hasCookie: boolean;
+    supplementQuotes: boolean;
+    userId?: string;
+    screenName?: string;
+    lastVerifyOk?: boolean | null;
+    lastVerifyMessage?: string;
+  } | null>(null);
 
   useEffect(() => {
     if (open) {
@@ -180,6 +199,17 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
       setTestResult(null);
       setRevealedToken(null);
       setLoading(true);
+      api
+        .getXueqiuConfig()
+        .then((r) => setXqStatus(r.config))
+        .catch(() => setXqStatus(null));
+      const onXqCaptured = () => {
+        api
+          .getXueqiuConfig()
+          .then((r) => setXqStatus(r.config))
+          .catch(() => {});
+      };
+      window.addEventListener('srw-xueqiu-session-captured', onXqCaptured);
       api
         .getDataSources()
         .then((res) => {
@@ -194,6 +224,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
         })
         .catch((err: any) => onToast(err.message || t('加载数据源配置失败', 'Failed to load data source config'), 'error'))
         .finally(() => setLoading(false));
+      return () => window.removeEventListener('srw-xueqiu-session-captured', onXqCaptured);
     }
   }, [open, initialChannel, onToast, t]);
 
@@ -202,6 +233,10 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
   const chDraft = draft[activeChannel] || {};
   const presets = config?.presets?.[activeChannel] || [];
   const lastCheck = config?.lastChecks?.[activeChannel];
+  const isXueqiuPreset =
+    chDraft.mode === 'custom' &&
+    ((activeChannel === 'cn_quotes' && chDraft.preset === 'xueqiu_cookie') ||
+      (activeChannel === 'cn_short_term' && chDraft.preset === 'xueqiu_short_term'));
 
   const markDirty = (cid: DataSourceChannelId) => {
     setDirtyChannels((prev) => {
@@ -234,6 +269,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
   const applyPreset = (presetId: string) => {
     const p = presets.find((x) => x.id === presetId);
     if (!p) return;
+    setTestResult(null);
     markDirty(activeChannel);
     setDraft((prev) => ({
       ...prev,
@@ -442,6 +478,10 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                 const ch = draft[tab.id] || config?.channels?.[tab.id];
                 const chk = config?.lastChecks?.[tab.id];
                 const isCustom = ch?.mode === 'custom';
+                const isTabXueqiu =
+                  isCustom &&
+                  ((tab.id === 'cn_quotes' && ch?.preset === 'xueqiu_cookie') ||
+                    (tab.id === 'cn_short_term' && ch?.preset === 'xueqiu_short_term'));
                 const dotColor = chk ? (chk.ok ? '#10b981' : '#ef4444') : isCustom ? '#f59e0b' : '#22c55e';
                 return (
                   <button
@@ -479,7 +519,11 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                       <span className={`badge ${isCustom ? 'badge-gold' : 'badge-emerald'}`} style={{ fontSize: 10, padding: '1px 5px' }}>
-                        {isCustom ? t('自定义主源', 'Custom Primary') : t('免费默认', 'Free Default')}
+                        {isTabXueqiu
+                          ? t('雪球备选源', 'Xueqiu Feed')
+                          : isCustom
+                          ? t('自定义主源', 'Custom Primary')
+                          : t('免费默认', 'Free Default')}
                       </span>
                       {chk?.latencyMs != null && (
                         <span className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>
@@ -513,7 +557,11 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                     {
                       k: t('五档盘口', '5-Level Book'),
                       ok: true,
-                      txt: caps.orderbook5Level.tier === 'custom' ? t('自定义', 'Custom') : t('免费实时', 'Free Live'),
+                      txt: caps.orderbook5Level.label.includes('雪球')
+                        ? t('雪球五档', 'Xueqiu 5L')
+                        : caps.orderbook5Level.tier === 'custom'
+                        ? t('自定义', 'Custom')
+                        : t('免费实时', 'Free Live'),
                     },
                     {
                       k: t('L2 十档盘口', 'L2 10-Level'),
@@ -559,7 +607,11 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                     <button
                       type="button"
                       className={`btn btn-sm ${chDraft.mode === 'default' ? 'btn-primary' : 'btn-ghost'}`}
-                      onClick={() => updateField('mode', 'default')}
+                      onClick={() => {
+                        const defPreset = presets.find((p) => p.mode === 'default');
+                        if (defPreset) applyPreset(defPreset.id);
+                        else updateField('mode', 'default');
+                      }}
                     >
                       {t('免费默认源', 'Free Default')}
                     </button>
@@ -590,6 +642,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 8 }}>
                 {presets.map((p) => {
                   const selected = chDraft.preset === p.id;
+                  const isXqCard = p.id === 'xueqiu_cookie' || p.id === 'xueqiu_short_term';
                   return (
                     <button
                       key={p.id}
@@ -604,8 +657,15 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                         cursor: 'pointer',
                       }}
                     >
-                      <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text)' }}>
-                        {t(p.label, PRESET_I18N[`${activeChannel}:${p.id}`]?.labelEn || p.label)}
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text)' }}>
+                          {t(p.label, PRESET_I18N[`${activeChannel}:${p.id}`]?.labelEn || p.label)}
+                        </span>
+                        {isXqCard && (
+                          <span className="badge badge-gold" style={{ fontSize: 9.5, padding: '1px 5px' }}>
+                            {t('复用 Cookie · 零配置', 'Zero-Config Cookie')}
+                          </span>
+                        )}
                       </div>
                       <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 3, lineHeight: 1.35 }}>
                         {t(p.desc, PRESET_I18N[`${activeChannel}:${p.id}`]?.descEn || p.desc)}
@@ -615,8 +675,145 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                 })}
               </div>
 
+              {/* Channel-specific Xueqiu Zero-Config Panel */}
+              {chDraft.mode === 'custom' && isXueqiuPreset && (
+                <div
+                  style={{
+                    padding: 12,
+                    borderRadius: 'var(--radius)',
+                    border: `1px solid ${xqStatus?.hasCookie ? 'color-mix(in srgb, var(--emerald) 42%, var(--border))' : 'color-mix(in srgb, var(--amber) 42%, var(--border))'}`,
+                    background: 'var(--bg-subtle)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <div>
+                      <div style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--text)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span>{t('工作台雪球登录态 Cookie 复用（免填 URL / API Key）', 'Workbench Xueqiu Cookie Session Reuse (No URL / Key Needed)')}</span>
+                        <span
+                          className={`cockpit-status ${xqStatus?.hasCookie ? 'cockpit-status-emerald' : 'cockpit-status-muted'}`}
+                          style={{ fontSize: 10.5 }}
+                        >
+                          <span className={`cockpit-dot ${xqStatus?.hasCookie ? 'cockpit-dot-emerald' : 'cockpit-dot-muted'}`} />
+                          {xqStatus?.hasCookie ? t('Cookie 已就绪', 'Cookie Ready') : t('未登录雪球', 'Not Logged In')}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 3, lineHeight: 1.45 }}>
+                        {xqStatus?.hasCookie
+                          ? t(
+                              `已自动复用本地加密雪球会话${xqStatus.screenName || xqStatus.userId ? `（${xqStatus.screenName || `UID:${xqStatus.userId}`}）` : ''}，无需重复填写任何接口地址或 Token。${
+                                xqStatus.lastVerifyOk === false ? '上次校验存在异常，建议先点击右侧「刷新雪球登录」或直接实测连接。' : '可直接点击下方「一键测试连接」与「保存当前通道配置」。'
+                              }`,
+                              `Reusing encrypted local Xueqiu session${xqStatus.screenName || xqStatus.userId ? ` (${xqStatus.screenName || `UID:${xqStatus.userId}`})` : ''} with zero duplicate setup. Click Test Connection or Save below.`
+                            )
+                          : t(
+                              '当前尚未捕获雪球登录态 Cookie：请先点击右侧按钮登录雪球（登录后自动加密存储并立即同步至此）；未登录或会话失效时，系统将按下方回退开关无缝使用东财/腾讯免费源。',
+                              'No Xueqiu Cookie found yet: click the button on the right to log in (auto-saved encrypted). While unauthenticated or expired, public EastMoney/Tencent feeds remain active via fallback.'
+                            )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      style={{ fontSize: 11.5, flexShrink: 0 }}
+                      onClick={() =>
+                        triggerXueqiuLoginWindow({
+                          autoLaunch: true,
+                          fresh: Boolean(xqStatus?.hasCookie),
+                        })
+                      }
+                    >
+                      {xqStatus?.hasCookie ? t('刷新雪球登录', 'Refresh Xueqiu Login') : t('弹出雪球登录', 'Open Xueqiu Login')}
+                    </button>
+                  </div>
+
+                  {/* Capability Boundary Box */}
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: '1fr 1fr',
+                      gap: 8,
+                      padding: 9,
+                      borderRadius: 8,
+                      border: '1px solid var(--border)',
+                      background: 'var(--bg-elev)',
+                      fontSize: 11.5,
+                      lineHeight: 1.45,
+                    }}
+                  >
+                    {activeChannel === 'cn_quotes' ? (
+                      <>
+                        <div>
+                          <div style={{ fontWeight: 700, color: 'var(--emerald)', marginBottom: 2 }}>
+                            {t('雪球主源承接能力', 'Served by Xueqiu')}
+                          </div>
+                          <div style={{ color: 'var(--text-muted)' }}>
+                            {t(
+                              'A股实时批量报价、实时五档盘口（pankou）、当日 1 分钟分时、前复权日/周/60m/15m/1m K 线。',
+                              'CN batch quotes, 5-level order book (pankou), 1m intraday series & adjusted day/week/60m/15m/1m K-lines.'
+                            )}
+                          </div>
+                        </div>
+                        <div>
+                          <div style={{ fontWeight: 700, color: '#d97706', marginBottom: 2 }}>
+                            {t('能力边界与自动补位', 'Boundaries & Auto-Supplement')}
+                          </div>
+                          <div style={{ color: 'var(--text-muted)' }}>
+                            {t(
+                              '3 秒分笔明细由东财免费源补位；L2 十档盘口与逐笔大单仍需付费网关；Cookie 过期/限频自动无缝回退东财与腾讯。',
+                              '3s ticks supplemented by EastMoney; L2 10-level & big ticks still need paid gateways; auto-fallback on Cookie expiry.'
+                            )}
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div>
+                          <div style={{ fontWeight: 700, color: 'var(--emerald)', marginBottom: 2 }}>
+                            {t('雪球热度主源承接', 'Served by Xueqiu Heat')}
+                          </div>
+                          <div style={{ color: 'var(--text-muted)' }}>
+                            {t(
+                              'A股人气热股榜与关注度飙升异动，实时映射为短线精灵信号流（保留「雪球热度」来源标签）。',
+                              'CN hot stock rankings & attention surges mapped into the tape sprite stream with Xueqiu heat source tags.'
+                            )}
+                          </div>
+                        </div>
+                        <div>
+                          <div style={{ fontWeight: 700, color: '#d97706', marginBottom: 2 }}>
+                            {t('交易所专属数据补位', 'Exchange-Specific Auto-Supplement')}
+                          </div>
+                          <div style={{ color: 'var(--text-muted)' }}>
+                            {t(
+                              '涨跌停池、竞价抢筹与龙虎榜席位自动由东财官方免费源补位；Cookie 过期时短线精灵亦自动回退东财。',
+                              'Limit-up/down pools, opening auction & Dragon-Tiger seats auto-supplemented by EastMoney; sprite falls back on expiry.'
+                            )}
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={chDraft.fallbackOnError !== false}
+                      onChange={(e) => updateField('fallbackOnError', e.target.checked)}
+                    />
+                    <span>
+                      {t(
+                        '雪球 Cookie 过期、未登录或接口限频时，自动无缝回退到东财 / 腾讯免费公开源（强烈建议开启）',
+                        'Automatically fall back to public EastMoney/Tencent feeds if Xueqiu Cookie is missing, expired or throttled (recommended)'
+                      )}
+                    </span>
+                  </label>
+                </div>
+              )}
+
               {/* Channel-specific Custom Form */}
-              {chDraft.mode === 'custom' && (
+              {chDraft.mode === 'custom' && !isXueqiuPreset && (
                 <div
                   style={{
                     padding: 12,
@@ -749,7 +946,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                         </label>
                       ))}
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11 }}>
-                        <span style={{ color: 'var(--text-muted)' }}>{t('JSON Path · 短线精灵数组', 'JSON Path · Tape Sprite Array')}</span>
+                        <span style={{ color: 'var(--text-muted)' }}>{t('字段路径 · 短线精灵列表', 'Field Path · Tape Sprite List')}</span>
                         <input
                           className="input mono"
                           style={{ fontSize: 11.5 }}
@@ -758,7 +955,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                         />
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11 }}>
-                        <span style={{ color: 'var(--text-muted)' }}>{t('JSON Path · 封单分时序列', 'JSON Path · Seal Flow Series')}</span>
+                        <span style={{ color: 'var(--text-muted)' }}>{t('字段路径 · 封单分时序列', 'Field Path · Seal Flow Series')}</span>
                         <input
                           className="input mono"
                           style={{ fontSize: 11.5 }}
@@ -767,7 +964,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                         />
                       </label>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11 }}>
-                        <span style={{ color: 'var(--text-muted)' }}>{t('JSON Path · 竞价/龙虎榜数组', 'JSON Path · Auction / LHB Array')}</span>
+                        <span style={{ color: 'var(--text-muted)' }}>{t('字段路径 · 竞价/龙虎榜列表', 'Field Path · Auction / LHB List')}</span>
                         <input
                           className="input mono"
                           style={{ fontSize: 11.5 }}
@@ -806,7 +1003,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                         />
                       </label>
                       {[
-                        ['itemsPath', t('列表 JSON Path', 'Items JSON Path')],
+                        ['itemsPath', t('列表字段路径', 'Items Field Path')],
                         ['titleField', t('标题字段', 'Title Field')],
                         ['timeField', t('时间字段', 'Time Field')],
                         ['sourceField', t('来源字段', 'Source Field')],
@@ -883,6 +1080,81 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                       )}
                     </span>
                   </label>
+                </div>
+              )}
+
+              {/* Free Zero-Login US Extended Hours Channel (always active on global_markets) */}
+              {activeChannel === 'global_markets' && (
+                <div
+                  style={{
+                    padding: '9px 12px',
+                    border: '1px solid var(--border-strong)',
+                    borderLeft: '2px solid var(--emerald)',
+                    background: 'var(--bg-subtle)',
+                    fontSize: 12,
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div>
+                    <strong>零登录免费美股盘前 / 盘后通道（CNBC 批量 + 新浪极速兜底 + Nasdaq 官方详情）</strong>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                      已默认启用，无需 API Key 与登录态：自动为美股自选、全球看板与全屏研股补齐盘前/盘后报价、成交量、高低点与实时买卖一档。
+                    </div>
+                  </div>
+                  <span className="cockpit-status cockpit-status-emerald" style={{ fontSize: 11 }}>
+                    <span className="cockpit-dot cockpit-dot-emerald" />
+                    免登录在线
+                  </span>
+                </div>
+              )}
+
+              {/* Xueqiu Personal Supplement Notice (global_markets & news_feeds on personal edition) */}
+              {(activeChannel === 'global_markets' || activeChannel === 'news_feeds') && xqStatus?.allowed && (
+                <div
+                  style={{
+                    padding: '9px 12px',
+                    border: '1px solid var(--border-strong)',
+                    borderLeft: `2px solid ${xqStatus.hasCookie && xqStatus.enabled ? 'var(--emerald)' : 'var(--navy)'}`,
+                    background: 'var(--bg-subtle)',
+                    fontSize: 12,
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div>
+                    <strong>雪球个人增强源（美股夜盘 / 关注热度 / 社区大 V / ZH 组合）</strong>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                      {xqStatus.hasCookie && xqStatus.enabled
+                        ? `已接入${xqStatus.screenName ? ` (${xqStatus.screenName})` : ''}，${xqStatus.supplementQuotes ? '已自动补充美股夜盘与个股关注热度' : '当前未勾选补充行情'}`
+                        : '点击右侧按钮即可弹出独立雪球登录窗，登录后自动加密保存 Cookie 并在有效期内持续复用'}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span className={`cockpit-status ${xqStatus.hasCookie && xqStatus.enabled ? 'cockpit-status-emerald' : 'cockpit-status-muted'}`} style={{ fontSize: 11 }}>
+                      <span className={`cockpit-dot ${xqStatus.hasCookie && xqStatus.enabled ? 'cockpit-dot-emerald' : 'cockpit-dot-muted'}`} />
+                      {xqStatus.hasCookie && xqStatus.enabled ? '已登录' : '未登录'}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      style={{ fontSize: 11 }}
+                      onClick={() =>
+                        triggerXueqiuLoginWindow({
+                          autoLaunch: true,
+                          fresh: xqStatus.hasCookie,
+                        })
+                      }
+                    >
+                      {xqStatus.hasCookie ? '刷新雪球登录' : '弹出雪球登录'}
+                    </button>
+                  </div>
                 </div>
               )}
 

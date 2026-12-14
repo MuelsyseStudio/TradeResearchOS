@@ -1,8 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  Award,
   BookOpen,
+  Calendar,
   ChevronDown,
   ChevronRight,
   Code2,
@@ -13,14 +13,18 @@ import {
   Link2,
   Loader2,
   Mic,
+  Network,
   Plus,
   RefreshCw,
   Scale,
   Search,
+  ShieldCheck,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, createCombinedTimeoutSignal, getWorkspaceHeaders, parseSafeJsonResponse } from '../api';
+import { quickNoteTime } from '../utils/quickNoteTime';
 import type {
   AiSafeConfig,
   BackgroundJobSummary,
@@ -28,12 +32,19 @@ import type {
   KbCardTimelineResponse,
   MethodologyCard,
   QuickDraftNotePayload,
+  WorkspaceCardDetailResponse,
   WorkspaceData,
+  WorkspaceHydratableKind,
 } from '../types';
 import { useI18n } from '../i18n';
 import { CardLinkText } from '../components/CardLinkText';
 import { MarkdownBlock } from '../components/MarkdownBlock';
+import { methodDraft } from './cardDrafts';
 import { AiIngestionModal } from '../components/AiIngestionModal';
+import { NeuralTaxonomyGraph } from '../components/NeuralTaxonomyGraph';
+import { CitationNeuralPanel } from '../components/CitationNeuralPanel';
+import { usePaneActive } from '../components/KeepAlivePane';
+import { useResearchViewStyle } from '../utils/viewStyleStore';
 
 const DOMAIN_LABELS: Record<string, [string, string]> = {
   macro: ['宏观利率', 'Macro'],
@@ -71,6 +82,15 @@ const HORIZON_LABELS: Record<string, [string, string]> = {
   secular_years: ['长期多年', 'Secular Yrs'],
 };
 
+const SUBSYSTEM_LABELS: Record<string, [string, string]> = {
+  S1: ['S1 宏观配置', 'S1 Macro'],
+  S2: ['S2 产业穿透', 'S2 Industry'],
+  S3: ['S3 价格行为', 'S3 Price Action'],
+  S4: ['S4 游资情绪', 'S4 Sentiment'],
+  S5: ['S5 行为风控', 'S5 Risk Eng'],
+  UNMAPPED: ['未映射', 'Unmapped'],
+};
+
 function parseKbIdToEntityRef(raw: string): EntityRef | null {
   const s = String(raw || '').trim();
   const mM = s.match(/^M[:\-]?(\d+)$/i);
@@ -85,6 +105,7 @@ function parseKbIdToEntityRef(raw: string): EntityRef | null {
 interface MethodologyPageProps {
   workspace: WorkspaceData;
   aiConfig: AiSafeConfig | null;
+  isActive?: boolean;
   recentIngestJob?: BackgroundJobSummary | null;
   onJobStarted?: (job: BackgroundJobSummary) => void;
   onJobFinished?: () => void;
@@ -97,12 +118,18 @@ interface MethodologyPageProps {
   onOpenEntity: (ref: EntityRef) => void;
   onOpenAiSettings: () => void;
   onRequestMutation: (action: string, payload: Record<string, unknown>, onSuccess?: () => void) => void;
+  onHydrateEntity?: (
+    kind: WorkspaceHydratableKind | 'daily',
+    id: string
+  ) => Promise<WorkspaceCardDetailResponse | null>;
+  onEnsureFullWorkspace?: () => Promise<WorkspaceData | null>;
   onToast: (msg: string) => void;
 }
 
 export const MethodologyPage: React.FC<MethodologyPageProps> = ({
   workspace,
   aiConfig,
+  isActive = true,
   recentIngestJob,
   onJobStarted,
   onJobFinished,
@@ -115,19 +142,42 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
   onOpenEntity,
   onOpenAiSettings,
   onRequestMutation,
+  onHydrateEntity,
+  onEnsureFullWorkspace,
   onToast,
 }) => {
   const { t } = useI18n();
+  const paneActive = usePaneActive();
+  const effectiveActive = isActive && paneActive;
+  const effectiveActiveRef = useRef(effectiveActive);
+  effectiveActiveRef.current = effectiveActive;
   const { methodology, backlinks } = workspace;
 
-  const [subView, setSubView] = useState<'cards' | 'conflicts' | 'logs'>('cards');
+  const [subView, setSubView] = useState<'cards' | 'graph' | 'conflicts' | 'logs'>('cards');
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [sectionFilter, setSectionFilter] = useState('ALL');
   const [credFilter, setCredFilter] = useState<'ALL' | 'HIGH' | 'MID' | 'LOW' | 'REVIEWS' | 'AMENDED' | 'VERIFY'>('ALL');
   const [domainFilter, setDomainFilter] = useState('ALL');
   const [regimeFilter, setRegimeFilter] = useState('ALL');
   const [horizonFilter, setHorizonFilter] = useState('ALL');
+  const [subsystemFilter, setSubsystemFilter] = useState('ALL');
   const [showOrthoFilters, setShowOrthoFilters] = useState(true);
+  const [viewStyle, setViewStyle] = useResearchViewStyle();
+  const [orthoViewMode, setOrthoViewMode] = useState<'neural' | 'tags'>(() => (viewStyle === 'classic' ? 'tags' : 'neural'));
+
+  useEffect(() => {
+    setOrthoViewMode(viewStyle === 'classic' ? 'tags' : 'neural');
+    if (viewStyle === 'classic' && subView === 'graph') {
+      setSubView('cards');
+    }
+  }, [viewStyle]);
+  // KB v4.0 只读专题战术手册抽屉状态
+  const [playbooksList, setPlaybooksList] = useState<{ file: string; title: string; bytes: number; updatedAt: string }[]>([]);
+  const [playbookDrawerOpen, setPlaybookDrawerOpen] = useState(false);
+  const [activePlaybookFile, setActivePlaybookFile] = useState<string>('');
+  const [activePlaybookContent, setActivePlaybookContent] = useState<string>('');
+  const [loadingPlaybook, setLoadingPlaybook] = useState(false);
   const [selectedCardId, setSelectedCardId] = useState<string>(methodology.cards[0]?.id || '001');
   const [selectedConflictId, setSelectedConflictId] = useState<number>(
     methodology.conflicts[methodology.conflicts.length - 1]?.id || 1
@@ -168,10 +218,58 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
     setTimelineExpanded(false);
   }, [selectedCardId]);
 
+  const playbooksStaleRef = useRef(false);
+  const playbooksLoadedAtRef = useRef<string | null>(null);
+
   useEffect(() => {
-    setTimelineCache({});
-    setTimelineErrors({});
-  }, [workspace.loadedAt]);
+    const loadedAtChanged =
+      playbooksLoadedAtRef.current !== null && playbooksLoadedAtRef.current !== workspace.loadedAt;
+    if (!effectiveActive) {
+      if (loadedAtChanged) {
+        playbooksStaleRef.current = true;
+      }
+      return;
+    }
+    if (playbooksLoadedAtRef.current === null || playbooksStaleRef.current || loadedAtChanged) {
+      playbooksLoadedAtRef.current = workspace.loadedAt;
+      playbooksStaleRef.current = false;
+      setTimelineCache({});
+      setTimelineErrors({});
+      let alive = true;
+      api
+        .kbPlaybooks()
+        .then((res) => {
+          if (alive) setPlaybooksList(res?.items || []);
+        })
+        .catch(() => {
+          if (alive) setPlaybooksList([]);
+        });
+      return () => {
+        alive = false;
+      };
+    }
+    return undefined;
+  }, [effectiveActive, workspace.loadedAt]);
+
+  const playbookSeqRef = useRef(0);
+
+  const openPlaybookReader = async (fileName: string) => {
+    const seq = ++playbookSeqRef.current;
+    setPlaybookDrawerOpen(true);
+    setActivePlaybookFile(fileName);
+    setActivePlaybookContent('');
+    setLoadingPlaybook(true);
+    try {
+      const res = await api.kbReadPlaybook(fileName);
+      if (seq !== playbookSeqRef.current) return;
+      setActivePlaybookContent(res?.content || '');
+    } catch (err: any) {
+      if (seq !== playbookSeqRef.current) return;
+      setActivePlaybookContent(`> 读取 Playbook 失败：${err?.message || '未知错误'}`);
+    } finally {
+      if (seq === playbookSeqRef.current) setLoadingPlaybook(false);
+    }
+  };
 
   const fetchCardTimeline = async (kbId: string, force = false) => {
     if (!force && timelineCache[kbId]) return;
@@ -202,36 +300,183 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
   const [showCredModal, setShowCredModal] = useState(false);
   const [showRawEditModal, setShowRawEditModal] = useState(false);
   const [showCreateConflict, setShowCreateConflict] = useState(false);
+  const [showAnchorModal, setShowAnchorModal] = useState(false);
+
+  // Wave 2 Module E：卡片定时观察锚 & 影响本卡的待审 AI 提案
+  interface CardObservationAnchorItem {
+    anchorId: string;
+    id: string;
+    title: string;
+    dueDate: string | null;
+    checkType: 'price' | 'financial' | 'market_breadth' | 'macro' | 'mixed';
+    tickers: string[];
+    passCriteria: string;
+    failCriteria: string;
+    note: string;
+    urgency: string;
+    status: string;
+    sourceSubtype: string;
+  }
+  interface CardPendingProposalSummary {
+    id: string;
+    anchorTitle: string;
+    verdict: string;
+    evidenceSummary: string;
+    opCount: number;
+    createdAt: string;
+  }
+  const [anchorFetchError, setAnchorFetchError] = useState<string | null>(null);
+  const [anchorsByCard, setAnchorsByCard] = useState<Record<string, CardObservationAnchorItem[]>>({});
+  const [pendingProposalsByCard, setPendingProposalsByCard] = useState<Record<string, CardPendingProposalSummary[]>>({});
+  const [anchorForm, setAnchorForm] = useState({
+    id: '',
+    title: '',
+    due_date: '',
+    check_type: 'mixed' as 'price' | 'financial' | 'market_breadth' | 'macro' | 'mixed',
+    tickers: '',
+    pass_criteria: '',
+    fail_criteria: '',
+    note: '',
+  });
+
+  const anchorsStaleRef = useRef(false);
+  const anchorsLoadedAtRef = useRef<string | null>(null);
+  const anchorsControllerRef = useRef<AbortController | null>(null);
+
+  const refreshAnchorsOverview = useRef<() => Promise<void>>(async () => {});
+  refreshAnchorsOverview.current = async () => {
+    anchorsControllerRef.current?.abort();
+    const request = new AbortController();
+    anchorsControllerRef.current = request;
+    const combined = createCombinedTimeoutSignal(25_000, request.signal);
+    try {
+      const response = await fetch('/api/anchors/overview', {
+        method: 'GET',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-SRW-Client': 'workbench',
+          ...getWorkspaceHeaders(),
+        },
+        signal: combined.signal,
+      });
+      const data = await parseSafeJsonResponse<any>(response, '观察锚接口返回无效数据');
+      if (request.signal.aborted) return;
+      setAnchorFetchError(null);
+      const aMap: Record<string, CardObservationAnchorItem[]> = {};
+      for (const a of data.anchors || []) {
+        if (a.sourceType !== 'methodology') continue;
+        const cid = String(a.entityRef?.id || String(a.sourceRef || '').replace(/\D/g, '')).padStart(3, '0');
+        if (!aMap[cid]) aMap[cid] = [];
+        const rawIdMatch = String(a.anchorId || '').match(/^method:\d{3}:(.+)$/);
+        let parsedRaw: any = {};
+        try {
+          parsedRaw = JSON.parse(a.rawContext || '{}');
+        } catch {
+          parsedRaw = {};
+        }
+        aMap[cid].push({
+          anchorId: a.anchorId,
+          id: parsedRaw.id || (rawIdMatch ? rawIdMatch[1] : a.anchorId),
+          title: parsedRaw.title || String(a.title || '').replace(/^\[卡\d{3}\]\s*/, ''),
+          dueDate: a.dueDate || null,
+          checkType: a.checkType || 'mixed',
+          tickers: Array.isArray(a.tickers) ? a.tickers : [],
+          passCriteria: a.passCriteria || '',
+          failCriteria: a.failCriteria || '',
+          note: parsedRaw.note || '',
+          urgency: a.urgency || 'open',
+          status: a.status || 'open',
+          sourceSubtype: a.sourceSubtype || 'explicit_anchor',
+        });
+      }
+      const pMap: Record<string, CardPendingProposalSummary[]> = {};
+      for (const p of data.proposals || []) {
+        if (p.status !== 'pending') continue;
+        const touched = new Set<string>(Array.isArray(p.linkedMethodIds) ? p.linkedMethodIds : []);
+        for (const op of p.proposedOperations || []) {
+          if (String(op?.action || '').startsWith('methodology.') && op?.payload?.cardId) {
+            touched.add(String(op.payload.cardId).replace(/\D/g, '').padStart(3, '0'));
+          }
+        }
+        for (const cid of touched) {
+          if (!pMap[cid]) pMap[cid] = [];
+          pMap[cid].push({
+            id: p.id,
+            anchorTitle: p.anchorTitle || p.anchorId,
+            verdict: p.verdict || 'inconclusive',
+            evidenceSummary: p.evidenceSummary || '',
+            opCount: Array.isArray(p.proposedOperations) ? p.proposedOperations.length : 0,
+            createdAt: p.createdAt || '',
+          });
+        }
+      }
+      setAnchorsByCard(aMap);
+      setPendingProposalsByCard(pMap);
+    } catch (error) {
+      if (request.signal.aborted) return;
+      setAnchorsByCard({});
+      setPendingProposalsByCard({});
+      setAnchorFetchError(
+        combined.didTimeout()
+          ? '加载观察锚超时（>25s）'
+          : error instanceof Error
+          ? error.message
+          : String(error)
+      );
+    } finally {
+      combined.cleanup();
+    }
+  };
+
+  useEffect(() => {
+    const onAnchorsChanged = () => {
+      if (!effectiveActiveRef.current) {
+        anchorsStaleRef.current = true;
+        return;
+      }
+      void refreshAnchorsOverview.current();
+    };
+    window.addEventListener('srw-anchors-changed', onAnchorsChanged);
+    return () => {
+      window.removeEventListener('srw-anchors-changed', onAnchorsChanged);
+      anchorsControllerRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    const loadedAtChanged =
+      anchorsLoadedAtRef.current !== null && anchorsLoadedAtRef.current !== workspace.loadedAt;
+    if (!effectiveActive) {
+      if (loadedAtChanged) {
+        anchorsStaleRef.current = true;
+      }
+      anchorsControllerRef.current?.abort();
+      return;
+    }
+    if (anchorsLoadedAtRef.current === null || anchorsStaleRef.current || loadedAtChanged) {
+      anchorsLoadedAtRef.current = workspace.loadedAt;
+      anchorsStaleRef.current = false;
+      void refreshAnchorsOverview.current();
+    }
+  }, [effectiveActive, workspace.loadedAt]);
 
   // Form states
-  const [newCardForm, setNewCardForm] = useState({
-    system: '',
-    topic: '',
-    batchNote: '日常研学入库',
-    newSectionTitle: '',
-    coreThesis: '',
-    logicChain: '',
-    applicableConditions: '',
-    invalidationSignals: '',
-    historicalCases: '',
-    credibility: '0.5',
-    source: '',
-  });
+  const [newCardForm, setNewCardForm] = useState(() => methodDraft());
   const [amendForm, setAmendForm] = useState({ batchNote: '日常增订', content: '' });
   const [credForm, setCredForm] = useState({ delta: 0, shortNote: '', reason: '' });
-  const [rawEditForm, setRawEditForm] = useState({ summary: '', rawMarkdown: '' });
+  const [rawEditForm, setRawEditForm] = useState({ cardId: '', summary: '', rawMarkdown: '', expectedTargetSha256: '' });
   const [conflictForm, setConflictForm] = useState({ title: '', sides: '', conflictPoint: '', resolution: '' });
 
   useEffect(() => {
     if (initialDraftNote && initialDraftNote.target === 'method') {
       const symTag = initialDraftNote.symbol ? ` · ${initialDraftNote.symbol}` : '';
       setSubView('cards');
-      setNewCardForm((prev) => ({
-        ...prev,
+      setNewCardForm({
+        ...methodDraft(),
         topic: `${initialDraftNote.tag}${symTag}`,
         coreThesis: initialDraftNote.text,
-        source: `盘中闪念速记 (${initialDraftNote.createdAt.slice(0, 16).replace('T', ' ')})`,
-      }));
+        source: `盘中闪念速记 (${quickNoteTime(initialDraftNote.createdAt)})`,
+      });
       setShowCreateCard(true);
       onDraftNoteAccepted?.(initialDraftNote.noteId, 'method');
       onConsumeInitial?.();
@@ -257,18 +502,26 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
   }, [initialCardId, initialConflictId, initialModal, initialDraftNote, onDraftNoteAccepted, onConsumeInitial]);
 
   const filteredCards = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return methodology.cards.filter((c) => {
       if (sectionFilter !== 'ALL' && c.sectionTitle !== sectionFilter) return false;
       if (credFilter === 'HIGH' && (c.credibilityScore ?? 0) < 0.7) return false;
       if (credFilter === 'MID' && ((c.credibilityScore ?? 0) < 0.5 || (c.credibilityScore ?? 0) >= 0.7)) return false;
       if (credFilter === 'LOW' && (c.credibilityScore ?? 1) >= 0.5) return false;
-      if (credFilter === 'REVIEWS' && c.reviewLogs.length === 0) return false;
-      if (credFilter === 'AMENDED' && c.amendments.length === 0) return false;
+      if (credFilter === 'REVIEWS' && (c.reviewCount ?? c.reviewHistoryTotal ?? c.reviewLogs.length) === 0) return false;
+      if (credFilter === 'AMENDED' && (c.amendmentCount ?? c.amendments.length) === 0) return false;
       if (credFilter === 'VERIFY' && !c.isPendingVerify) return false;
       if (domainFilter !== 'ALL' && !(c.v2Meta?.domains || []).includes(domainFilter)) return false;
       if (regimeFilter !== 'ALL' && !(c.v2Meta?.regimes || []).includes(regimeFilter)) return false;
       if (horizonFilter !== 'ALL' && !(c.v2Meta?.horizons || []).includes(horizonFilter)) return false;
+      if (subsystemFilter !== 'ALL') {
+        const subs = c.v2Meta?.subsystems || [];
+        if (subsystemFilter === 'UNMAPPED') {
+          if (subs.length > 0) return false;
+        } else if (!subs.includes(subsystemFilter)) {
+          return false;
+        }
+      }
       if (!q) return true;
       return (
         c.id.includes(q) ||
@@ -276,10 +529,10 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
         c.system.toLowerCase().includes(q) ||
         c.coreThesis.toLowerCase().includes(q) ||
         c.source.toLowerCase().includes(q) ||
-        c.rawMarkdown.toLowerCase().includes(q)
+        (c.rawMarkdown || '').toLowerCase().includes(q)
       );
     });
-  }, [methodology.cards, search, sectionFilter, credFilter, domainFilter, regimeFilter, horizonFilter]);
+  }, [methodology.cards, deferredSearch, sectionFilter, credFilter, domainFilter, regimeFilter, horizonFilter, subsystemFilter]);
 
   const selectedCard: MethodologyCard | undefined =
     methodology.cards.find((c) => c.id === selectedCardId) || filteredCards[0];
@@ -287,13 +540,118 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
   const selectedConflict =
     methodology.conflicts.find((c) => c.id === selectedConflictId) || methodology.conflicts[0];
 
+  // 按需详情补水（< 3ms）：在 mode=index 轻快照下选中任意方法论卡片或冲突时立即拉取完整正文、全部复盘与增订轨迹
+  useEffect(() => {
+    if (!effectiveActive || subView !== 'cards' || !selectedCard || !onHydrateEntity) return;
+    if (
+      selectedCard.detailOmitted ||
+      selectedCard.rawMarkdownOmitted ||
+      (!selectedCard.isRevoked && !selectedCard.rawMarkdown)
+    ) {
+      void onHydrateEntity('methodology', selectedCard.id);
+    }
+  }, [
+    effectiveActive,
+    subView,
+    selectedCard?.id,
+    selectedCard?.detailOmitted,
+    selectedCard?.rawMarkdownOmitted,
+    selectedCard?.rawMarkdown,
+    selectedCard?.isRevoked,
+    onHydrateEntity,
+  ]);
+
+  useEffect(() => {
+    if (!effectiveActive || subView !== 'conflicts' || !selectedConflict || !onHydrateEntity) return;
+    if (
+      selectedConflict.detailOmitted ||
+      selectedConflict.rawMarkdownOmitted ||
+      !selectedConflict.rawMarkdown
+    ) {
+      void onHydrateEntity('conflict', String(selectedConflict.id));
+    }
+  }, [
+    effectiveActive,
+    subView,
+    selectedConflict?.id,
+    selectedConflict?.detailOmitted,
+    selectedConflict?.rawMarkdownOmitted,
+    selectedConflict?.rawMarkdown,
+    onHydrateEntity,
+  ]);
+
+  useEffect(() => {
+    if (!effectiveActive || workspace.mode !== 'index' || !onEnsureFullWorkspace) return;
+    if (
+      showAiIngest ||
+      showCreateCard ||
+      showAmendModal ||
+      showCredModal ||
+      showRawEditModal ||
+      showCreateConflict ||
+      subView === 'graph' ||
+      subView === 'logs' ||
+      search.trim().length >= 1 ||
+      deferredSearch.trim().length >= 1
+    ) {
+      void onEnsureFullWorkspace();
+    }
+  }, [
+    effectiveActive,
+    workspace.mode,
+    showAiIngest,
+    showCreateCard,
+    showAmendModal,
+    showCredModal,
+    showRawEditModal,
+    showCreateConflict,
+    subView,
+    search,
+    deferredSearch,
+    onEnsureFullWorkspace,
+  ]);
+
   const cardBacklinks = selectedCard ? backlinks.methodBacklinks[selectedCard.id] || [] : [];
 
-  const openRawEditor = () => {
+  const siblingCards = useMemo(() => {
+    if (!selectedCard) return [];
+    const sameSystem = methodology.cards.filter(
+      (c) => c.id !== selectedCard.id && !c.isRevoked && (c.sectionTitle === selectedCard.sectionTitle || c.system === selectedCard.system)
+    );
+    return sameSystem.slice(0, 8);
+  }, [methodology.cards, selectedCard]);
+
+  const openRawEditor = async () => {
     if (!selectedCard) return;
+    const targetCardId = selectedCard.id;
+    let rawMd = selectedCard.rawMarkdown;
+    let expectedTargetSha256 = '';
+    if (workspace.kbMode === 'v2') {
+      try {
+        const detail = await api.getWorkspaceCard('methodology', targetCardId);
+        if (!detail.editSource?.sha256 || !detail.editSource.rawMarkdown) throw new Error();
+        rawMd = detail.editSource.rawMarkdown;
+        expectedTargetSha256 = detail.editSource.sha256;
+      } catch {
+        onToast(t('无法载入卡片原件，请刷新后重试。', 'Unable to load source. Refresh and try again.'));
+        return;
+      }
+    }
+    const wasOmitted = Boolean(
+      selectedCard.detailOmitted || selectedCard.rawMarkdownOmitted || (selectedCard as any).rawContentOmitted
+    );
+    if (!expectedTargetSha256 && (wasOmitted || !rawMd) && onHydrateEntity) {
+      const detail = await onHydrateEntity('methodology', targetCardId);
+      rawMd = detail?.item?.rawMarkdown || detail?.rawMarkdown || detail?.rawContent || rawMd;
+    }
+    if (!rawMd || (wasOmitted && !rawMd.trim())) {
+      onToast(`加载卡片 ${targetCardId} 完整原文失败，已阻止打开空白编辑器以防误覆盖`);
+      return;
+    }
     setRawEditForm({
-      summary: `定向修订卡片 ${selectedCard.id}`,
-      rawMarkdown: selectedCard.rawMarkdown,
+      cardId: targetCardId,
+      summary: `定向修订卡片 ${targetCardId}`,
+      rawMarkdown: rawMd, expectedTargetSha256,
     });
     setShowRawEditModal(true);
   };
@@ -303,12 +661,27 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
     setShowCredModal(true);
   };
 
-  const credBadgeClass = (score: number | null) => {
-    if (score === null) return 'badge-muted';
-    if (score >= 0.8) return 'badge-emerald';
-    if (score >= 0.65) return 'badge-navy';
-    if (score >= 0.45) return 'badge-amber';
-    return 'badge-crimson';
+  const credColor = (score: number | null) => {
+    if (score === null) return 'var(--text-muted)';
+    if (score >= 0.8) return 'var(--emerald)';
+    if (score >= 0.65) return 'var(--navy)';
+    if (score >= 0.45) return 'var(--amber)';
+    return 'var(--crimson)';
+  };
+
+  const credDotClass = (score: number | null) => {
+    if (score === null) return 'cockpit-dot-muted';
+    if (score >= 0.8) return 'cockpit-dot-emerald';
+    if (score >= 0.65) return 'cockpit-dot-navy';
+    if (score >= 0.45) return 'cockpit-dot-amber';
+    return 'cockpit-dot-crimson';
+  };
+
+  const activeFilterStyle: React.CSSProperties = {
+    borderColor: 'var(--navy)',
+    background: 'var(--navy-soft)',
+    color: 'var(--navy)',
+    fontWeight: 600,
   };
 
   return (
@@ -318,7 +691,7 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
         style={{
           padding: '10px 22px',
           background: 'var(--bg-elev)',
-          borderBottom: '1px solid var(--border)',
+          borderBottom: '1px solid var(--border-strong)',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -326,7 +699,7 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
           flexWrap: 'wrap',
         }}
       >
-        <div className="seg-tabs">
+        <div className="seg-tabs" style={{ flexWrap: 'wrap', maxWidth: '100%' }}>
           <button
             type="button"
             className={`seg-tab ${subView === 'cards' ? 'active' : ''}`}
@@ -334,6 +707,15 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
           >
             <BookOpen size={14} /> {t('方法论卡片', 'Methodology Cards')} ({methodology.stats.totalTitles})
           </button>
+          {viewStyle === 'neural' && (
+            <button
+              type="button"
+              className={`seg-tab ${subView === 'graph' ? 'active' : ''}`}
+              onClick={() => setSubView('graph')}
+            >
+              <Network size={14} /> {t('神经元图谱', 'Neural Graph')}
+            </button>
+          )}
           <button
             type="button"
             className={`seg-tab ${subView === 'conflicts' ? 'active' : ''}`}
@@ -350,30 +732,52 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
           </button>
         </div>
 
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => {
-              setIngestInitialMode('voice');
-              setShowAiIngest(true);
-            }}
-            title={t('实时语音口述或上传录音，一键清洗并 AI 转化为方法论卡片', 'Voice dictation or audio-to-card AI ingestion')}
-          >
-            <Mic size={14} color="var(--amber)" /> {t('语音输入转化', 'Voice Ingest')}
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => {
-              setIngestInitialMode('document');
-              setShowAiIngest(true);
-            }}
-          >
-            <Sparkles size={14} color="var(--navy)" /> {t('AI 文献/文档转化', 'AI Doc Ingest')}
-          </button>
+        <div className="cockpit-actions">
+          <div className="cockpit-action-group" role="group" aria-label={t('视图版本切换', 'View version toggle')}>
+            <button
+              type="button"
+              className="cockpit-seg-btn"
+              style={viewStyle === 'classic' ? { background: 'var(--navy-soft)', color: 'var(--navy)' } : undefined}
+              onClick={() => setViewStyle('classic')}
+              title={t('切换至原版简洁视图（标签筛选 + 紧凑引用芯片 + 精简预览）', 'Switch to Classic compact view')}
+            >
+              {t('经典版', 'Classic')}
+            </button>
+            <button
+              type="button"
+              className="cockpit-seg-btn"
+              style={viewStyle === 'neural' ? { background: 'var(--navy-soft)', color: 'var(--navy)' } : undefined}
+              onClick={() => setViewStyle('neural')}
+              title={t('切换至神经网络版（交互式网状图 + 局部引用图谱 + 三段式溯源）', 'Switch to Neural Graph view')}
+            >
+              <Network size={12} /> {t('神经网版', 'Neural')}
+            </button>
+          </div>
+          <div className="cockpit-action-group">
+            <button
+              type="button"
+              className="cockpit-seg-btn"
+              onClick={() => {
+                setIngestInitialMode('voice');
+                setShowAiIngest(true);
+              }}
+              title={t('实时语音口述或上传录音，一键清洗并 AI 转化为方法论卡片', 'Voice dictation or audio-to-card AI ingestion')}
+            >
+              <Mic size={13} color="var(--text-muted)" /> {t('语音输入转化', 'Voice Ingest')}
+            </button>
+            <button
+              type="button"
+              className="cockpit-seg-btn"
+              onClick={() => {
+                setIngestInitialMode('document');
+                setShowAiIngest(true);
+              }}
+            >
+              <Sparkles size={13} color="var(--text-muted)" /> {t('AI 文献/文档转化', 'AI Doc Ingest')}
+            </button>
+          </div>
           {subView === 'conflicts' ? (
-            <button type="button" className="btn btn-danger btn-sm" onClick={() => setShowCreateConflict(true)}>
+            <button type="button" className="btn btn-primary btn-sm" onClick={() => setShowCreateConflict(true)}>
               <Plus size={14} /> {t('新增冲突', 'New Conflict')} #{methodology.stats.nextConflictId}
             </button>
           ) : (
@@ -388,7 +792,7 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
       {subView === 'cards' && (
         <div className="split-workbench">
           <div className="list-pane">
-            <div className="list-pane-header">
+            <div className="list-pane-header" style={{ flexShrink: 0, maxHeight: '52%', overflowY: 'auto' }}>
               <div style={{ position: 'relative' }}>
                 <Search
                   size={14}
@@ -431,8 +835,13 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                   <button
                     key={k}
                     type="button"
-                    className={`btn btn-sm ${credFilter === k ? 'btn-primary' : ''}`}
-                    style={{ padding: '2px 8px', fontSize: 11.5 }}
+                    className="btn btn-sm"
+                    style={{
+                      padding: '2px 8px',
+                      fontSize: 11.5,
+                      borderRadius: 4,
+                      ...(credFilter === k ? activeFilterStyle : {}),
+                    }}
                     onClick={() => setCredFilter(k)}
                   >
                     {label}
@@ -440,60 +849,124 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                 ))}
               </div>
 
-              {/* KB v2 正交维度筛选条（domain / regime / horizon） */}
+              {/* KB v2 神经元网状图 / 正交维度筛选（学习 HLG v2.1 三层交互图谱） */}
               {hasV2Meta &&
                 (orthogonalOptions.domains.length > 0 ||
                   orthogonalOptions.regimes.length > 0 ||
                   orthogonalOptions.horizons.length > 0) && (
-                  <div
-                    style={{
-                      padding: '6px 8px',
-                      borderRadius: 7,
-                      background: 'var(--bg-soft)',
-                      border: '1px solid var(--border)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 5,
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                  <div className="neural-sidebar-box">
+                    <div className="neural-sidebar-bar" style={{ flexWrap: 'wrap', rowGap: 4 }}>
                       <button
                         type="button"
+                        className="neural-sidebar-label"
                         onClick={() => setShowOrthoFilters((v) => !v)}
-                        style={{
-                          border: 'none',
-                          background: 'transparent',
-                          cursor: 'pointer',
-                          padding: 0,
-                          fontSize: 11,
-                          fontWeight: 700,
-                          color: 'var(--teal)',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 4,
-                        }}
                       >
                         {showOrthoFilters ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                        {t('KB v2 正交维度筛选', 'KB v2 Orthogonal Filters')}
+                        {orthoViewMode === 'neural' && <Network size={11} />}
+                        {t('投研维度筛选', 'Strategy Filters')}
                       </button>
-                      {(domainFilter !== 'ALL' || regimeFilter !== 'ALL' || horizonFilter !== 'ALL') && (
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          style={{ padding: '0px 6px', fontSize: 10.5 }}
-                          onClick={() => {
-                            setDomainFilter('ALL');
-                            setRegimeFilter('ALL');
-                            setHorizonFilter('ALL');
-                          }}
-                        >
-                          {t('清空', 'Reset')}
-                        </button>
-                      )}
+
+                      <div className="neural-sidebar-tools" style={{ flexWrap: 'wrap' }}>
+                        {playbooksList.length > 0 && (
+                          <button
+                            type="button"
+                            className="cockpit-link-btn"
+                            style={{ padding: '0 4px', fontSize: 10.5, color: 'var(--teal)' }}
+                            onClick={() => openPlaybookReader(playbooksList[0].file)}
+                            title={t('查阅专题战术手册', 'Open Strategy Playbooks')}
+                          >
+                            <BookOpen size={10} /> {t(`手册 (${playbooksList.length})`, `Playbooks (${playbooksList.length})`)}
+                          </button>
+                        )}
+                        {showOrthoFilters && (
+                          <div className="neural-mini-toggle" role="group" aria-label={t('筛选视图切换', 'Filter view mode')}>
+                            <button
+                              type="button"
+                              className={orthoViewMode === 'neural' ? 'active' : ''}
+                              onClick={() => setOrthoViewMode('neural')}
+                            >
+                              {t('网状图', 'Mesh')}
+                            </button>
+                            <button
+                              type="button"
+                              className={orthoViewMode === 'tags' ? 'active' : ''}
+                              onClick={() => setOrthoViewMode('tags')}
+                            >
+                              {t('标签', 'Tags')}
+                            </button>
+                          </div>
+                        )}
+                        {(domainFilter !== 'ALL' || regimeFilter !== 'ALL' || horizonFilter !== 'ALL' || subsystemFilter !== 'ALL') && (
+                          <button
+                            type="button"
+                            className="cockpit-link-btn"
+                            style={{ padding: '0 3px', fontSize: 10.5, color: 'var(--crimson)' }}
+                            onClick={() => {
+                              setDomainFilter('ALL');
+                              setRegimeFilter('ALL');
+                              setHorizonFilter('ALL');
+                              setSubsystemFilter('ALL');
+                            }}
+                          >
+                            {t('清空', 'Reset')}
+                          </button>
+                        )}
+                      </div>
                     </div>
 
-                    {showOrthoFilters && (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                    {showOrthoFilters && orthoViewMode === 'neural' && (
+                      <NeuralTaxonomyGraph
+                        mode="compact"
+                        workspace={workspace}
+                        cards={methodology.cards}
+                        filters={{
+                          subsystem: subsystemFilter,
+                          domain: domainFilter,
+                          regime: regimeFilter,
+                          horizon: horizonFilter,
+                        }}
+                        onChangeFilters={(patch) => {
+                          if (patch.subsystem !== undefined) setSubsystemFilter(patch.subsystem);
+                          if (patch.domain !== undefined) setDomainFilter(patch.domain);
+                          if (patch.regime !== undefined) setRegimeFilter(patch.regime);
+                          if (patch.horizon !== undefined) setHorizonFilter(patch.horizon);
+                        }}
+                        onResetFilters={() => {
+                          setSubsystemFilter('ALL');
+                          setDomainFilter('ALL');
+                          setRegimeFilter('ALL');
+                          setHorizonFilter('ALL');
+                        }}
+                        onOpenWorkbench={() => setSubView('graph')}
+                        onOpenEntity={onOpenEntity}
+                        domainLabels={DOMAIN_LABELS}
+                        regimeLabels={REGIME_LABELS}
+                        horizonLabels={HORIZON_LABELS}
+                        subsystemLabels={SUBSYSTEM_LABELS}
+                      />
+                    )}
+
+                    {showOrthoFilters && orthoViewMode === 'tags' && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 5, maxHeight: 170, overflowY: 'auto', paddingRight: 2 }}>
+                        <div style={{ display: 'flex', gap: 3, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <span style={{ fontSize: 10, color: 'var(--text-muted)', marginRight: 2 }}>{t('子系统', 'Sub')}:</span>
+                          {(['S1', 'S2', 'S3', 'S4', 'S5'] as const).map((sub) => (
+                            <button
+                              key={sub}
+                              type="button"
+                              className="btn btn-sm"
+                              style={{
+                                padding: '1px 6px',
+                                fontSize: 10.5,
+                                borderRadius: 4,
+                                ...(subsystemFilter === sub ? activeFilterStyle : {}),
+                              }}
+                              onClick={() => setSubsystemFilter((cur) => (cur === sub ? 'ALL' : sub))}
+                            >
+                              {t(SUBSYSTEM_LABELS[sub][0], SUBSYSTEM_LABELS[sub][1])}
+                            </button>
+                          ))}
+                        </div>
                         {orthogonalOptions.domains.length > 0 && (
                           <div style={{ display: 'flex', gap: 3, flexWrap: 'wrap', alignItems: 'center' }}>
                             <span style={{ fontSize: 10, color: 'var(--text-muted)', marginRight: 2 }}>{t('领域', 'Dom')}:</span>
@@ -501,8 +974,13 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                               <button
                                 key={d}
                                 type="button"
-                                className={`btn btn-sm ${domainFilter === d ? 'btn-teal' : ''}`}
-                                style={{ padding: '1px 6px', fontSize: 10.5 }}
+                                className="btn btn-sm"
+                                style={{
+                                  padding: '1px 6px',
+                                  fontSize: 10.5,
+                                  borderRadius: 4,
+                                  ...(domainFilter === d ? activeFilterStyle : {}),
+                                }}
                                 onClick={() => setDomainFilter((cur) => (cur === d ? 'ALL' : d))}
                               >
                                 {formatDomain(d)}
@@ -517,8 +995,13 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                               <button
                                 key={r}
                                 type="button"
-                                className={`btn btn-sm ${regimeFilter === r ? 'btn-amber' : ''}`}
-                                style={{ padding: '1px 6px', fontSize: 10.5 }}
+                                className="btn btn-sm"
+                                style={{
+                                  padding: '1px 6px',
+                                  fontSize: 10.5,
+                                  borderRadius: 4,
+                                  ...(regimeFilter === r ? activeFilterStyle : {}),
+                                }}
                                 onClick={() => setRegimeFilter((cur) => (cur === r ? 'ALL' : r))}
                               >
                                 {formatRegime(r)}
@@ -533,8 +1016,13 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                               <button
                                 key={h}
                                 type="button"
-                                className={`btn btn-sm ${horizonFilter === h ? 'btn-primary' : ''}`}
-                                style={{ padding: '1px 6px', fontSize: 10.5 }}
+                                className="btn btn-sm"
+                                style={{
+                                  padding: '1px 6px',
+                                  fontSize: 10.5,
+                                  borderRadius: 4,
+                                  ...(horizonFilter === h ? activeFilterStyle : {}),
+                                }}
                                 onClick={() => setHorizonFilter((cur) => (cur === h ? 'ALL' : h))}
                               >
                                 {formatHorizon(h)}
@@ -570,13 +1058,31 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                   onClick={() => setSelectedCardId(c.id)}
                 >
                   <div className="list-card-top">
-                    <span className="badge badge-navy mono">卡片 {c.id}</span>
-                    <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
-                      {c.isRevoked && <span className="badge badge-crimson">撤销</span>}
-                      {c.isArchived && <span className="badge badge-violet">封存</span>}
-                      {c.isHighPaused && <span className="badge badge-amber">高位暂停</span>}
+                    <span className="cockpit-feed-id" style={{ color: 'var(--navy)' }}>
+                      卡片 {c.id}
+                    </span>
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      {c.isRevoked && (
+                        <span className="cockpit-status cockpit-status-crimson" style={{ fontSize: 11 }}>
+                          <span className="cockpit-dot cockpit-dot-crimson" />撤销
+                        </span>
+                      )}
+                      {c.isArchived && (
+                        <span className="cockpit-status cockpit-status-violet" style={{ fontSize: 11 }}>
+                          <span className="cockpit-dot cockpit-dot-violet" />封存
+                        </span>
+                      )}
+                      {c.isHighPaused && (
+                        <span className="cockpit-status cockpit-status-amber" style={{ fontSize: 11 }}>
+                          <span className="cockpit-dot cockpit-dot-amber" />高位暂停
+                        </span>
+                      )}
                       {!c.isRevoked && (
-                        <span className={`badge num ${credBadgeClass(c.credibilityScore)}`}>
+                        <span
+                          className="cockpit-status mono num"
+                          style={{ fontSize: 11.5, color: credColor(c.credibilityScore) }}
+                        >
+                          <span className={`cockpit-dot ${credDotClass(c.credibilityScore)}`} />
                           {c.credibilityScore ?? '-'}
                         </span>
                       )}
@@ -585,19 +1091,19 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                   <div className="list-card-title">{c.title}</div>
                   <div className="list-card-sub">
                     <span>{c.system}</span>
-                    {c.reviewLogs.length > 0 && (
-                      <span className="badge badge-muted" style={{ fontSize: 10.5 }}>
-                        复盘 {c.reviewLogs.length}
+                    {(c.reviewCount ?? c.reviewHistoryTotal ?? c.reviewLogs.length) > 0 && (
+                      <span className="mono num" style={{ fontSize: 11 }}>
+                        · 复盘 {c.reviewCount ?? c.reviewHistoryTotal ?? c.reviewLogs.length}
                       </span>
                     )}
                     {c.v2Meta && (c.v2Meta.independentChains || 0) > 0 && (
-                      <span className="badge badge-teal num" style={{ fontSize: 10 }}>
-                        {t(`独立链 ${c.v2Meta.independentChains}`, `${c.v2Meta.independentChains} chains`)}
+                      <span className="mono num" style={{ fontSize: 11, color: 'var(--teal)' }}>
+                        · {t(`独立链 ${c.v2Meta.independentChains}`, `${c.v2Meta.independentChains} chains`)}
                       </span>
                     )}
-                    {c.amendments.length > 0 && (
-                      <span className="badge badge-muted" style={{ fontSize: 10.5 }}>
-                        增订 {c.amendments.length}
+                    {(c.amendmentCount ?? c.amendments.length) > 0 && (
+                      <span className="mono num" style={{ fontSize: 11 }}>
+                        · 增订 {c.amendmentCount ?? c.amendments.length}
                       </span>
                     )}
                   </div>
@@ -611,145 +1117,266 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
             {!selectedCard ? (
               <div className="empty-state">请从左侧选择一张方法论卡片</div>
             ) : (
-              <div style={{ maxWidth: 920 }}>
+              <div className="detail-canvas">
                 {/* 卡片头部 */}
-                <div className="panel panel-pad" style={{ marginBottom: 14 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 14, flexWrap: 'wrap' }}>
-                    <div style={{ flex: 1, minWidth: 260 }}>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
-                        <span className="badge badge-navy mono">卡片 {selectedCard.id}</span>
-                        <span className="badge badge-muted">{selectedCard.system}</span>
-                        <span className={`badge num ${credBadgeClass(selectedCard.credibilityScore)}`}>
-                          可信度 {selectedCard.credibilityScore ?? '-'}
-                        </span>
-                        {selectedCard.v2Meta?.cardKind && (
-                          <span className="badge badge-muted mono" style={{ fontSize: 10.5 }}>
-                            {selectedCard.v2Meta.cardKind}
+                <div className="cockpit-sheet" style={{ marginBottom: 14 }}>
+                  <div className="panel-pad">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 14, flexWrap: 'wrap' }}>
+                      <div style={{ flex: 1, minWidth: 'min(100%, 240px)' }}>
+                        <div className="cockpit-meta-strip" style={{ marginBottom: 8, gap: '6px 10px' }}>
+                          <span className="mono" style={{ fontWeight: 700, color: 'var(--navy)', fontSize: 12 }}>
+                            卡片 {selectedCard.id}
                           </span>
-                        )}
-                        {selectedCard.v2Meta?.verificationTier && (
+                          <span className="cockpit-meta-sep" aria-hidden="true" />
+                          <span style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>{selectedCard.system}</span>
+                          <span className="cockpit-meta-sep" aria-hidden="true" />
                           <span
-                            className={`badge mono ${
-                              /gold|high|verified|core|tier_1|tier1/i.test(selectedCard.v2Meta.verificationTier)
-                                ? 'badge-emerald'
-                                : /mid|tier_2|tier2|active/i.test(selectedCard.v2Meta.verificationTier)
-                                ? 'badge-teal'
-                                : 'badge-amber'
-                            }`}
-                            style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                            className="cockpit-status mono num"
+                            style={{ fontSize: 12, color: credColor(selectedCard.credibilityScore) }}
                           >
-                            <Award size={11} /> {selectedCard.v2Meta.verificationTier}
+                            <span className={`cockpit-dot ${credDotClass(selectedCard.credibilityScore)}`} />
+                            可信度 {selectedCard.credibilityScore ?? '-'}
                           </span>
-                        )}
-                        {selectedCard.v2Meta && typeof selectedCard.v2Meta.independentChains === 'number' && (
-                          <span className="badge badge-teal num">
-                            {t(`独立证据链 ${selectedCard.v2Meta.independentChains}`, `${selectedCard.v2Meta.independentChains} Indep. Chains`)}
-                          </span>
-                        )}
-                        {selectedCard.v2Meta && typeof selectedCard.v2Meta.reviewEventCount === 'number' && (
-                          <span className="badge badge-amber num">
-                            {t(`复盘事件 ${selectedCard.v2Meta.reviewEventCount}`, `${selectedCard.v2Meta.reviewEventCount} Events`)}
-                          </span>
-                        )}
-                        {selectedCard.isArchived && <span className="badge badge-violet">封存维持</span>}
-                        {selectedCard.isHighPaused && <span className="badge badge-amber">高位暂停上调</span>}
-                        {selectedCard.isPendingVerify && <span className="badge badge-amber">待核</span>}
-                        {selectedCard.isPendingRetire && <span className="badge badge-crimson">【待淘汰】</span>}
-                        {selectedCard.isRevoked && <span className="badge badge-crimson">已撤销保留编号</span>}
-                      </div>
-                      <h2 style={{ margin: '0 0 6px', fontSize: 19, lineHeight: 1.35, color: 'var(--text)' }}>
-                        {selectedCard.title}
-                      </h2>
-                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                        归属：{selectedCard.sectionTitle} · 正文行 L{selectedCard.startLine}–L{selectedCard.endLine}
-                        {selectedCard.batchTag ? ` · ${selectedCard.batchTag}` : ''}
+                          {selectedCard.v2Meta && typeof selectedCard.v2Meta.independentChains === 'number' && selectedCard.v2Meta.independentChains > 0 && (
+                            <>
+                              <span className="cockpit-meta-sep" aria-hidden="true" />
+                              <span className="mono num" style={{ fontSize: 11.5, color: 'var(--teal)' }}>
+                                {t(`独立验证 ${selectedCard.v2Meta.independentChains}`, `${selectedCard.v2Meta.independentChains} Chains`)}
+                              </span>
+                            </>
+                          )}
+                          {selectedCard.v2Meta && typeof selectedCard.v2Meta.reviewEventCount === 'number' && selectedCard.v2Meta.reviewEventCount > 0 && (
+                            <>
+                              <span className="cockpit-meta-sep" aria-hidden="true" />
+                              <span className="mono num" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                                {t(`复盘 ${selectedCard.v2Meta.reviewEventCount} 次`, `${selectedCard.v2Meta.reviewEventCount} Reviews`)}
+                              </span>
+                            </>
+                          )}
+                          {selectedCard.isArchived && (
+                            <span className="cockpit-status cockpit-status-violet" style={{ fontSize: 11.5 }}>
+                              <span className="cockpit-dot cockpit-dot-violet" />封存维持
+                            </span>
+                          )}
+                          {selectedCard.isHighPaused && (
+                            <span className="cockpit-status cockpit-status-amber" style={{ fontSize: 11.5 }}>
+                              <span className="cockpit-dot cockpit-dot-amber" />高位暂停上调
+                            </span>
+                          )}
+                          {selectedCard.isPendingVerify && (
+                            <span className="cockpit-status cockpit-status-amber" style={{ fontSize: 11.5 }}>
+                              <span className="cockpit-dot cockpit-dot-amber" />待核
+                            </span>
+                          )}
+                          {selectedCard.isPendingRetire && (
+                            <span className="cockpit-status cockpit-status-crimson" style={{ fontSize: 11.5 }}>
+                              <span className="cockpit-dot cockpit-dot-crimson" />【待淘汰】
+                            </span>
+                          )}
+                          {selectedCard.isRevoked && (
+                            <span className="cockpit-status cockpit-status-crimson" style={{ fontSize: 11.5 }}>
+                              <span className="cockpit-dot cockpit-dot-crimson" />已撤销保留编号
+                            </span>
+                          )}
+                        </div>
+                        <h2 className="cockpit-title" style={{ margin: '0 0 6px', fontSize: 18.5, lineHeight: 1.35 }}>
+                          {selectedCard.title}
+                        </h2>
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                          归属：{selectedCard.sectionTitle} · 正文行 L{selectedCard.startLine}–L{selectedCard.endLine}
+                          {selectedCard.batchTag ? ` · ${selectedCard.batchTag}` : ''}
+                        </div>
+
+                        {selectedCard.v2Meta &&
+                          ((selectedCard.v2Meta.subsystems?.length || 0) > 0 ||
+                            (selectedCard.v2Meta.domains?.length || 0) > 0 ||
+                            (selectedCard.v2Meta.regimes?.length || 0) > 0 ||
+                            (selectedCard.v2Meta.horizons?.length || 0) > 0) && (
+                            <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: 9, paddingTop: 8, borderTop: '1px solid var(--border)' }}>
+                              {(selectedCard.v2Meta.subsystems || []).map((sub) => (
+                                <button
+                                  key={`sub-${sub}`}
+                                  type="button"
+                                  className="btn btn-sm mono"
+                                  style={{ padding: '1px 7px', fontSize: 11, borderRadius: 4, color: 'var(--violet)' }}
+                                  onClick={() => setSubsystemFilter((cur) => (cur === sub ? 'ALL' : sub))}
+                                  title={
+                                    selectedCard.v2Meta?.subsystemSource === 'frontmatter'
+                                      ? t('源卡显式声明的 KB v4.0 子系统', 'Explicit card metadata subsystem')
+                                      : t('由受控领域标签确定性派生（只读视图）', 'Deterministically derived from controlled domains (read-only)')
+                                  }
+                                >
+                                  {SUBSYSTEM_LABELS[sub] ? t(SUBSYSTEM_LABELS[sub][0], SUBSYSTEM_LABELS[sub][1]) : sub}
+                                </button>
+                              ))}
+                              {(selectedCard.v2Meta.domains || []).map((d) => (
+                                <button
+                                  key={`cd-${d}`}
+                                  type="button"
+                                  className="btn btn-sm"
+                                  style={{ padding: '1px 7px', fontSize: 11, borderRadius: 4, color: 'var(--teal)' }}
+                                  onClick={() => setDomainFilter((cur) => (cur === d ? 'ALL' : d))}
+                                >
+                                  {formatDomain(d)}
+                                </button>
+                              ))}
+                              {(selectedCard.v2Meta.regimes || []).map((r) => (
+                                <button
+                                  key={`cr-${r}`}
+                                  type="button"
+                                  className="btn btn-sm"
+                                  style={{ padding: '1px 7px', fontSize: 11, borderRadius: 4, color: 'var(--amber)' }}
+                                  onClick={() => setRegimeFilter((cur) => (cur === r ? 'ALL' : r))}
+                                >
+                                  {formatRegime(r)}
+                                </button>
+                              ))}
+                              {(selectedCard.v2Meta.horizons || []).map((h) => (
+                                <button
+                                  key={`ch-${h}`}
+                                  type="button"
+                                  className="btn btn-sm"
+                                  style={{ padding: '1px 7px', fontSize: 11, borderRadius: 4, color: 'var(--navy)' }}
+                                  onClick={() => setHorizonFilter((cur) => (cur === h ? 'ALL' : h))}
+                                >
+                                  {formatHorizon(h)}
+                                </button>
+                              ))}
+                            </div>
+                          )}
                       </div>
 
-                      {selectedCard.v2Meta &&
-                        ((selectedCard.v2Meta.domains?.length || 0) > 0 ||
-                          (selectedCard.v2Meta.regimes?.length || 0) > 0 ||
-                          (selectedCard.v2Meta.horizons?.length || 0) > 0) && (
-                          <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: 8 }}>
-                            {(selectedCard.v2Meta.domains || []).map((d) => (
-                              <button
-                                key={`cd-${d}`}
-                                type="button"
-                                className="badge badge-teal"
-                                style={{ border: 'none', cursor: 'pointer', fontSize: 10.5 }}
-                                onClick={() => setDomainFilter((cur) => (cur === d ? 'ALL' : d))}
-                              >
-                                {formatDomain(d)}
-                              </button>
-                            ))}
-                            {(selectedCard.v2Meta.regimes || []).map((r) => (
-                              <button
-                                key={`cr-${r}`}
-                                type="button"
-                                className="badge badge-amber"
-                                style={{ border: 'none', cursor: 'pointer', fontSize: 10.5 }}
-                                onClick={() => setRegimeFilter((cur) => (cur === r ? 'ALL' : r))}
-                              >
-                                {formatRegime(r)}
-                              </button>
-                            ))}
-                            {(selectedCard.v2Meta.horizons || []).map((h) => (
-                              <button
-                                key={`ch-${h}`}
-                                type="button"
-                                className="badge badge-navy"
-                                style={{ border: 'none', cursor: 'pointer', fontSize: 10.5 }}
-                                onClick={() => setHorizonFilter((cur) => (cur === h ? 'ALL' : h))}
-                              >
-                                {formatHorizon(h)}
-                              </button>
-                            ))}
+                      {!selectedCard.isRevoked && (
+                        <div className="cockpit-actions">
+                          <div className="cockpit-action-group">
+                            <button
+                              type="button"
+                              className="cockpit-seg-btn"
+                              onClick={() => {
+                                setAmendForm({ batchNote: '日常增订', content: '' });
+                                setShowAmendModal(true);
+                              }}
+                            >
+                              <GitBranch size={12} /> 追加增订
+                            </button>
+                            <button type="button" className="cockpit-seg-btn" onClick={openRawEditor}>
+                              <Edit3 size={12} /> 原文编辑
+                            </button>
                           </div>
-                        )}
+                          <button type="button" className="btn btn-primary btn-sm" onClick={openCredModal}>
+                            <Scale size={13} /> 复盘调可信度
+                          </button>
+                        </div>
+                      )}
                     </div>
 
-                    {!selectedCard.isRevoked && (
-                      <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap' }}>
-                        <button type="button" className="btn btn-primary btn-sm" onClick={openCredModal}>
-                          <Scale size={13} /> 复盘调可信度
-                        </button>
-                        <button type="button" className="btn btn-sm" onClick={() => { setAmendForm({ batchNote: '日常增订', content: '' }); setShowAmendModal(true); }}>
-                          <GitBranch size={13} /> 追加增订
-                        </button>
-                        <button type="button" className="btn btn-sm" onClick={openRawEditor}>
-                          <Edit3 size={13} /> 原文编辑
-                        </button>
+                    {/* 可信度详情进度条 */}
+                    {!selectedCard.isRevoked && selectedCard.credibilityScore != null && (
+                      <div style={{ marginTop: 12, paddingTop: 11, borderTop: '1px solid var(--border)' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 5 }}>
+                          <span style={{ color: 'var(--text-muted)' }}>可信度原文：{selectedCard.credibilityRaw}</span>
+                          <span className="mono num" style={{ fontWeight: 700, color: credColor(selectedCard.credibilityScore) }}>
+                            {Math.round(selectedCard.credibilityScore * 100)}%
+                          </span>
+                        </div>
+                        <div className="cred-bar-track">
+                          <div
+                            className="cred-bar-fill"
+                            style={{
+                              width: `${Math.round(selectedCard.credibilityScore * 100)}%`,
+                              background:
+                                selectedCard.credibilityScore >= 0.8
+                                  ? 'var(--emerald)'
+                                  : selectedCard.credibilityScore >= 0.6
+                                  ? 'var(--navy)'
+                                  : selectedCard.credibilityScore >= 0.3
+                                  ? 'var(--amber)'
+                                  : 'var(--crimson)',
+                            }}
+                          />
+                        </div>
                       </div>
                     )}
                   </div>
-
-                  {/* 可信度详情进度条 */}
-                  {!selectedCard.isRevoked && (
-                    <div style={{ marginTop: 12, paddingTop: 11, borderTop: '1px solid var(--border)' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 5 }}>
-                        <span style={{ color: 'var(--text-muted)' }}>可信度原文：{selectedCard.credibilityRaw}</span>
-                        <span className="mono" style={{ fontWeight: 700 }}>
-                          {Math.round((selectedCard.credibilityScore ?? 0) * 100)}%
-                        </span>
-                      </div>
-                      <div className="cred-bar-track">
-                        <div
-                          className="cred-bar-fill"
-                          style={{
-                            width: `${Math.round((selectedCard.credibilityScore ?? 0) * 100)}%`,
-                            background:
-                              (selectedCard.credibilityScore ?? 0) >= 0.8
-                                ? 'var(--emerald)'
-                                : (selectedCard.credibilityScore ?? 0) >= 0.6
-                                ? 'var(--navy)'
-                                : (selectedCard.credibilityScore ?? 0) >= 0.3
-                                ? 'var(--amber)'
-                                : 'var(--crimson)',
-                          }}
-                        />
-                      </div>
-                    </div>
-                  )}
                 </div>
+
+                {/* 双栏正文 + 右侧关联/实证/同体系速览（宽屏充分利用，窄屏自动折叠为单列） */}
+                <div className="detail-two-col">
+                  <div className="detail-main-col">
+                    {/* 逻辑机理与风控边界 + 关联专题手册 */}
+                {(selectedCard.v2Meta?.hlgRationale || (selectedCard.v2Meta?.playbookRefs || []).length > 0) && (
+                  <section className="cockpit-sheet" style={{ marginBottom: 12 }}>
+                    <div className="cockpit-sheet-head">
+                      <div className="cockpit-sheet-title-group">
+                        <span className="cockpit-dot cockpit-dot-violet" />
+                        <strong style={{ fontSize: 13, color: 'var(--text)' }}>
+                          {t('逻辑机理与风控边界', 'Logic Mechanism & Risk Boundary')}
+                        </strong>
+                      </div>
+                      {selectedCard.v2Meta?.researchOnly && (
+                        <span className="cockpit-status cockpit-status-amber" style={{ fontSize: 11 }}>
+                          <span className="cockpit-dot cockpit-dot-amber" />
+                          {t('前置条件待补 · 仅供研究参考', 'Preconditions pending · Research only')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="panel-pad">
+                      {selectedCard.v2Meta?.hlgRationale && (
+                        <div className="cockpit-grid-3" style={{ gap: 12, fontSize: 12 }}>
+                          <div style={{ borderTop: '1px solid var(--border)', paddingTop: 8 }}>
+                            <div style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 700 }}>{t('传导机制', 'Mechanism')}</div>
+                            <div style={{ marginTop: 3, color: 'var(--text-secondary)', lineHeight: 1.55 }}>{selectedCard.v2Meta.hlgRationale.mechanism || '—'}</div>
+                          </div>
+                          <div style={{ borderTop: '1px solid var(--border)', paddingTop: 8 }}>
+                            <div style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 700 }}>{t('前置条件', 'Preconditions')}</div>
+                            <div style={{ marginTop: 3, color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+                              {selectedCard.v2Meta.hlgRationale.preconditions.length > 0
+                                ? selectedCard.v2Meta.hlgRationale.preconditions.join('；')
+                                : t('未声明', 'None declared')}
+                            </div>
+                          </div>
+                          <div style={{ borderTop: '1px solid var(--border)', paddingTop: 8 }}>
+                            <div style={{ fontSize: 11, color: 'var(--crimson)', fontWeight: 700 }}>{t('失效触发', 'Invalidation')}</div>
+                            <div style={{ marginTop: 3, color: 'var(--text)', lineHeight: 1.55 }}>{selectedCard.v2Meta.hlgRationale.invalidationTrigger || '—'}</div>
+                          </div>
+                        </div>
+                      )}
+                      {(selectedCard.v2Meta?.playbookRefs || []).length > 0 && (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 10, paddingTop: 9, borderTop: '1px solid var(--border)' }}>
+                          {selectedCard.v2Meta!.playbookRefs!.map((ref) => {
+                            const normRef = ref.trim();
+                            const exact = playbooksList.find(
+                              (p) => p.file === normRef || p.file === `${normRef}.md` || p.file.replace(/\.md$/i, '') === normRef
+                            );
+                            const fuzzyMatches = exact
+                              ? [exact]
+                              : playbooksList.filter((p) => p.file.startsWith(`${normRef}_`) || p.file.startsWith(`${normRef}-`));
+                            const matched = fuzzyMatches.length === 1 ? fuzzyMatches[0] : null;
+                            return (
+                              <button
+                                key={ref}
+                                type="button"
+                                className="btn btn-sm"
+                                style={{ color: matched ? 'var(--teal)' : 'var(--text-muted)' }}
+                                disabled={!matched}
+                                onClick={() => matched && openPlaybookReader(matched.file)}
+                                title={
+                                  matched
+                                    ? matched.title
+                                    : fuzzyMatches.length > 1
+                                    ? t('引用匹配多个 Playbook 存在歧义，请使用精确文件名', 'Ambiguous Playbook ref; exact filename required')
+                                    : t('当前工作空间未找到精确匹配的 Playbook 文件', 'Exact Playbook file not found in workspace')
+                                }
+                              >
+                                <BookOpen size={11} /> {ref}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </section>
+                )}
 
                 {/* 核心字段区 */}
                 <div className="field-block field-block-thesis">
@@ -793,12 +1420,228 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                   </div>
                 </div>
 
-                <div className="field-block">
+                <div className="field-block" style={{ marginBottom: 14 }}>
                   <div className="field-block-label">来源与溯源</div>
                   <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
                     <CardLinkText text={selectedCard.source} onOpenEntity={onOpenEntity} />
                   </div>
                 </div>
+
+                {/* Wave 2 Module E：定时观察锚与影响本卡的待审提案 */}
+                {!selectedCard.isRevoked && (() => {
+                  const cardAnchors = anchorsByCard[selectedCard.id] || [];
+                  const cardProposals = pendingProposalsByCard[selectedCard.id] || [];
+                  const defaultDue = (() => {
+                    const d = new Date();
+                    d.setDate(d.getDate() + 30);
+                    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+                  })();
+                  return (
+                    <section className="cockpit-sheet" style={{ marginBottom: 0 }}>
+                      <div className="cockpit-sheet-head">
+                        <div className="cockpit-sheet-title-group">
+                          <Calendar size={14} color="var(--teal)" />
+                          <strong style={{ fontSize: 13 }}>
+                            {t('定时观察锚与待审核验提案', 'Dated Observation Anchors & Pending Proposals')}
+                          </strong>
+                          <span className="mono num" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                            ({cardAnchors.length} 锚 · {cardProposals.length} 待审)
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          onClick={() => {
+                            setAnchorForm({
+                              id: '',
+                              title: '',
+                              due_date: defaultDue,
+                              check_type: 'mixed',
+                              tickers: '',
+                              pass_criteria: '',
+                              fail_criteria: '',
+                              note: '',
+                            });
+                            setShowAnchorModal(true);
+                          }}
+                        >
+                          <Plus size={12} /> 设立观察锚
+                        </button>
+                      </div>
+                      <div className="panel-pad" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                        {cardProposals.length > 0 && (
+                          <div
+                            style={{
+                              padding: '8px 10px',
+                              borderRadius: 6,
+                              background: 'var(--amber-soft)',
+                              border: '1px solid color-mix(in srgb, var(--amber) 35%, transparent)',
+                              fontSize: 12,
+                            }}
+                          >
+                            <div style={{ fontWeight: 700, color: 'var(--amber)', marginBottom: 4, display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <ShieldCheck size={13} />
+                              有 {cardProposals.length} 份待拍板 AI 提案涉及本卡（请至「台账 → 观察锚核验」审阅 Diff 确认）
+                            </div>
+                            {cardProposals.map((p) => (
+                              <div key={p.id} style={{ color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+                                • <strong>{p.anchorTitle}</strong>（判定：{p.verdict}，{p.opCount} 项候选操作）— {p.evidenceSummary.slice(0, 90)}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {anchorFetchError ? (
+                          <div role="alert" style={{ color: 'var(--crimson)' }}>观察锚与待审提案加载失败（{anchorFetchError}）</div>
+                        ) : cardAnchors.length === 0 ? (
+                          <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                            本卡尚未设立定时观察锚。可点击右上角「设立观察锚」，为失效信号或实证验证绑定到期日期、标的与成立/证伪口径（经 Diff 确认门写入卡片头部元数据）。
+                          </div>
+                        ) : (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                            {cardAnchors.map((anc) => (
+                              <div
+                                key={anc.anchorId}
+                                style={{
+                                  padding: '8px 11px',
+                                  borderRadius: 7,
+                                  border: '1px solid var(--border)',
+                                  background: 'var(--bg-elev)',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: 4,
+                                }}
+                              >
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                                    <span className="mono" style={{ fontSize: 11, color: 'var(--teal)', fontWeight: 700 }}>
+                                      {anc.id}
+                                    </span>
+                                    <strong style={{ fontSize: 12.8 }}>{anc.title}</strong>
+                                    <span
+                                      className={`cockpit-status mono ${
+                                        anc.urgency === 'due'
+                                          ? 'cockpit-status-crimson'
+                                          : anc.urgency === 'soon'
+                                          ? 'cockpit-status-amber'
+                                          : 'cockpit-status-navy'
+                                      }`}
+                                      style={{ fontSize: 11 }}
+                                    >
+                                      {anc.dueDate || '未定日'} · {anc.checkType}
+                                    </span>
+                                  </div>
+                                  {anc.sourceSubtype === 'explicit_anchor' && (
+                                    <div style={{ display: 'flex', gap: 5 }}>
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm"
+                                        style={{ padding: '2px 7px', fontSize: 11 }}
+                                        onClick={() => {
+                                          setAnchorForm({
+                                            id: anc.id,
+                                            title: anc.title,
+                                            due_date: anc.dueDate || defaultDue,
+                                            check_type: anc.checkType,
+                                            tickers: anc.tickers.join(', '),
+                                            pass_criteria: anc.passCriteria,
+                                            fail_criteria: anc.failCriteria,
+                                            note: anc.note,
+                                          });
+                                          setShowAnchorModal(true);
+                                        }}
+                                      >
+                                        <Edit3 size={11} /> 编辑
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm"
+                                        style={{ padding: '2px 7px', fontSize: 11, color: 'var(--crimson)' }}
+                                        onClick={() =>
+                                          onRequestMutation('methodology.upsertObservationAnchor', {
+                                            cardId: selectedCard.id,
+                                            removeAnchorId: anc.id,
+                                          })
+                                        }
+                                      >
+                                        <Trash2 size={11} /> 移除
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                                <div style={{ fontSize: 11.8, color: 'var(--text-secondary)', display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                                  {anc.passCriteria && <span><strong style={{ color: 'var(--emerald)' }}>成立：</strong>{anc.passCriteria}</span>}
+                                  {anc.failCriteria && <span><strong style={{ color: 'var(--crimson)' }}>证伪：</strong>{anc.failCriteria}</span>}
+                                  {anc.tickers.length > 0 && <span className="mono">标的：{anc.tickers.join(', ')}</span>}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </section>
+                  );
+                })()}
+                  </div>{/* end detail-main-col */}
+
+                  <div className="detail-side-col">
+                {/* 跨库关联网络：神经网版 vs 经典版自由切换 */}
+                {viewStyle === 'neural' ? (
+                  <CitationNeuralPanel
+                    centerKind="methodology"
+                    centerId={selectedCard.id}
+                    centerTitle={selectedCard.title}
+                    references={selectedCard.references}
+                    backlinks={cardBacklinks}
+                    workspace={workspace}
+                    onOpenEntity={onOpenEntity}
+                  />
+                ) : (
+                  <div className="panel panel-pad" style={{ marginBottom: 14 }}>
+                    <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 10, display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <Link2 size={15} color="var(--teal)" />
+                      跨三库关联网络（显式引用 & 反向引用 {cardBacklinks.length}）
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: cardBacklinks.length > 0 ? 10 : 0 }}>
+                      {selectedCard.references.methodIds.map((id) => (
+                        <button key={`m-${id}`} type="button" className="ref-chip ref-chip-method" onClick={() => onOpenEntity({ kind: 'methodology', id })}>
+                          引用卡片 {id}
+                        </button>
+                      ))}
+                      {selectedCard.references.cognitionIds.map((id) => (
+                        <button key={`c-${id}`} type="button" className="ref-chip ref-chip-cognition" onClick={() => onOpenEntity({ kind: 'cognition', id })}>
+                          引用认知 {id}
+                        </button>
+                      ))}
+                      {selectedCard.references.conflictIds.map((id) => (
+                        <button key={`cf-${id}`} type="button" className="ref-chip ref-chip-conflict" onClick={() => onOpenEntity({ kind: 'conflict', id })}>
+                          关联冲突 {id}
+                        </button>
+                      ))}
+                      {selectedCard.references.methodIds.length + selectedCard.references.cognitionIds.length + selectedCard.references.conflictIds.length === 0 && (
+                        <span style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>本卡暂无显式外链引用</span>
+                      )}
+                    </div>
+                    {cardBacklinks.length > 0 && (
+                      <div style={{ borderTop: '1px solid var(--border)', paddingTop: 9 }}>
+                        <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 6 }}>被以下条目引用：</div>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          {cardBacklinks.slice(0, 24).map((bl, idx) => (
+                            <button
+                              key={idx}
+                              type="button"
+                              className="btn btn-sm"
+                              style={{ fontSize: 11.5, padding: '3px 8px' }}
+                              onClick={() => onOpenEntity({ kind: bl.type, id: bl.id })}
+                            >
+                              {bl.label.slice(0, 34)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* 版本增订记录 */}
                 {selectedCard.amendments.length > 0 && (
@@ -832,13 +1675,16 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                     <div className="timeline-list">
                       {[...selectedCard.reviewLogs].reverse().map((rl, i) => (
                         <div key={i} className="timeline-item">
-                          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 3 }}>
-                            <span className="badge badge-amber mono">{rl.label}</span>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                            <span className="cockpit-status cockpit-status-amber mono" style={{ fontSize: 11.5 }}>
+                              <span className="cockpit-dot cockpit-dot-amber" />
+                              {rl.label}
+                            </span>
                             {rl.date && (
                               <button
                                 type="button"
-                                className="btn btn-ghost btn-sm"
-                                style={{ padding: '1px 6px', fontSize: 11 }}
+                                className="cockpit-link-btn"
+                                style={{ fontSize: 11 }}
                                 onClick={() => onOpenEntity({ kind: 'daily', id: `daily-${rl.date}` })}
                               >
                                 查看当日台账 →
@@ -866,19 +1712,19 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                   const eventCountBadge =
                     tlData ? tlEvents.length : selectedCard.v2Meta?.reviewEventCount ?? selectedCard.reviewLogs.length;
 
-                  const verdictBadge = (v: string) => {
-                    if (v === 'confirmed') return { cls: 'badge-emerald', label: t('验证为真', 'Confirmed') };
-                    if (v === 'falsified') return { cls: 'badge-crimson', label: t('证伪', 'Falsified') };
-                    if (v === 'regime_na') return { cls: 'badge-muted', label: t('市场态不适用', 'Regime N/A') };
-                    if (v === 'data_gap') return { cls: 'badge-amber', label: t('数据缺口', 'Data Gap') };
-                    return { cls: 'badge-navy', label: t('维持边界', 'Hold') };
+                  const verdictMeta = (v: string) => {
+                    if (v === 'confirmed') return { dot: 'cockpit-dot-emerald', status: 'cockpit-status-emerald', label: t('验证为真', 'Confirmed') };
+                    if (v === 'falsified') return { dot: 'cockpit-dot-crimson', status: 'cockpit-status-crimson', label: t('证伪', 'Falsified') };
+                    if (v === 'regime_na') return { dot: 'cockpit-dot-muted', status: 'cockpit-status-muted', label: t('市场态不适用', 'Regime N/A') };
+                    if (v === 'data_gap') return { dot: 'cockpit-dot-amber', status: 'cockpit-status-amber', label: t('数据缺口', 'Data Gap') };
+                    return { dot: 'cockpit-dot-navy', status: 'cockpit-status-navy', label: t('维持边界', 'Hold') };
                   };
 
                   return (
                     <div className="panel" style={{ marginBottom: 14 }}>
                       <div
                         className="panel-header"
-                        style={{ cursor: 'pointer', userSelect: 'none' }}
+                        style={{ cursor: 'pointer', userSelect: 'none', flexWrap: 'wrap' }}
                         onClick={() => {
                           const next = !timelineExpanded;
                           setTimelineExpanded(next);
@@ -888,16 +1734,16 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                         <div className="panel-title" style={{ fontSize: 13.5 }}>
                           {timelineExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
                           <History size={15} color="var(--teal)" />
-                          {t('逐日复盘实证时间轴 (review-log.jsonl)', 'Empirical Review Timeline (review-log.jsonl)')}
-                          <span className="badge badge-teal num" style={{ fontSize: 11 }}>
-                            {eventCountBadge} {t('条', 'events')}
+                          {t('逐日复盘实证记录', 'Empirical Review Timeline')}
+                          <span className="mono num" style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-muted)' }}>
+                            ({eventCountBadge} {t('条', 'events')})
                           </span>
                         </div>
                         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }} onClick={(e) => e.stopPropagation()}>
                           {timelineExpanded && (
                             <button
                               type="button"
-                              className="btn btn-ghost btn-sm"
+                              className="cockpit-link-btn"
                               disabled={tlLoading}
                               onClick={() => fetchCardTimeline(kbId, true)}
                             >
@@ -933,35 +1779,45 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                             </div>
                           ) : tlEvents.length === 0 ? (
                             <div style={{ fontSize: 12.5, color: 'var(--text-muted)', padding: '6px 2px' }}>
-                              {t('该卡片在 events/review-log.jsonl 中暂无结构化复盘实证事件。', 'No structured review events recorded in review-log.jsonl for this card yet.')}
+                              {t('该卡片暂无结构化复盘实证事件。', 'No structured review events recorded for this card yet.')}
                             </div>
                           ) : (
                             <div className="timeline-list">
                               {[...tlEvents]
                                 .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
                                 .map((ev, idx) => {
-                                  const vb = verdictBadge(ev.verdict);
+                                  const vb = verdictMeta(ev.verdict);
                                   const chainId = ev.evidence_chain_id || ev.evidenceChainId;
                                   const delta = ev.legacy_delta ?? ev.legacyDelta ?? 0;
                                   const scoreAfter = ev.legacy_score_after ?? ev.legacyScoreAfter;
                                   return (
                                     <div key={ev.event_id || ev.eventId || `${ev.date}-${idx}`} className="timeline-item">
                                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap', marginBottom: 4 }}>
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                                          <span className="badge badge-muted mono">{ev.date || '-'}</span>
-                                          <span className={`badge ${vb.cls}`}>{vb.label}</span>
+                                        <div className="cockpit-meta-strip" style={{ gap: '4px 9px' }}>
+                                          <span className="mono num" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{ev.date || '-'}</span>
+                                          <span className={`cockpit-status ${vb.status}`} style={{ fontSize: 11.5 }}>
+                                            <span className={`cockpit-dot ${vb.dot}`} />
+                                            {vb.label}
+                                          </span>
                                           {chainId && (
-                                            <span className="badge badge-teal mono" style={{ fontSize: 10.5 }}>
+                                            <span className="mono" style={{ fontSize: 11, color: 'var(--teal)' }}>
                                               {chainId}
                                             </span>
                                           )}
                                           {ev.regime && (
-                                            <span className="badge badge-amber" style={{ fontSize: 10.5 }}>
+                                            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                                               {formatRegime(ev.regime)}
                                             </span>
                                           )}
                                           {delta !== 0 && (
-                                            <span className={`badge mono ${delta > 0 ? 'badge-emerald' : 'badge-crimson'}`}>
+                                            <span
+                                              className="mono num"
+                                              style={{
+                                                fontSize: 11.5,
+                                                fontWeight: 700,
+                                                color: delta > 0 ? 'var(--emerald)' : 'var(--crimson)',
+                                              }}
+                                            >
                                               {delta > 0 ? `+${delta}` : delta}
                                               {scoreAfter !== null && scoreAfter !== undefined ? ` → ${scoreAfter}` : ''}
                                             </span>
@@ -970,8 +1826,8 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                                         {ev.date && (
                                           <button
                                             type="button"
-                                            className="btn btn-ghost btn-sm"
-                                            style={{ padding: '1px 6px', fontSize: 11 }}
+                                            className="cockpit-link-btn"
+                                            style={{ fontSize: 11 }}
                                             onClick={() => onOpenEntity({ kind: 'daily', id: `daily-${ev.date}` })}
                                           >
                                             {t('查看当日台账 →', 'Open Daily Ledger →')}
@@ -990,7 +1846,7 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                           {(tlOutEdges.length > 0 || tlInEdges.length > 0) && (
                             <div style={{ borderTop: '1px solid var(--border)', paddingTop: 9 }}>
                               <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-muted)', marginBottom: 6 }}>
-                                {t(`SQLite 1-Hop 有向图谱边（出边 ${tlOutEdges.length} · 入边 ${tlInEdges.length}）`, `1-Hop Directed Graph Edges (${tlOutEdges.length} out · ${tlInEdges.length} in)`)}
+                                {t(`关联规则与引用边（出链 ${tlOutEdges.length} · 入链 ${tlInEdges.length}）`, `Linked Edges (${tlOutEdges.length} out · ${tlInEdges.length} in)`)}
                               </div>
                               <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
                                 {tlOutEdges.map((e, i) => {
@@ -1043,56 +1899,82 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                   );
                 })()}
 
-                {/* 跨库双链 & 反向引用 */}
-                <div className="panel panel-pad">
-                  <div style={{ fontWeight: 700, fontSize: 13.5, marginBottom: 10, display: 'flex', alignItems: 'center', gap: 7 }}>
-                    <Link2 size={15} color="var(--teal)" />
-                    跨三库关联网络（显式引用 & 反向引用 {cardBacklinks.length}）
-                  </div>
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-                    {selectedCard.references.methodIds.map((id) => (
-                      <button key={`m-${id}`} type="button" className="ref-chip ref-chip-method" onClick={() => onOpenEntity({ kind: 'methodology', id })}>
-                        引用卡片 {id}
-                      </button>
-                    ))}
-                    {selectedCard.references.cognitionIds.map((id) => (
-                      <button key={`c-${id}`} type="button" className="ref-chip ref-chip-cognition" onClick={() => onOpenEntity({ kind: 'cognition', id })}>
-                        引用认知 {id}
-                      </button>
-                    ))}
-                    {selectedCard.references.conflictIds.map((id) => (
-                      <button key={`cf-${id}`} type="button" className="ref-chip ref-chip-conflict" onClick={() => onOpenEntity({ kind: 'conflict', id })}>
-                        关联冲突 {id}
-                      </button>
-                    ))}
-                    {selectedCard.references.methodIds.length + selectedCard.references.cognitionIds.length + selectedCard.references.conflictIds.length === 0 && (
-                      <span style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>本卡暂无显式外链引用</span>
-                    )}
-                  </div>
-
-                  {cardBacklinks.length > 0 && (
-                    <div style={{ borderTop: '1px solid var(--border)', paddingTop: 9 }}>
-                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 6 }}>被以下条目引用：</div>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        {cardBacklinks.slice(0, 24).map((bl, idx) => (
-                          <button
-                            key={idx}
-                            type="button"
-                            className="btn btn-sm"
-                            style={{ fontSize: 11.5, padding: '3px 8px' }}
-                            onClick={() => onOpenEntity({ kind: bl.type, id: bl.id })}
-                          >
-                            {bl.label.slice(0, 34)}
-                          </button>
-                        ))}
-                      </div>
+                {/* 同章节 / 同体系卡片速览（宽屏右侧补充上下文，点击直达） */}
+                {siblingCards.length > 0 && (
+                  <section className="cockpit-sheet">
+                    <div className="cockpit-sheet-head">
+                      <span className="cockpit-sheet-title" style={{ fontSize: 13 }}>
+                        <BookOpen size={14} color="var(--navy)" />
+                        同体系 / 同章节速览
+                      </span>
+                      <span className="mono num" style={{ fontSize: 11, color: 'var(--text-muted)' }}>{siblingCards.length} 张</span>
                     </div>
-                  )}
-                </div>
+                    <div>
+                      {siblingCards.map((sc) => (
+                        <button
+                          key={sc.id}
+                          type="button"
+                          className="cockpit-feed-row"
+                          onClick={() => setSelectedCardId(sc.id)}
+                        >
+                          <div className="cockpit-feed-row-top">
+                            <span className="cockpit-feed-id" style={{ color: 'var(--navy)' }}>卡片 {sc.id}</span>
+                            <span
+                              className="cockpit-status mono num"
+                              style={{ fontSize: 11, color: credColor(sc.credibilityScore) }}
+                            >
+                              <span className={`cockpit-dot ${credDotClass(sc.credibilityScore)}`} />
+                              {sc.credibilityScore ?? '-'}
+                            </span>
+                          </div>
+                          <div className="cockpit-feed-title">{sc.title}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                )}
+                  </div>{/* end detail-side-col */}
+                </div>{/* end detail-two-col */}
               </div>
             )}
           </div>
         </div>
+      )}
+
+      {/* 子视图 1B：HLG 风格全宽神经元图谱与引用溯源工作台 */}
+      {subView === 'graph' && (
+        <NeuralTaxonomyGraph
+          mode="workbench"
+          workspace={workspace}
+          cards={methodology.cards}
+          filters={{
+            subsystem: subsystemFilter,
+            domain: domainFilter,
+            regime: regimeFilter,
+            horizon: horizonFilter,
+          }}
+          onChangeFilters={(patch) => {
+            if (patch.subsystem !== undefined) setSubsystemFilter(patch.subsystem);
+            if (patch.domain !== undefined) setDomainFilter(patch.domain);
+            if (patch.regime !== undefined) setRegimeFilter(patch.regime);
+            if (patch.horizon !== undefined) setHorizonFilter(patch.horizon);
+          }}
+          onResetFilters={() => {
+            setSubsystemFilter('ALL');
+            setDomainFilter('ALL');
+            setRegimeFilter('ALL');
+            setHorizonFilter('ALL');
+          }}
+          onSelectCard={(cardId) => {
+            setSelectedCardId(cardId);
+            setSubView('cards');
+          }}
+          onOpenEntity={onOpenEntity}
+          domainLabels={DOMAIN_LABELS}
+          regimeLabels={REGIME_LABELS}
+          horizonLabels={HORIZON_LABELS}
+          subsystemLabels={SUBSYSTEM_LABELS}
+        />
       )}
 
       {/* 子视图 2：冲突矩阵 */}
@@ -1114,8 +1996,10 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                   onClick={() => setSelectedConflictId(cf.id)}
                 >
                   <div className="list-card-top">
-                    <span className="badge badge-crimson mono">冲突 {cf.id}</span>
-                    {cf.versionTag && <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{cf.versionTag}</span>}
+                    <span className="cockpit-status cockpit-status-crimson mono" style={{ fontSize: 11.5 }}>
+                      <span className="cockpit-dot cockpit-dot-crimson" />冲突 {cf.id}
+                    </span>
+                    {cf.versionTag && <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>{cf.versionTag}</span>}
                   </div>
                   <div className="list-card-title">{cf.title}</div>
                 </button>
@@ -1125,33 +2009,46 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
 
           <div className="detail-pane">
             {selectedConflict && (
-              <div style={{ maxWidth: 880 }}>
+              <div className="detail-canvas">
                 <div className="panel panel-pad" style={{ marginBottom: 14 }}>
-                  <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-                    <span className="badge badge-crimson mono">冲突 {selectedConflict.id}</span>
-                    {selectedConflict.versionTag && <span className="badge badge-muted">{selectedConflict.versionTag}</span>}
+                  <div className="cockpit-meta-strip" style={{ marginBottom: 8 }}>
+                    <span className="cockpit-status cockpit-status-crimson mono">
+                      <span className="cockpit-dot cockpit-dot-crimson" />冲突 {selectedConflict.id}
+                    </span>
+                    {selectedConflict.versionTag && (
+                      <>
+                        <span className="cockpit-meta-sep" aria-hidden="true" />
+                        <span className="mono" style={{ fontSize: 11.5 }}>{selectedConflict.versionTag}</span>
+                      </>
+                    )}
                   </div>
-                  <h2 style={{ margin: 0, fontSize: 19 }}>{selectedConflict.title}</h2>
+                  <h2 className="cockpit-title" style={{ margin: 0, fontSize: 18.5 }}>{selectedConflict.title}</h2>
                 </div>
 
-                <div className="field-block">
-                  <div className="field-block-label">对抗双方（观点 A vs 观点 B）</div>
-                  <div style={{ lineHeight: 1.75 }}>
-                    <CardLinkText text={selectedConflict.sides} onOpenEntity={onOpenEntity} />
-                  </div>
-                </div>
+                <div className="detail-two-col">
+                  <div className="detail-main-col">
+                    <div className="field-block">
+                      <div className="field-block-label">对抗双方（观点 A vs 观点 B）</div>
+                      <div style={{ lineHeight: 1.75 }}>
+                        <CardLinkText text={selectedConflict.sides} onOpenEntity={onOpenEntity} />
+                      </div>
+                    </div>
 
-                <div className="field-block field-block-danger">
-                  <div className="field-block-label" style={{ color: 'var(--crimson)' }}>核心冲突点</div>
-                  <div style={{ lineHeight: 1.75 }}>
-                    <CardLinkText text={selectedConflict.conflictPoint} onOpenEntity={onOpenEntity} />
+                    <div className="field-block field-block-danger" style={{ marginBottom: 0 }}>
+                      <div className="field-block-label" style={{ color: 'var(--crimson)' }}>核心冲突点</div>
+                      <div style={{ lineHeight: 1.75 }}>
+                        <CardLinkText text={selectedConflict.conflictPoint} onOpenEntity={onOpenEntity} />
+                      </div>
+                    </div>
                   </div>
-                </div>
 
-                <div className="field-block field-block-mapping">
-                  <div className="field-block-label" style={{ color: 'var(--teal)' }}>折中思路与硬判别变量</div>
-                  <div style={{ lineHeight: 1.75, color: 'var(--text)' }}>
-                    <CardLinkText text={selectedConflict.resolution} onOpenEntity={onOpenEntity} />
+                  <div className="detail-side-col">
+                    <div className="field-block field-block-mapping" style={{ marginBottom: 0 }}>
+                      <div className="field-block-label" style={{ color: 'var(--teal)' }}>折中思路与硬判别变量</div>
+                      <div style={{ lineHeight: 1.75, color: 'var(--text)' }}>
+                        <CardLinkText text={selectedConflict.resolution} onOpenEntity={onOpenEntity} />
+                      </div>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1163,7 +2060,7 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
       {/* 子视图 3：入库清单日志 */}
       {subView === 'logs' && (
         <div className="scroll-page">
-          <div style={{ maxWidth: 920, display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div className="logs-grid">
             {[...methodology.ingestionLogs].reverse().map((log, idx) => (
               <div key={idx} className="panel panel-pad">
                 <h3 style={{ margin: '0 0 10px', fontSize: 15.5, color: 'var(--navy)' }}>{log.title}</h3>
@@ -1180,7 +2077,7 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
           <div className="modal-box" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <div style={{ fontWeight: 700, fontSize: 15 }}>
-                新建方法论卡片 · 自动分配编号 <span className="badge badge-navy mono">卡片 {methodology.stats.nextCardId}</span>
+                新建方法论卡片 · 自动分配编号 <span className="mono" style={{ color: 'var(--navy)' }}>卡片 {methodology.stats.nextCardId}</span>
               </div>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowCreateCard(false)}><X size={16} /></button>
             </div>
@@ -1229,7 +2126,7 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
               </div>
               <div className="grid-2">
                 <div className="field-group">
-                  <label className="field-label">初始可信度 [0, 1]（默认 0.5）</label>
+                  <label className="field-label">初始可信度 [0, 1]（留空表示未评）</label>
                   <input className="input" type="number" step="0.05" min="0" max="1" value={newCardForm.credibility} onChange={(e) => setNewCardForm({ ...newCardForm, credibility: e.target.value })} />
                 </div>
                 <div className="field-group">
@@ -1246,6 +2143,7 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                 onClick={() =>
                   onRequestMutation('methodology.createCard', newCardForm, () => {
                     setShowCreateCard(false);
+                    setNewCardForm(methodDraft());
                     setSelectedCardId(methodology.stats.nextCardId);
                   })
                 }
@@ -1303,27 +2201,79 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
             </div>
             <div className="modal-body">
               {(selectedCard.isArchived || selectedCard.isHighPaused) && (
-                <div className="field-block" style={{ background: 'var(--amber-soft)', borderColor: 'var(--amber)', fontSize: 12.5 }}>
-                  <strong>防通胀纪律提示：</strong>该卡片当前处于「{selectedCard.isArchived ? '封存' : '高位暂停'}」状态，按项目铁律除非出现全新独立形态，建议选择「维持现值（+0）仅追加复盘记录」。
+                <div
+                  style={{
+                    padding: '9px 0',
+                    marginBottom: 13,
+                    borderTop: '1px solid var(--amber)',
+                    borderBottom: '1px solid var(--border)',
+                    fontSize: 12.5,
+                    color: 'var(--text-secondary)',
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                  }}
+                >
+                  <span className="cockpit-dot cockpit-dot-amber" style={{ marginTop: 6 }} />
+                  <span>
+                    <strong style={{ color: 'var(--amber)' }}>防通胀纪律提示：</strong>该卡片当前处于「{selectedCard.isArchived ? '封存' : '高位暂停'}」状态，按项目铁律除非出现全新独立形态，建议选择「维持现值（+0）仅追加复盘记录」。
+                  </span>
                 </div>
               )}
 
               <div className="field-group">
                 <label className="field-label">本次复盘验证裁定</label>
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  <button type="button" className={`btn ${credForm.delta === 0.1 ? 'btn-teal' : ''}`} onClick={() => setCredForm({ ...credForm, delta: 0.1 })}>
-                    验证为真 (+0.1)
+                <div className="cockpit-action-group" style={{ width: 'fit-content', maxWidth: '100%', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="cockpit-seg-btn"
+                    disabled={selectedCard.credibilityScore == null}
+                    style={credForm.delta === 0.1 ? { background: 'var(--emerald-soft)', color: 'var(--emerald)' } : undefined}
+                    onClick={() => setCredForm({ ...credForm, delta: 0.1 })}
+                  >
+                    <span className="cockpit-dot cockpit-dot-emerald" /> 验证为真 (+0.10)
                   </button>
-                  <button type="button" className={`btn ${credForm.delta === 0 ? 'btn-primary' : ''}`} onClick={() => setCredForm({ ...credForm, delta: 0 })}>
-                    维持现值 (+0，仅记复盘)
+                  <button
+                    type="button"
+                    className="cockpit-seg-btn"
+                    disabled={selectedCard.credibilityScore == null}
+                    style={credForm.delta === 0.05 ? { background: 'var(--emerald-soft)', color: 'var(--emerald)' } : undefined}
+                    onClick={() => setCredForm({ ...credForm, delta: 0.05 })}
+                  >
+                    <span className="cockpit-dot cockpit-dot-emerald" /> 轻度验证 (+0.05)
                   </button>
-                  <button type="button" className={`btn ${credForm.delta === -0.15 ? 'btn-danger' : ''}`} onClick={() => setCredForm({ ...credForm, delta: -0.15 })}>
-                    证伪 (-0.15)
+                  <button
+                    type="button"
+                    className="cockpit-seg-btn"
+                    style={credForm.delta === 0 ? { background: 'var(--navy-soft)', color: 'var(--navy)' } : undefined}
+                    onClick={() => setCredForm({ ...credForm, delta: 0 })}
+                  >
+                    <span className="cockpit-dot cockpit-dot-navy" /> 维持现值 (+0，仅记复盘)
+                  </button>
+                  <button
+                    type="button"
+                    className="cockpit-seg-btn"
+                    disabled={selectedCard.credibilityScore == null}
+                    style={credForm.delta === -0.05 ? { background: 'var(--amber-soft)', color: 'var(--amber)' } : undefined}
+                    onClick={() => setCredForm({ ...credForm, delta: -0.05 })}
+                  >
+                    <span className="cockpit-dot cockpit-dot-amber" /> 轻度削弱 (-0.05)
+                  </button>
+                  <button
+                    type="button"
+                    className="cockpit-seg-btn"
+                    disabled={selectedCard.credibilityScore == null}
+                    style={credForm.delta === -0.1 ? { background: 'var(--crimson-soft)', color: 'var(--crimson)' } : undefined}
+                    onClick={() => setCredForm({ ...credForm, delta: -0.1 })}
+                  >
+                    <span className="cockpit-dot cockpit-dot-crimson" /> 证伪 (-0.10)
                   </button>
                 </div>
                 <div className="field-hint">
-                  调整后可信度预览：<strong>{Math.max(0, Math.min(1, Number(((selectedCard.credibilityScore ?? 0.5) + credForm.delta).toFixed(2))))}</strong>
-                  {(selectedCard.credibilityScore ?? 0.5) + credForm.delta < 0.3 && '（将自动附加【待淘汰】标记）'}
+                  {selectedCard.credibilityScore == null ? '未评分，仅追加复盘记录。' : <>
+                  调整后可信度预览：<strong>{Math.max(0, Math.min(1, Number((selectedCard.credibilityScore + credForm.delta).toFixed(2))))}</strong>
+                  {selectedCard.credibilityScore + credForm.delta < 0.3 && '（将自动附加【待淘汰】标记）'}
+                  </>}
                 </div>
               </div>
 
@@ -1344,9 +2294,14 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() =>
-                  onRequestMutation('methodology.adjustCredibility', { cardId: selectedCard.id, ...credForm }, () => setShowCredModal(false))
-                }
+                onClick={() => {
+                  const clampedDelta = selectedCard.credibilityScore == null ? 0 : credForm.delta <= -0.1 ? -0.1 : credForm.delta >= 0.1 ? 0.1 : credForm.delta;
+                  onRequestMutation(
+                    'methodology.adjustCredibility',
+                    { cardId: selectedCard.id, ...credForm, delta: clampedDelta },
+                    () => setShowCredModal(false)
+                  );
+                }}
               >
                 预览变更 Diff
               </button>
@@ -1355,13 +2310,148 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
         </div>
       )}
 
+      {/* 弹窗 3b：设立 / 编辑方法论卡定时观察锚（经 DiffConfirmModal 写入 YAML observation_anchors） */}
+      {showAnchorModal && selectedCard && (
+        <div className="modal-backdrop" onClick={() => setShowAnchorModal(false)}>
+          <div className="modal-box" style={{ maxWidth: 620 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div style={{ fontWeight: 700, fontSize: 15, display: 'flex', alignItems: 'center', gap: 7 }}>
+                <Calendar size={16} color="var(--teal)" />
+                {anchorForm.id ? `编辑观察锚 (${anchorForm.id})` : '设立定时观察锚'} → 卡片 {selectedCard.id}
+              </div>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowAnchorModal(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="field-group">
+                <label className="field-label">观察锚标题 <span className="field-req">*</span></label>
+                <input
+                  className="input"
+                  placeholder="例：验证 2026Q4 财报季业绩预期差见光死规则"
+                  value={anchorForm.title}
+                  onChange={(e) => setAnchorForm({ ...anchorForm, title: e.target.value })}
+                />
+              </div>
+              <div className="grid-2">
+                <div className="field-group">
+                  <label className="field-label">到期核验日期 <span className="field-req">*</span></label>
+                  <input
+                    type="date"
+                    className="input mono"
+                    value={anchorForm.due_date}
+                    onChange={(e) => setAnchorForm({ ...anchorForm, due_date: e.target.value })}
+                  />
+                </div>
+                <div className="field-group">
+                  <label className="field-label">自动取数通道 (check_type)</label>
+                  <select
+                    className="input"
+                    value={anchorForm.check_type}
+                    onChange={(e) =>
+                      setAnchorForm({
+                        ...anchorForm,
+                        check_type: e.target.value as 'price' | 'financial' | 'market_breadth' | 'macro' | 'mixed',
+                      })
+                    }
+                  >
+                    <option value="mixed">mixed（多源综合）</option>
+                    <option value="price">price（行情/K线/均线）</option>
+                    <option value="financial">financial（财报/营收/毛利）</option>
+                    <option value="market_breadth">market_breadth（涨跌停/宽度/情绪）</option>
+                    <option value="macro">macro（美股/宏观/大宗）</option>
+                  </select>
+                </div>
+              </div>
+              <div className="field-group">
+                <label className="field-label">绑定观察标的（可选，逗号分隔，如 002384.SZ, 562500）</label>
+                <input
+                  className="input mono"
+                  placeholder="例：002384.SZ, 688809.SH"
+                  value={anchorForm.tickers}
+                  onChange={(e) => setAnchorForm({ ...anchorForm, tickers: e.target.value })}
+                />
+              </div>
+              <div className="grid-2">
+                <div className="field-group">
+                  <label className="field-label" style={{ color: 'var(--emerald)' }}>量化成立口径 (pass_criteria)</label>
+                  <textarea
+                    className="textarea"
+                    style={{ minHeight: 68 }}
+                    placeholder="出现什么可验证事实即判定成立？"
+                    value={anchorForm.pass_criteria}
+                    onChange={(e) => setAnchorForm({ ...anchorForm, pass_criteria: e.target.value })}
+                  />
+                </div>
+                <div className="field-group">
+                  <label className="field-label" style={{ color: 'var(--crimson)' }}>量化证伪口径 (fail_criteria)</label>
+                  <textarea
+                    className="textarea"
+                    style={{ minHeight: 68 }}
+                    placeholder="出现什么反例即触发证伪/修正？"
+                    value={anchorForm.fail_criteria}
+                    onChange={(e) => setAnchorForm({ ...anchorForm, fail_criteria: e.target.value })}
+                  />
+                </div>
+              </div>
+              <div className="field-group">
+                <label className="field-label">补充说明 (note)</label>
+                <input
+                  className="input"
+                  placeholder="可选备注或参考数据源"
+                  value={anchorForm.note}
+                  onChange={(e) => setAnchorForm({ ...anchorForm, note: e.target.value })}
+                />
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn" onClick={() => setShowAnchorModal(false)}>取消</button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  const tickers = anchorForm.tickers
+                    .split(/[,，/\s;；]+/)
+                    .map((s) => s.trim().toUpperCase())
+                    .filter(Boolean);
+                  onRequestMutation(
+                    'methodology.upsertObservationAnchor',
+                    {
+                      cardId: selectedCard.id,
+                      anchor: {
+                        ...(anchorForm.id ? { id: anchorForm.id } : {}),
+                        title: anchorForm.title.trim(),
+                        due_date: anchorForm.due_date.trim(),
+                        check_type: anchorForm.check_type,
+                        tickers,
+                        pass_criteria: anchorForm.pass_criteria.trim(),
+                        fail_criteria: anchorForm.fail_criteria.trim(),
+                        note: anchorForm.note.trim(),
+                      },
+                    },
+                    () => {
+                      setShowAnchorModal(false);
+                      onToast(`观察锚已通过确认门写入卡片 ${selectedCard.id}`);
+                    }
+                  );
+                }}
+              >
+                预览变更 Diff（进入确认门）
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 弹窗 4：高级原文编辑 */}
-      {showRawEditModal && selectedCard && (
+      {showRawEditModal && (rawEditForm.cardId || selectedCard) && (() => {
+        const editingCardId = rawEditForm.cardId || selectedCard?.id || '';
+        return (
         <div className="modal-backdrop" onClick={() => setShowRawEditModal(false)}>
           <div className="modal-box" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <div style={{ fontWeight: 700, fontSize: 15, display: 'flex', alignItems: 'center', gap: 7 }}>
-                <Code2 size={16} /> 定向原文编辑 · 卡片 {selectedCard.id}
+                <Code2 size={16} /> 定向原文编辑 · 卡片 {editingCardId}
               </div>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowRawEditModal(false)}><X size={16} /></button>
             </div>
@@ -1371,7 +2461,7 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                 <input className="input" value={rawEditForm.summary} onChange={(e) => setRawEditForm({ ...rawEditForm, summary: e.target.value })} />
               </div>
               <div className="field-group">
-                <label className="field-label">Markdown 正文（请保留首行 ## 卡片 {selectedCard.id} 编号）</label>
+                <label className="field-label">{workspace.kbMode === 'v2' ? '完整原件。请只改正文，保留头部、章节标题及历史留档。' : 'Markdown 正文，请保留首行卡号'}</label>
                 <textarea className="textarea textarea-mono" style={{ minHeight: 320 }} value={rawEditForm.rawMarkdown} onChange={(e) => setRawEditForm({ ...rawEditForm, rawMarkdown: e.target.value })} />
               </div>
             </div>
@@ -1381,7 +2471,11 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
                 type="button"
                 className="btn btn-primary"
                 onClick={() =>
-                  onRequestMutation('methodology.editCardRaw', { cardId: selectedCard.id, ...rawEditForm }, () => setShowRawEditModal(false))
+                  onRequestMutation(
+                    'methodology.editCardRaw',
+                    { cardId: editingCardId, summary: rawEditForm.summary, rawMarkdown: rawEditForm.rawMarkdown, expectedTargetSha256: rawEditForm.expectedTargetSha256 },
+                    () => setShowRawEditModal(false)
+                  )
                 }
               >
                 预览变更 Diff
@@ -1389,7 +2483,8 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* 弹窗 5：新增冲突矩阵条目 */}
       {showCreateConflict && (
@@ -1397,7 +2492,7 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
           <div className="modal-box" style={{ maxWidth: 680 }} onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <div style={{ fontWeight: 700, fontSize: 15 }}>
-                新增冲突矩阵条目 · <span className="badge badge-crimson mono">冲突 {methodology.stats.nextConflictId}</span>
+                新增冲突矩阵条目 · <span className="mono" style={{ color: 'var(--crimson)' }}>冲突 {methodology.stats.nextConflictId}</span>
               </div>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowCreateConflict(false)}><X size={16} /></button>
             </div>
@@ -1423,7 +2518,7 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
               <button type="button" className="btn" onClick={() => setShowCreateConflict(false)}>取消</button>
               <button
                 type="button"
-                className="btn btn-danger"
+                className="btn btn-primary"
                 onClick={() =>
                   onRequestMutation('methodology.createConflict', conflictForm, () => {
                     setShowCreateConflict(false);
@@ -1433,6 +2528,51 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
               >
                 预览变更 Diff
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* KB v4.0 专题战术子库只读阅读抽屉 */}
+      {playbookDrawerOpen && (
+        <div
+          className="drawer-backdrop"
+          style={{ zIndex: 1350 }}
+          onClick={() => setPlaybookDrawerOpen(false)}
+        >
+          <div
+            className="drawer-panel"
+            style={{ width: 'min(820px, 92vw)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <BookOpen size={16} color="var(--teal)" />
+                <strong style={{ fontSize: 14 }}>{t('专题战术子库 Playbooks v4（只读视图）', 'Playbooks v4 Tactical Manuals (Read-Only)')}</strong>
+                <select
+                  className="select"
+                  style={{ fontSize: 12, padding: '3px 8px', maxWidth: '100%' }}
+                  value={activePlaybookFile}
+                  onChange={(e) => openPlaybookReader(e.target.value)}
+                >
+                  {playbooksList.map((p) => (
+                    <option key={p.file} value={p.file}>
+                      {p.title} ({(p.bytes / 1024).toFixed(0)} KB)
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setPlaybookDrawerOpen(false)}>
+                <X size={14} /> {t('关闭', 'Close')}
+              </button>
+            </div>
+            <div style={{ flex: 1, overflowY: 'auto', padding: '16px 20px' }}>
+              {loadingPlaybook ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-muted)', padding: 24 }}>
+                  <Loader2 size={16} className="spin" /> {t('正在读取战术手册...', 'Loading playbook manual...')}
+                </div>
+              ) : (
+                <MarkdownBlock content={activePlaybookContent} />
+              )}
             </div>
           </div>
         </div>
@@ -1449,19 +2589,7 @@ export const MethodologyPage: React.FC<MethodologyPageProps> = ({
         onClose={() => setShowAiIngest(false)}
         onOpenAiSettings={onOpenAiSettings}
         onFillNewCardForm={(card) => {
-          setNewCardForm({
-            system: card.system || '',
-            topic: card.topic || '',
-            batchNote: card.batchNote || '文献AI转化入库',
-            newSectionTitle: card.newSectionTitle || '',
-            coreThesis: card.coreThesis || '',
-            logicChain: card.logicChain || '',
-            applicableConditions: card.applicableConditions || '',
-            invalidationSignals: card.invalidationSignals || '',
-            historicalCases: card.historicalCases || '',
-            credibility: String(card.credibility || '0.5'),
-            source: card.source || '',
-          });
+          setNewCardForm(methodDraft(card));
           setShowCreateCard(true);
           onToast('已将 AI 解析的候选卡填入「新建方法论卡片」表单，可微调后提交确认门！');
         }}

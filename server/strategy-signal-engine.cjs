@@ -13,8 +13,11 @@
 
 const fs = require('node:fs');
 const crypto = require('node:crypto');
+const { getEditionInfo, isResearchInstaller } = require('./edition.cjs');
+const { fetchResearchCnSnapshot } = require('./cn-screener-quotes.cjs');
 const { workspaceStateFile } = require('./app-paths.cjs');
 const { fetchMultiTimeframeKlines } = require('./watchlist-service.cjs');
+const { fetchEastmoney, isNoRetryEastmoneyError } = require('./eastmoney-rate-limiter.cjs');
 
 const BATCH_CACHE = new Map();
 const BATCH_CACHE_MAX = 120;
@@ -291,7 +294,37 @@ function loadPublishedStrategiesStore() {
   };
 }
 
-function publishLiveStrategy(payload = {}) {
+function assertNotReplayStrategyMutation(opts, payload, message) {
+  const candidates = [opts, payload];
+  for (const src of candidates) {
+    if (!src || typeof src !== 'object') continue;
+    const replay =
+      src.isReplaying === true ||
+      src.isReplaying === 'true' ||
+      src.replay === true ||
+      src.replay === 'true' ||
+      src.replayActive === true ||
+      src.replayActive === 'true' ||
+      (src.asOfDate !== undefined && src.asOfDate !== null && String(src.asOfDate).trim() !== '') ||
+      (src.replayAsOfDate !== undefined && src.replayAsOfDate !== null && String(src.replayAsOfDate).trim() !== '');
+    if (replay) {
+      throw Object.assign(new Error(message), {
+        statusCode: 403,
+        code: 'REPLAY_ACTION_BLOCKED',
+        blocked: true,
+        replayMuted: true,
+      });
+    }
+  }
+}
+
+function publishLiveStrategy(payload = {}, opts = {}) {
+  assertNotReplayStrategyMutation(opts, payload, '历史回溯模式下禁止发布或修改实时盯盘策略');
+  if ([payload.strategyMode, payload.engineKind].includes('quant_multi_factor')) {
+    const error = new Error('多因子横截面动态调仓策略暂不支持转为单股日K双均线 B/S 盯盘指标，请使用「全市场多因子选股器」执行截面选股。');
+    error.statusCode = 400;
+    throw error;
+  }
   const name = String(payload.name || payload.strategyName || '').trim();
   if (!name) throw new Error('请填写策略名称');
   const spec = inferStrategySignalSpec(payload);
@@ -322,7 +355,8 @@ function publishLiveStrategy(payload = {}) {
   return { ok: true, strategy: record, store: loadPublishedStrategiesStore() };
 }
 
-function deletePublishedStrategy(id) {
+function deletePublishedStrategy(id, opts = {}) {
+  assertNotReplayStrategyMutation(opts, null, '历史回溯模式下禁止删除已发布盯盘策略');
   const cleanId = String(id || '').trim();
   if (!cleanId) throw new Error('缺少策略 ID');
   const store = loadPublishedStrategiesStore();
@@ -677,66 +711,276 @@ async function evaluateStrategyBatch({ strategyId, secids = [], timeframe = 'day
 }
 
 // ============================================================================
-// 5. 全市场实时 A 股智能选股扫描（初筛 + 可选策略 B/S 信号复筛）
+// 5. 全市场实时 A 股 / 美股多页智能选股扫描（突破 150 只上限 + 可选策略 B/S 复筛）
 // ============================================================================
 
+function toFiniteNumber(raw) {
+  if (typeof raw !== 'number' && (typeof raw !== 'string' || !raw.trim() || raw.trim() === '-')) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+async function fetchEastmoneyClistPage({ fsExpr, fid, fields, page, pageSize, timeoutMs = 9000, signal }) {
+  const url =
+    `https://push2.eastmoney.com/api/qt/clist/get?pn=${page}&pz=${pageSize}` +
+    `&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2` +
+    `&fid=${encodeURIComponent(fid)}&fs=${encodeURIComponent(fsExpr)}&fields=${encodeURIComponent(fields)}`;
+  const res = await fetchEastmoney(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://quote.eastmoney.com/' },
+    timeoutMs,
+    signal,
+    retries: 0,
+  });
+  if (!res.ok) {
+    const error = new Error('Eastmoney clist HTTP ' + res.status + ' (page ' + page + ')');
+    error.status = res.status;
+    throw error;
+  }
+  const json = await res.json();
+  const diff = json?.data?.diff;
+  const rows = Array.isArray(diff) ? diff : diff && typeof diff === 'object' ? Object.values(diff) : [];
+  const total = toFiniteNumber(json?.data?.total);
+  return { page, rows, total };
+}
+
+async function fetchPaginatedClistRows({ maxPages, concurrency = 4, stopOnFirstFailure = false, ...options }) {
+  const rows = [];
+  const seen = new Set();
+  const failedPages = [];
+  let pagesFetched = 0;
+  let providerTotal = null;
+  let targetPages = maxPages;
+  let reachedEnd = false;
+
+  async function fetchPage(page) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      options.signal?.throwIfAborted();
+      try {
+        return await fetchEastmoneyClistPage({ ...options, page });
+      } catch (err) {
+        options.signal?.throwIfAborted();
+        if (isNoRetryEastmoneyError(err)) {
+          return {
+            page,
+            noRetry: true,
+            failure: { page, status: err.status ?? null, code: err.code || null, error: String(err.message || err) },
+          };
+        }
+        const status = err.status ?? null;
+        const retryable = status == null || status >= 500 || status === 429 || status === 408;
+        if (attempt === 0 && retryable) {
+          await new Promise((resolve) => setTimeout(resolve, 125));
+          continue;
+        }
+        return { page, failure: { page, status, error: String(err.message || err) } };
+      }
+    }
+  }
+
+  for (let page = 1; page <= targetPages && !reachedEnd;) {
+    // Discover the provider's effective page size before requesting a batch.
+    const size = page === 1 || providerTotal == null ? 1 : Math.min(concurrency, targetPages - page + 1);
+    const batch = await Promise.all(Array.from({ length: size }, (_, i) => fetchPage(page + i)));
+    for (const result of batch) {
+      if (result.failure) {
+        failedPages.push(result.failure);
+        if (result.noRetry || (page === 1 && stopOnFirstFailure)) reachedEnd = true;
+        continue;
+      }
+      pagesFetched++;
+      if (providerTotal == null && result.total != null) {
+        providerTotal = result.total;
+        if (result.rows.length > 0) {
+          targetPages = Math.min(maxPages, Math.ceil(providerTotal / result.rows.length));
+        }
+      }
+      const before = rows.length;
+      for (const row of result.rows) {
+        const code = String(row?.f12 || '').trim();
+        if (!code) continue;
+        const key = (String(row.f13 ?? '') + '.' + code).toUpperCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rows.push(row);
+      }
+      if (providerTotal == null && rows.length === before) reachedEnd = true;
+      if (providerTotal != null && rows.length >= providerTotal) reachedEnd = true;
+    }
+    page += size;
+  }
+  return {
+    rows, pagesFetched, failedPages, providerTotal,
+    truncated: failedPages.length > 0 || (providerTotal == null ? !reachedEnd : rows.length < providerTotal),
+  };
+}
+
+const LIVE_NUMERIC_FIELDS = {
+  close: 'price', pct: 'pct', amount: 'amount', turnover_pct: 'turnoverPct',
+  volume_ratio: 'volumeRatio', pe_ttm: 'peTtm', pb_mrq: 'pb', total_cap: 'rawCap',
+};
+const LIVE_COMPARISONS = {
+  '<': (a, b) => a < b, '<=': (a, b) => a <= b, '>': (a, b) => a > b,
+  '>=': (a, b) => a >= b, '==': (a, b) => a === b, '!=': (a, b) => a !== b,
+};
+
+function isLiveNumericFilter(rule) {
+  return Object.hasOwn(LIVE_NUMERIC_FIELDS, rule.field) && Object.hasOwn(LIVE_COMPARISONS, rule.op);
+}
+
 async function screenLiveMarketStocks(params = {}) {
-  const minPrice = Number(params.minPrice) || 0;
-  const maxPrice = Number(params.maxPrice) || 0;
-  const minAmountYi = Number(params.minAmountYi) || 3;
-  const minPct = params.minPct !== undefined && params.minPct !== '' ? Number(params.minPct) : -10;
-  const maxPct = params.maxPct !== undefined && params.maxPct !== '' ? Number(params.maxPct) : 21;
-  const minTurnover = Number(params.minTurnover) || 0;
-  const minVolRatio = Number(params.minVolRatio) || 0;
+  if (getEditionInfo().edition === 'cn_commercial') {
+    return { ok: false, errorCode: 'EDITION_FEATURE_DISABLED', error: '国内商业版不提供全市场实时选股，请使用本地行情仓历史时点多因子选股。' };
+  }
+  const market = String(params.market || 'CN').trim().toUpperCase() === 'US' ? 'US' : 'CN';
+  const isUS = market === 'US';
+
+  const minPrice = toFiniteNumber(params.minPrice) ?? 0;
+  const maxPrice = toFiniteNumber(params.maxPrice) ?? 0;
+  const amountBounds = [toFiniteNumber(params.minAmountYi), toFiniteNumber(params.minAmountWan)]
+    .map((bound, index) => bound == null ? null : index === 1 ? bound / 10000 : bound)
+    .filter((bound) => bound != null);
+  const minAmountYi = amountBounds.length ? Math.max(0, ...amountBounds) : isUS ? 0.1 : 3;
+  const requestedMinPct = toFiniteNumber(params.minPct);
+  const minPct = requestedMinPct ?? (isUS ? -99 : -10);
+  const requestedMaxPct = toFiniteNumber(params.maxPct);
+  const maxPct = requestedMaxPct ?? (isUS ? 500 : 21);
+  const minTurnover = toFiniteNumber(params.minTurnover) ?? 0;
+  const minVolRatio = toFiniteNumber(params.minVolRatio) ?? 0;
+  const minPe = toFiniteNumber(params.minPe);
+  const maxPe = toFiniteNumber(params.maxPe);
+  const maxPb = toFiniteNumber(params.maxPb);
+  const capBound = (inYi, inBillions, merge) => {
+    const capYi = toFiniteNumber(inYi);
+    const capUsdB = isUS ? toFiniteNumber(inBillions) : null;
+    const bounds = [capYi, capUsdB == null ? null : capUsdB * 10].filter((bound) => bound != null && bound > 0);
+    return bounds.length ? merge(...bounds) : null;
+  };
+  const minCapYi = capBound(params.minCapYi, params.minCapUsdB, Math.max);
+  const maxCapYi = capBound(params.maxCapYi, params.maxCapUsdB, Math.min);
+  const industryFilter = String(params.industry || '').trim().toLowerCase();
   const excludeSt = params.excludeSt !== false;
-  const sortField = String(params.sortBy || 'f6'); // f6成交额 | f3涨幅 | f10量比 | f8换手 | f62主力净流
+  const sortField = String(params.sortBy || 'f6'); // f6成交额 | f3涨幅 | f10量比 | f8换手 | f62主力净流 | f20市值 | f9市盈率
   const strategyId = String(params.strategyId || '').trim();
   const signalFilter = String(params.signalFilter || 'any'); // any | buy_recent | in_position
-  const limit = Math.max(5, Math.min(50, Number(params.limit) || 25));
+  const limit = Math.max(1, Math.min(200, Math.trunc(Number(params.limit) || 25)));
+  const maxPages = isUS
+    ? Math.max(1, Math.min(10, Math.trunc(Number(params.maxPages) || 6)))
+    : Math.max(1, Math.min(15, Math.trunc(Number(params.maxPages) || (isResearchInstaller ? 12 : 10))));
+  const pageSize = isUS ? 200 : 500;
+  const perPageTimeoutMs = Math.max(2000, Math.min(20000, Number(params.timeoutMs) || 9000));
 
-  const fsExpr = 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23';
-  const fields = 'f12,f13,f14,f2,f3,f6,f7,f8,f10,f62,f184';
-  const fid = ['f3', 'f6', 'f8', 'f10', 'f62'].includes(sortField) ? sortField : 'f6';
-  const url = `https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=150&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=${fid}&fs=${encodeURIComponent(fsExpr)}&fields=${fields}`;
+  const fsExpr = isUS ? 'm:105,m:106,m:107' : 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23';
+  const fields = isUS
+    ? 'f12,f13,f14,f2,f3,f6,f7,f8,f9,f10,f20,f23,f100'
+    : 'f12,f13,f14,f2,f3,f6,f7,f8,f9,f10,f20,f23,f62,f100,f184';
+  const allowedSort = isUS ? ['f3', 'f6', 'f8', 'f9', 'f10', 'f20', 'f23'] : ['f3', 'f6', 'f8', 'f9', 'f10', 'f20', 'f23', 'f62'];
+  const fid = allowedSort.includes(sortField) ? sortField : 'f6';
 
-  const res = await fetch(url, {
-    headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://quote.eastmoney.com/' },
-    signal: AbortSignal.timeout(9000),
+  const strategy = strategyId ? findStrategyById(strategyId) : null;
+  if ((strategyId && !strategy) || (signalFilter !== 'any' && !strategy)) {
+    return { ok: false, errorCode: 'LIVE_STRATEGY_UNAVAILABLE', error: '请先选择有效的已发布策略，再按实时策略信号筛选。' };
+  }
+  const universeMembers = params.universeMembers;
+  const filters = params.numericFilters || [];
+  let snapshot = await fetchPaginatedClistRows({
+    fsExpr,
+    fid,
+    fields,
+    pageSize,
+    maxPages,
+    concurrency: 4,
+    stopOnFirstFailure: isResearchInstaller && !isUS,
+    timeoutMs: perPageTimeoutMs,
+    signal: params.signal,
   });
-  const json = await res.json();
-  const rows = Array.isArray(json?.data?.diff) ? json.data.diff : [];
+  if (isResearchInstaller && !isUS && snapshot.rows.length === 0) {
+    if (['f9', 'f23', 'f62'].includes(fid) || industryFilter || minPe != null || maxPe != null || maxPb != null ||
+        filters.some(rule => rule.field === 'pe_ttm' || rule.field === 'pb_mrq')) {
+      return {ok: false, items: [], errorCode: 'LIVE_QUOTES_FIELDS_UNAVAILABLE',
+        error: '东方财富行情暂不可用；备用源无法核实行业、市盈率、市净率或主力净流字段，无法执行选定的筛选或排序。'};
+    }
+    try {
+      snapshot = await fetchResearchCnSnapshot({maxPages, fid, universeMembers, signal: params.signal});
+    } catch (err) {
+      params.signal?.throwIfAborted();
+      return {ok: false, items: [], errorCode: 'LIVE_QUOTES_UNAVAILABLE', failedPages: snapshot.failedPages,
+        error: '东方财富行情暂不可用。' + err.message};
+    }
+  }
+  const { rows, pagesFetched, failedPages, providerTotal, truncated } = snapshot;
 
   const candidates = [];
   for (const r of rows) {
     const code = String(r.f12 || '').trim();
     const name = String(r.f14 || '').trim();
     if (!code || !name) continue;
-    if (excludeSt && /ST|退/i.test(name)) continue;
-    const price = r.f2 !== '-' ? Number(r.f2) : NaN;
-    const pct = r.f3 !== '-' ? Number(r.f3) : NaN;
-    const amtYi = r.f6 !== '-' ? Number(r.f6) / 1e8 : 0;
-    const turn = r.f8 !== '-' ? Number(r.f8) : 0;
-    const volRatio = r.f10 !== '-' ? Number(r.f10) : 0;
-    const mainNetYi = r.f62 !== '-' ? Number(r.f62) / 1e8 : null;
-    if (!Number.isFinite(price) || price <= 0) continue;
+    if (!isUS && excludeSt && /ST|退/i.test(name)) continue;
+
+    const price = toFiniteNumber(r.f2);
+    const pct = toFiniteNumber(r.f3);
+    const rawAmount = toFiniteNumber(r.f6);
+    const amtYi = rawAmount == null ? null : rawAmount / 1e8;
+    const turn = toFiniteNumber(r.f8);
+    const volRatio = toFiniteNumber(r.f10);
+    const peTtm = toFiniteNumber(r.f9);
+    const pb = toFiniteNumber(r.f23);
+    const rawCap = toFiniteNumber(r.f20);
+    const totalCapYi = rawCap != null ? rawCap / 1e8 : null;
+    const totalCapUsdB = isUS && rawCap != null ? rawCap / 1e9 : null;
+    const mainNetRaw = toFiniteNumber(r.f62);
+    const mainNetYi = mainNetRaw != null ? mainNetRaw / 1e8 : null;
+    const industry = r.f100 && r.f100 !== '-' ? String(r.f100).trim() : '';
+
+    if (price == null || price <= 0) continue;
     if (minPrice > 0 && price < minPrice) continue;
     if (maxPrice > 0 && price > maxPrice) continue;
-    if (minAmountYi > 0 && amtYi < minAmountYi) continue;
-    if (Number.isFinite(pct) && (pct < minPct || pct > maxPct)) continue;
-    if (minTurnover > 0 && turn < minTurnover) continue;
-    if (minVolRatio > 0 && volRatio < minVolRatio) continue;
-    const mkt = String(r.f13 ?? (code.startsWith('6') ? '1' : '0'));
-    const suffix = code.startsWith('6') ? 'SH' : code.startsWith('8') || code.startsWith('4') ? 'BJ' : 'SZ';
+    if (minAmountYi > 0 && (amtYi == null || amtYi < minAmountYi)) continue;
+    if (pct == null ? requestedMinPct != null || requestedMaxPct != null : pct < minPct || pct > maxPct) continue;
+    if (minTurnover > 0 && (turn == null || turn < minTurnover)) continue;
+    if (minVolRatio > 0 && (volRatio == null || volRatio < minVolRatio)) continue;
+    if (maxPe != null && (peTtm == null || peTtm <= 0 || peTtm > maxPe)) continue;
+    if (minPe != null && (peTtm == null || peTtm < minPe)) continue;
+    if (maxPb != null && (pb == null || pb <= 0 || pb > maxPb)) continue;
+    if (minCapYi != null && minCapYi > 0 && (totalCapYi == null || totalCapYi < minCapYi)) continue;
+    if (maxCapYi != null && maxCapYi > 0 && (totalCapYi == null || totalCapYi > maxCapYi)) continue;
+    if (industryFilter && !industry.toLowerCase().includes(industryFilter)) continue;
+
+    let secid;
+    let symbol;
+    if (isUS) {
+      symbol = code.toUpperCase() + '.US';
+      secid = r.f13 == null ? symbol : String(r.f13) + '.' + code;
+    } else {
+      const mkt = String(r.f13 ?? (code.startsWith('6') ? '1' : '0'));
+      const suffix = code.startsWith('6') ? 'SH' : code.startsWith('8') || code.startsWith('4') ? 'BJ' : 'SZ';
+      secid = `${mkt}.${code}`;
+      symbol = `${code}.${suffix}`;
+    }
+
+    if (universeMembers && !universeMembers.has(symbol)) continue;
+    const values = { price, pct, amount: rawAmount, turnoverPct: turn, volumeRatio: volRatio, peTtm, pb, rawCap };
+    if (!filters.every((rule) => {
+      const value = values[LIVE_NUMERIC_FIELDS[rule.field]];
+      return value != null && LIVE_COMPARISONS[rule.op](value, rule.value);
+    })) continue;
+
     candidates.push({
-      secid: `${mkt}.${code}`,
+      secid,
       code,
-      symbol: `${code}.${suffix}`,
+      symbol,
+      market,
       name,
+      industry: industry || null,
       price: Number(price.toFixed(2)),
-      pct: Number.isFinite(pct) ? Number(pct.toFixed(2)) : null,
-      amountYi: Number(amtYi.toFixed(2)),
-      turnoverPct: Number(turn.toFixed(2)),
-      volumeRatio: Number(volRatio.toFixed(2)),
+      pct: pct != null ? Number(pct.toFixed(2)) : null,
+      amount: rawAmount,
+      amountYi: amtYi == null ? null : Number(amtYi.toFixed(2)),
+      turnoverPct: turn == null ? null : Number(turn.toFixed(2)),
+      volumeRatio: volRatio == null ? null : Number(volRatio.toFixed(2)),
+      peTtm: peTtm != null ? Number(peTtm.toFixed(2)) : null,
+      pb: pb != null ? Number(pb.toFixed(2)) : null,
+      totalCapYi: totalCapYi != null ? Number(totalCapYi.toFixed(2)) : null,
+      totalCapUsdB: totalCapUsdB != null ? Number(totalCapUsdB.toFixed(2)) : null,
       mainNetYi: mainNetYi != null ? Number(mainNetYi.toFixed(2)) : null,
       latestSignal: null,
       inPosition: false,
@@ -744,7 +988,7 @@ async function screenLiveMarketStocks(params = {}) {
   }
 
   let output = candidates;
-  const strategy = strategyId ? findStrategyById(strategyId) : null;
+  let strategyScannedCount = 0;
   if (strategy && candidates.length > 0) {
     const toScan = candidates.slice(0, 32);
     const batch = await evaluateStrategyBatch({
@@ -754,7 +998,8 @@ async function screenLiveMarketStocks(params = {}) {
     });
     for (const c of toScan) {
       const ev = batch.results[c.secid];
-      if (ev) {
+      if (ev?.ok !== false && ev && !ev.error) {
+        strategyScannedCount++;
         c.latestSignal = ev.latestSignal;
         c.inPosition = ev.inPosition;
       }
@@ -771,10 +1016,28 @@ async function screenLiveMarketStocks(params = {}) {
   }
 
   return {
-    ok: true,
+    ok: pagesFetched > 0,
+    ...(pagesFetched === 0 ? { errorCode: 'LIVE_QUOTES_UNAVAILABLE', error: '实时行情页面请求失败，请稍后重试。' } : {}),
+    market,
     scannedAt: nowIso(),
+    ...(snapshot.sourceNote ? {quoteProvider: snapshot.quoteProvider, sourceNote: snapshot.sourceNote, quoteAsOfDate: snapshot.quoteAsOfDate} : {}),
     totalPoolScanned: rows.length,
+    eligibleCount: candidates.length,
+    strategyScannedCount,
+    strategyCandidateCount: strategy ? candidates.length : 0,
+    strategyTruncated: Boolean(strategy && strategyScannedCount < candidates.length),
+    failedPages, providerTotal, truncated,
+    appliedFilters: {
+      market, minPrice, maxPrice, minAmountYi, minAmountWan: minAmountYi * 10000,
+      minPct, maxPct, minTurnover, minVolRatio, minPe, maxPe, maxPb, minCapYi, maxCapYi,
+      ...(isUS ? { minCapUsdB: minCapYi == null ? null : minCapYi / 10, maxCapUsdB: maxCapYi == null ? null : maxCapYi / 10 } : {}),
+      industry: industryFilter || undefined, excludeSt, limit,
+      ...(universeMembers ? { universeId: params.universeId } : {}),
+      ...(filters.length ? { filters } : {}),
+      ...(strategy ? { strategyId, signalFilter } : {}),
+    },
     matchedCount: output.length,
+    pagesFetched,
     strategyApplied: strategy ? { id: strategy.id, name: strategy.name } : null,
     items: output.slice(0, limit),
   };
@@ -788,4 +1051,5 @@ module.exports = {
   evaluateStrategyOnKlines,
   evaluateStrategyBatch,
   screenLiveMarketStocks,
+  isLiveNumericFilter,
 };

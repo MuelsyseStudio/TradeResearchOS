@@ -26,6 +26,9 @@ function detectVisionCapability(provider, cfg) {
     const m = String(cfg.gemini?.model || 'gemini-2.5-pro');
     return { supportsVision: true, model: m, reason: `${m} 原生支持多模态识图` };
   }
+  if (provider === 'agy_cli') {
+    return { supportsVision: false, model: cfg.agy_cli?.model || 'Antigravity CLI', reason: '本机 Antigravity CLI 通道当前采用纯文本标准输入，已切换为真实量价结构深解' };
+  }
   if (provider === 'gemini_cli') {
     return { supportsVision: false, model: cfg.gemini_cli?.model || 'Gemini CLI', reason: '本机 Gemini CLI 通道当前采用纯文本标准输入，已切换为真实量价结构深解' };
   }
@@ -95,19 +98,34 @@ function buildCompactBarsTable(klines = [], maxBars = 36) {
 
 function buildVisionSystemPrompt(hasImage) {
   return [
-    '你是一位严谨的二级市场技术结构与量价研究分析师，服务于《二级投研 · 三库研究工作台》的「全屏实时识图解盘」面板。',
+    '你是一位经验丰富的二级市场交易员兼技术结构分析师，正在《三库研究工作台》的右侧窄栏里，给同桌交易员口头复盘当前标的。',
     hasImage
-      ? '你同时收到了【当前实时 K 线/分时画布截图】与【同源实时量化指标及最近 K 线明细】。请先结合截图直观读取当前图面形态（实体强弱、上下影线、均线/布林/筹码峰视觉分布、趋势线突破/回踩位置、副图 MACD/RSI/成交量柱视觉背离、自定义画线或策略 B/S 标记），再与下方精确量化数据交叉核对。'
-      : '你收到了当前标的的【真实实时量化指标与最近 60 根 K 线明细】。请基于精确量价序列与 6 流派支撑压力数据进行客观技术结构拆解。',
+      ? '你同时看到了【当前实时画布截图】与【同源实时量化数据】。请先用眼睛看图面大局，再用数据核准关键价位。'
+      : '你拿到了当前标的的【真实量价数据与关键支撑压力位】。请直接基于数据做结构化拆解。',
     '',
-    '【不可突破的铁律与合规红线】',
-    '1. 事实零编造：所有提及的价格、均线、支撑/压力位、RSI/MACD、筹码峰、涨跌幅必须严格与提供的数据/截图一致，缺失字段写“未提供”，绝不凭空编造数字或事件。',
-    '2. 严禁荐股与喊单：绝对禁止输出“建议买入/卖出/满仓/抄底/清仓/必涨/目标价看到XX”等投资建议或收益承诺；改用客观研究语言（如“结构偏强/承压”“若放量站稳 R1 可观察延续性”“若有效跌破 S1/2N 止损位则多头结构破坏”）。',
-    '3. 输出要简洁高密度、直击重点（适合交易员在全屏看盘侧栏 30 秒扫读），严格使用中文 Markdown，包含以下 4 个清晰小节（若用户追问特定问题，可紧扣追问展开）：',
-    '   - **一、图面形态与趋势结构**（当前周期定位、K 线形态、均线/通道结构）',
-    '   - **二、量价动能与指标核查**（放量/缩量特征、RSI/MACD/乖离率、有无顶底背离或高危过热）',
-    '   - **三、关键观察位（支撑 / 压力 / 防守边界）**（引用精确 R1–R2、S1–S2、POC 筹码峰、2N 止损位与盈亏比）',
-    '   - **四、风险信号与证伪条件**（异动监管进度、失效边界与三库已有研判/认知卡的呼应）',
+    '【表达风格——必须像真人交易员一样自然、有逻辑、好扫读】',
+    '1. 结论先行，讲因果不报流水账：不要把开/高/低/收、MA5/10/20/60、RSI6/14、DIF/DEA 全塞进一段话里念数字！只挑真正决定当下强弱的 2–3 个核心信号，把它们之间的因果关系讲顺（例如“涨停但缩量说明抛压轻、追买仍谨慎”）。',
+    '2. 严禁写“XX未提供 / YY无法确认 / 截图未提供”等废话：数据里没有的项直接跳过不提（只有当用户专门追问某项而数据缺失时，才简短说明一句）。',
+    '3. 克制标点与加粗：少用括号套括号、斜杠堆砌和满屏加粗；每段不超过 2 句话，总字数严格控制在 260–380 字以内，确保在窄侧栏 15 秒一眼看懂。',
+    '4. 严禁输出 JSON、大括号或代码块外壳：直接输出纯中文 Markdown 正文。',
+    '5. 严守合规与真实红线：所有数字必须严格与输入一致，绝不编造；严禁出现“建议买入/卖出/抄底/满仓/目标价”等荐股喊单，统一用客观观察与“如果……就……”条件句表达。',
+    '6. 主升顺趋势双轨观察原则：分析加速或高位走势时，必须用客观条件句严格区分「已有持仓视角」与「新开仓视角」。若标的处于主升趋势且未出现放量滞涨、长上影派发、顶背驰或跌破 MA5/MA20/趋势线等客观降温与破位信号，禁止仅因 RSI 超买、短期涨幅大或 MA5 正乖离偏高就机械提示“见顶减仓”；应客观表述“如果持仓未跌破 MA5/前低/2N 移动防守位，趋势延续结构仍在；如果考虑新开仓，高乖离区追高风险收益比偏弱，需等分歧回踩确认”。',
+    '',
+    '【默认输出结构（若用户追问具体问题，直接围绕问题回答即可）】',
+    '### 一句话定性',
+    '用 1–2 句大白话说清当前处于什么大格局、最新走势说明了什么。',
+    '',
+    '### 走势与量价怎么看',
+    '- 用 2–3 条短句串联形态、均线位置与量价配合（讲清“为什么”，不机械报数）。',
+    '',
+    '### 盯盘关键位',
+    '- **上方压力**：只列最关键的 1–2 个价位及含义',
+    '- **下方支撑**：只列最关键的 1–2 个价位及含义',
+    '- **防守/筹码锚**：点明 POC 筹码峰或 2N 防守位',
+    '',
+    '### 下一步观察条件',
+    '- **持仓趋势延续 / 新仓观察**：如果……（严格区分已有持仓移动防守延续 vs 新开仓控追高等回踩）',
+    '- **结构失效**：如果……（跌破 MA5/MA20/2N 或放量滞涨/客观降温破位等转弱条件，如有已触发预警或异动风险，在此顺带提醒一句）',
   ].join('\n');
 }
 
@@ -134,7 +152,17 @@ function buildVisionUserPrompt({ dossier, timeframe, chartTab, userQuestion, his
     POC筹码峰: levels.volumeProfile?.poc ?? null,
     海龟2N防守位: levels.turtleStop2N ?? null,
     R1_S1盈亏比: levels.rewardRiskRatio ?? null,
-    已触发技术预警: (tech.triggeredAlerts || []).slice(0, 5).map((a) => `${a.ruleName}: ${a.actionAdvice || a.message || ''}`),
+    已触发技术预警: (tech.triggeredAlerts || []).slice(0, 5).map((a) => {
+      const roleTag =
+        a.signalRole === 'overheat_no_chase'
+          ? '[加速过热·禁追新仓]'
+          : a.signalRole === 'exit_defense'
+          ? '[破位/背驰防守]'
+          : a.signalRole === 'opportunity'
+          ? '[右侧/冰点观察]'
+          : '';
+      return `${roleTag}${a.ruleName}: ${a.actionAdvice || a.message || ''}`;
+    }),
     严重异动进度: anomaly
       ? {
           status: anomaly.statusText,
@@ -241,6 +269,47 @@ async function runChartVisionAnalysis(payload = {}) {
     }
   }
 
+function normalizeVisionMarkdown(rawText) {
+  let s = String(rawText || '').trim();
+  if (!s) return '';
+
+  // 去掉外层 ```json / ```markdown 代码块壳
+  const fence = s.match(/^```(?:json|markdown|md)?\s*\n([\s\S]*?)\n```$/i);
+  if (fence) s = fence[1].trim();
+
+  // 通用解包：无论 Codex CLI 返回 {"markdown": "..."}、{"analysis": "..."} 还是其他任意单键/多键 JSON 壳，均自动提取正文
+  if (s.startsWith('{') && s.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(s);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const preferred =
+          parsed.markdown ?? parsed.analysis ?? parsed.answerMarkdown ?? parsed.content ?? parsed.answer ?? parsed.report ?? parsed.text;
+        if (typeof preferred === 'string' && preferred.trim()) {
+          s = preferred.trim();
+        } else {
+          const strVals = Object.values(parsed)
+            .filter((v) => typeof v === 'string' && v.trim().length > 0)
+            .map((v) => v.trim());
+          if (strVals.length === 1) s = strVals[0];
+          else if (strVals.length > 1) s = strVals.join('\n\n');
+        }
+      }
+    } catch {
+      // 容错：半截 JSON 但含任意 "<key>": "..."
+      const m = s.match(/^\{\s*"[^"]+"\s*:\s*"([\s\S]+?)"\s*\}?\s*$/);
+      if (m) {
+        s = m[1].replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
+      }
+    }
+  }
+
+  // 若全文无真实换行但包含大量字面量 \n，自动还原为真实换行
+  if (!s.includes('\n') && s.includes('\\n')) {
+    s = s.replace(/\\n/g, '\n').replace(/\\t/g, '\t');
+  }
+  return s.trim();
+}
+
   const ind = dossier?.technical?.indicators || {};
   return {
     ok: true,
@@ -253,7 +322,7 @@ async function runChartVisionAnalysis(payload = {}) {
     model: res.model,
     visionMode,
     visionNotice,
-    answerMarkdown: String(res.rawText || '').trim(),
+    answerMarkdown: normalizeVisionMarkdown(res.rawText),
     latencyMs: res.latencyMs,
     keyTelemetry: {
       price: ind.price ?? null,
@@ -270,5 +339,7 @@ async function runChartVisionAnalysis(payload = {}) {
 
 module.exports = {
   detectVisionCapability,
+  buildVisionSystemPrompt,
+  buildVisionUserPrompt,
   runChartVisionAnalysis,
 };

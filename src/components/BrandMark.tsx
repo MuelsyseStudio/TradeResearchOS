@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import type { BrandProfile } from '../types';
+import { sanitizeBrandSvgClient, sanitizeRasterDataUrlClient } from '../utils/safeUrl';
 
 const TONE_MAP: Record<string, { bg: string; fg: string; border: string }> = {
   navy: { bg: '#183153', fg: '#f8f5ee', border: '#c89b3c' },
@@ -114,6 +115,15 @@ export const BrandMark: React.FC<{ profile?: BrandProfile | null; size?: number;
   institutional = false,
 }) => {
   const mode = profile?.iconMode || 'preset';
+  const safeAiSvg = useMemo(
+    () => (mode === 'ai_svg' && profile?.aiSvgMarkup ? sanitizeBrandSvgClient(profile.aiSvgMarkup) : ''),
+    [mode, profile?.aiSvgMarkup]
+  );
+
+  const safeCustomImg = useMemo(
+    () => (mode === 'custom_image' && profile?.customImageDataUrl ? sanitizeRasterDataUrlClient(profile.customImageDataUrl) : null),
+    [mode, profile?.customImageDataUrl]
+  );
 
   // 专注专业模式下将萌系预设自动切换为克制严谨的机构徽标（自定义上传图片保留）
   if (institutional && mode !== 'custom_image') {
@@ -127,7 +137,7 @@ export const BrandMark: React.FC<{ profile?: BrandProfile | null; size?: number;
     );
   }
 
-  if (mode === 'custom_image' && profile?.customImageDataUrl) {
+  if (mode === 'custom_image' && safeCustomImg) {
     return (
       <div
         style={{
@@ -142,15 +152,15 @@ export const BrandMark: React.FC<{ profile?: BrandProfile | null; size?: number;
         }}
       >
         <img
-          src={profile.customImageDataUrl}
-          alt={profile.title || 'Logo'}
+          src={safeCustomImg}
+          alt={profile?.title || 'Logo'}
           style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
         />
       </div>
     );
   }
 
-  if (mode === 'ai_svg' && profile?.aiSvgMarkup) {
+  if (mode === 'ai_svg' && safeAiSvg) {
     return (
       <div
         style={{
@@ -163,7 +173,7 @@ export const BrandMark: React.FC<{ profile?: BrandProfile | null; size?: number;
           alignItems: 'center',
           justifyContent: 'center',
         }}
-        dangerouslySetInnerHTML={{ __html: profile.aiSvgMarkup }}
+        dangerouslySetInnerHTML={{ __html: safeAiSvg }}
       />
     );
   }

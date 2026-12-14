@@ -32,6 +32,24 @@ const MIME_BY_EXT = {
   '.aac': 'audio/aac',
 };
 
+function redactSecrets(input, secrets = []) {
+  let out = String(input ?? '');
+  if (!out) return out;
+  for (const secret of Array.isArray(secrets) ? secrets : [secrets]) {
+    const s = String(secret || '').trim();
+    if (s && s.length >= 4) {
+      out = out.replaceAll(s, '***');
+    }
+  }
+  out = out
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer ***')
+    .replace(/\bsk-(?:proj-|ant-|or-v1-|live-|test-)?[A-Za-z0-9_-]{4,}\b/g, 'sk-***')
+    .replace(/\bAIza[0-9A-Za-z_-]{10,}\b/g, 'AIza***')
+    .replace(/([?&](?:api[_-]?key|key|token|access_token)=)[^&\s"'`]+/gi, '$1***')
+    .replace(/((?:x-goog-api-key|api[_-]?key|authorization)\s*[:=]\s*["']?)[^\s"',;)}\]]+/gi, '$1***');
+  return out;
+}
+
 function decodeAudioBase64(fileName, mimeType, base64Input) {
   let clean = String(base64Input || '').trim();
   let detectedMime = mimeType || '';
@@ -78,19 +96,25 @@ async function transcribeWithGemini(geminiCfg, { buffer, mimeType }) {
     ],
     generationConfig: { temperature: 0.1 },
   };
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': geminiCfg.apiKey,
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(120000),
-  });
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': geminiCfg.apiKey,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(120000),
+    });
+  } catch (err) {
+    throw new Error(`Gemini 语音转写网络异常: ${redactSecrets(err?.message || String(err), [geminiCfg.apiKey])}`);
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const rawErr = data?.error?.message || JSON.stringify(data).slice(0, 180);
-    throw new Error(`Gemini 语音转写失败 (HTTP ${res.status}): ${String(rawErr).replaceAll(geminiCfg.apiKey, '***')}`);
+    const rawErr = data?.error?.message || JSON.stringify(data);
+    const safeErr = redactSecrets(rawErr, [geminiCfg.apiKey]).slice(0, 180);
+    throw new Error(`Gemini 语音转写失败 (HTTP ${res.status}): ${safeErr}`);
   }
   const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('').trim() || '';
   if (!text) throw new Error('Gemini 语音转写返回为空。');
@@ -118,15 +142,21 @@ async function transcribeWithOpenAiCompat(label, apiCfg, { buffer, fileName, mim
   const headers = {};
   if (apiCfg.apiKey) headers.Authorization = `Bearer ${apiCfg.apiKey}`;
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers,
-    body: formData,
-    signal: AbortSignal.timeout(120000),
-  });
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: formData,
+      signal: AbortSignal.timeout(120000),
+    });
+  } catch (err) {
+    throw new Error(`${label} 语音接口网络异常: ${redactSecrets(err?.message || String(err), [apiCfg.apiKey])}`);
+  }
   const raw = await res.text();
   if (!res.ok) {
-    throw new Error(`${label} 语音接口调用失败 (HTTP ${res.status}): ${raw.slice(0, 200)}`);
+    const safeRaw = redactSecrets(raw, [apiCfg.apiKey]).slice(0, 200);
+    throw new Error(`${label} 语音接口调用失败 (HTTP ${res.status}): ${safeRaw}`);
   }
   let text = '';
   try {
@@ -192,6 +222,7 @@ async function transcribeAudio({ fileName = 'voice.webm', mimeType = '', base64 
   const started = Date.now();
   const decoded = decodeAudioBase64(fileName, mimeType, base64);
   const cfg = loadRawConfig();
+  const allSecrets = [cfg.gemini?.apiKey, cfg.openai?.apiKey, cfg.custom?.apiKey].filter(Boolean);
   const errors = [];
 
   // 1. 优先尝试 Gemini API（原生音频理解对中文财经词汇极准）
@@ -200,7 +231,7 @@ async function transcribeAudio({ fileName = 'voice.webm', mimeType = '', base64 
       const r = await transcribeWithGemini(cfg.gemini, decoded);
       return { ok: true, text: r.text, engine: r.engine, latencyMs: Date.now() - started };
     } catch (err) {
-      errors.push(err.message);
+      errors.push(redactSecrets(err.message, allSecrets));
     }
   }
 
@@ -210,7 +241,7 @@ async function transcribeAudio({ fileName = 'voice.webm', mimeType = '', base64 
       const r = await transcribeWithOpenAiCompat('OpenAI Whisper', cfg.openai, { ...decoded, fileName });
       return { ok: true, text: r.text, engine: r.engine, latencyMs: Date.now() - started };
     } catch (err) {
-      errors.push(err.message);
+      errors.push(redactSecrets(err.message, allSecrets));
     }
   }
 
@@ -220,7 +251,7 @@ async function transcribeAudio({ fileName = 'voice.webm', mimeType = '', base64 
       const r = await transcribeWithOpenAiCompat(cfg.custom.label || '自定义语音接口', cfg.custom, { ...decoded, fileName });
       return { ok: true, text: r.text, engine: r.engine, latencyMs: Date.now() - started };
     } catch (err) {
-      errors.push(err.message);
+      errors.push(redactSecrets(err.message, allSecrets));
     }
   }
 
@@ -232,11 +263,14 @@ async function transcribeAudio({ fileName = 'voice.webm', mimeType = '', base64 
 
   throw new Error(
     errors.length > 0
-      ? `音频文件转写失败：${errors.join('；')}。建议直接使用免费的「实时语音听写」或按 Win+H 语音输入。`
+      ? redactSecrets(`音频文件转写失败：${errors.join('；')}。建议直接使用免费的「实时语音听写」或按 Win+H 语音输入。`, allSecrets)
       : '当前尚未配置支持音频文件转写的 API（Gemini / OpenAI Whisper / 硅基流动 SenseVoice）。你可以直接使用免费的「🎙️ 实时语音听写」按钮或 Windows 系统快捷键 Win+H 进行语音输入，再点一键 AI 转化！'
   );
 }
 
 module.exports = {
   transcribeAudio,
+  redactSecrets,
+  transcribeWithGemini,
+  transcribeWithOpenAiCompat,
 };

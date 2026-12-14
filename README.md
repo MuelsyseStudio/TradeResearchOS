@@ -1,155 +1,70 @@
-# TradeResearchOS（全球市场本地优先投研系统 · 主观认知 + 量化回测）
+# TradeResearchOS（开源投研精简版 · 本地优先三库投研系统）
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20.11-339933.svg)](https://nodejs.org/)
 [![Python](https://img.shields.io/badge/Python-%3E%3D3.10%20(Optional)-3776AB.svg)](./quant_engine/README.md)
-[![Version](https://img.shields.io/badge/Version-v2.0.0-indigo.svg)](#)
+[![Version](https://img.shields.io/badge/Version-v2.1.0-indigo.svg)](#)
 
-**Local-First Discretionary & Quantitative Trading & Research OS for Global Markets**  
-**面向全球市场的本地优先（Local-First）投研系统：将纯文本 Markdown 主观认知工程、交互式 K 线盯盘复盘与 Python + DuckDB 量化策略回测融为一体（Apache-2.0 开源社区版）。**
+**Local-First Discretionary & Quantitative Research OS for Global Markets (Research-Only Edition)**  
+**面向全球市场的本地优先（Local-First）体系化投研工作台：聚焦纯文本 Markdown 主观认知三库（KB v2 + SQLite FTS5）、跨市场行情与温度模型、交互式 K 线终端、Python + DuckDB 量化回测，以及具备「信号预警 + 合规 RSS 新闻信息流推送」的智能投研 Agent（Apache-2.0 开源）。**
 
 > **免责声明 / Disclaimer**：本项目仅作为个人投研笔记管理、公开数据整理、交互式图表分析与策略研究框架开源，**不提供证券投资咨询、荐股、目标价预测或自动交易下单服务**。一切数据接入与投资决策均由使用者独立完成并自负盈亏。
 
 ---
 
-## 核心特性
+## v2.1.0 核心更新：聚焦投研精简 + 智能 Agent 双轨预警
 
-1. **三库双模知识工程（v1 单文件 ↔ KB v2 单卡引擎，永不锁死，天然兼容 Obsidian / Git）**
-   - **方法论卡片库**（核心论断 / 逻辑链条 / 适用条件 / 可证伪失效信号 / 冲突矩阵 / 可信度演化）
-   - **行业前沿认知库**（A/B/C 三级证据定级、产业映射、时效到期锚与证伪条件）
-   - **研判与复盘台账**（标的假设追踪、日度/周期复盘、Diff 确认门写库 + 自动备份回滚）
-   - **KB v2 双模知识内核（内置零外部依赖）**：
-     - **单卡单文件 YAML Markdown**（`kb/cards/{methodology,cognition,conflicts}/*.md`）+ **独立复盘事件流**（`kb/events/review-log.jsonl`），Diff 确认门从整库大文件收敛为精准单卡 Diff；
-     - **原生 `node:sqlite` FTS5 派生索引 + 6ms 三路混合检索**（标的实体路由 + FTS5 BM25 + 投研同义词表，Node `>= 22.13` 原生加速，Node 20 自动优雅降级至内存 JSON 索引）；
-     - **1-Hop 图谱真相编译器（AI Truth Compiler）**：研判、日度复盘、入库与助手检索自动挂载关联冲突矩阵（`CF:NN`）、部分证伪反证卡与过期提醒，杜绝 AI 误用旧认知；
-     - **8 大产业链活视图（Living Topics）与主动时效巡检（Stale Patrol）**：自动聚合活跃/非活跃卡并支持 AI 起草共识摘要；
-     - **一键无损升级与逆向编译导出**：支持严格只读原件一键 v1 → v2 无损迁移，以及一键逆向编译导出经典单文件快照（`kb/exports/*.compiled.md`）。
-   - 支持一键多工作空间隔离与外部本地目录挂载
-2. **交互式 K 线终端与技术分析实验室**
-   - 基于 Apache-2.0 的 `klinecharts` v10，支持多周期切换、6 流派技术位叠加、画线持久化与预警、历史盲测回放训练器
-   - 支持**个股全屏 K 线页内「AI 实时识图解盘」**（自动截取多图层画布并融合技术指标进行多轮对话）
-3. **Python + DuckDB 策略回测实验室（可选模块，零强依赖）**
-   - 100% 原创事件驱动回测内核（`quant_engine/`），全部采用 MIT / BSD / Apache-2.0 依赖
-   - 支持指定标的 / DuckDB 全池 / 横截面动态选股回测，以及**一键提取为全市场盯盘 `策B` / `策S` 标记**
-   - 未安装 Python 时工作台其余全部功能零报错正常运行
-4. **本地优先安全与可插拔架构**
-   - 所有笔记、账本、策略与凭证均保存在本机；API Key / Webhook Token 使用 AES-256-GCM 本地保险库加密
-   - 支持 BYOK（自备 DeepSeek / Qwen / Kimi / OpenAI / Gemini / 本机 CLI）与标准可插拔数据源协议（CSV / Parquet / Tushare / BaoStock / Custom REST / 本地 Webhook）
-   - 开源社区版**无付费墙、无商业激活码拦截、无遥测上报**
+1. **纯投研精简架构（12 大核心投研模块）**
+   - 彻底移除短线打板作战模块与切换入口，聚焦中长线体系化研究与纪律复盘；
+   - 保留完整 12 大投研模块：**研究总览驾驶舱、市场温度与大盘、ETF 资金与申赎中心、全球市场与期货盯盘、技术流派与预警点位、实盘交易账本与归因、策略回测实验室、情报信源与定时进化、方法论卡片库、行业前沿认知库、研判与复盘台账、质检·推送·备份中心**。
+2. **智能 Agent 双轨信息预警（信号预警 + 新闻信息流推送）**
+   - **信号预警**：支持单条件与 AND/OR 复合盯盘（价格/涨跌幅/量比/MA 均线）、交易时段/全天候门控、静默时段与飞书/Bark/Webhook 渠道路由；
+   - **新闻信息流推送（新增）**：支持后台 7×24 轮询你在情报中心启用的合规 RSS 订阅（默认预置 Semiconductor Engineering、Techmeme、美联储官方新闻稿，并内置 16 个全球宏观/能源/半导体/航运官方及主流 RSS 预设），支持**关键词过滤、自动匹配自选股、去重防刷屏、单轮上限控制**，推入 Agent 预警流并支持一键「让助手解读」及联动飞书/Bark/Webhook。
+3. **三库双模知识工程（v1 单文件 ↔ KB v2 单卡引擎）**
+   - 原生纯文本 Markdown 兼容 Obsidian / Git，支持一键无损升级 KB v2 单卡目录 + `node:sqlite` FTS5 混合检索、冲突矩阵（`CF:NN`）挂载、认知卡保鲜期巡检、Diff 确认门与原子快照回滚。
+4. **合规 Python + DuckDB 量化回测实验室（可选模块，零强依赖）**
+   - 100% 原创事件驱动回测与横截面选股内核（`quant_engine/`），全部采用 Apache-2.0 / MIT / BSD 依赖；支持 BaoStock、Tushare、CSV/Parquet 与自定义 REST 数据源接入；未安装 Python 时其余 11 大模块照常零报错运行。
+5. **本地优先、无付费墙、无遥测**
+   - 所有三库笔记、交易记录、自选与 API Key 均存于本机 `data/` 目录；开源版免登录、无商业分级拦截、无外部遥测上报，完整功能说明见 [使用说明.md](./使用说明.md)。
 
 ---
 
 ## 3 分钟快速启动
 
-### 前置要求
-- **Node.js** `>= 20.11.0`（推荐 **Node `>= 22.13` / 22 LTS+** 以原生开启零依赖 `node:sqlite` FTS5 混合检索；在旧版 Node 20 上将自动优雅降级至内存索引并正常运行）
-- **Python** `>= 3.10`（仅在使用「量化回测实验室」时需要）
+### 方式 A：Windows 免安装便携版（推荐）
+直接前往 [GitHub Releases](https://github.com/MuelsyseStudio/TradeResearchOS/releases) 下载 `TradeResearchOS-v2.1.0-win-x64-portable.zip`，解压后双击 `二级投研工作台.exe` 即可免登录开箱使用（无需本机预装 Node.js）。
 
-### 1. 安装依赖并启动
+### 方式 B：从源码运行（Windows / macOS / Linux）
 
 ```bash
-# 0. 克隆仓库并进入目录
+# 1. 克隆仓库
 git clone https://github.com/MuelsyseStudio/TradeResearchOS.git
 cd TradeResearchOS
 
-# 1. 安装前端与服务端依赖
+# 2. 安装依赖
 npm install
 
-# 2. 构建开源版前端产物
+# 3. 构建开源投研精简版前端
 npm run build
 
-# 3. 启动本地工作台服务（默认 http://127.0.0.1:3721）
+# 4. 启动本地工作台（默认 http://127.0.0.1:3721）
 npm start
 ```
 
-首次启动时若未指定 `SRW_DATA_DIR`，系统会在当前项目下的 `./data/现行三库/` 自动初始化一套标准示例三库（已被 `.gitignore` 忽略），做到 **clone 即用**。
+首次在空 `./data/` 目录启动时，系统会自动初始化一套干净的示范起步三库（已加入 `.gitignore`）。
 
-### 2. 开发热重载模式
-
-```bash
-# 终端 1：启动后端 API 服务（开发跨域模式）
-npm run server:dev
-
-# 终端 2：启动 Vite 前端热更新（http://127.0.0.1:5173）
-npm run dev
-```
-
-### 3. （可选）启用 Python + DuckDB 量化回测实验室
+### 运行核心测试
 
 ```bash
-cd quant_engine
-python -m venv .venv
-
-# Windows PowerShell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m pip install -e .
-
-# macOS / Linux
-source .venv/bin/activate
-pip install -r requirements.txt && pip install -e .
-```
-
-详细命令与策略模板参见 [quant_engine/README.md](./quant_engine/README.md)。
-
----
-
-## 环境变量与配置
-
-复制 `.env.example`（按需设置环境变量，所有选项均有合理默认值）：
-
-| 变量名 | 默认值 | 说明 |
-| :--- | :--- | :--- |
-| `PORT` | `3721` | 本地 HTTP 服务监听端口（强制仅绑定 `127.0.0.1`） |
-| `SRW_DATA_DIR` | `./data` | 自定义本地三库与状态数据根目录（可指向 Obsidian/Git 仓库） |
-| `SRW_EDITION` | `open_source` | 运行版本标识（开源版默认为 `open_source`） |
-
----
-
-## 目录结构
-
-```text
-.
-├── src/                         # React 19 + TypeScript + Vite 前端界面
-├── server/                      # 零框架原生 Node.js 本地服务与双模解析/写库/回测桥接引擎
-│   ├── knowledge-store.cjs      # v1/v2 双模统一知识库存储门面
-│   ├── kb/                      # KB v2 零依赖内核（YAML/迁移/SQLite FTS5/混合检索/真相编译/单卡写库）
-│   └── extensions/index.cjs     # 可插拔扩展发现器（默认不含高风险抓取/加密扩展）
-├── quant_engine/                # 原创 Python + DuckDB 量化回测与选股子项目
-├── templates/                   # 新手示例三库与离线演示数据包
-├── scripts/build-edition.cjs    # 跨平台前端构建脚本
-├── public/mascots/              # 原创助手形象素材
-├── LICENSE                      # Apache-2.0 开源协议
-├── THIRD-PARTY-NOTICES.txt      # 第三方开源组件许可声明
-├── CONTRIBUTING.md              # 贡献与合规规范
-└── SECURITY.md                  # 本地安全架构与漏洞披露政策
-```
-
----
-
-## 运行测试
-
-```bash
-# 开源版端到端冷启动与 KB v2 迁移/检索烟测
 npm test
-
-# KB v2 核心内核单元测试（无损迁移、FTS5 检索、单卡 Diff/回滚、活视图与逆向编译）
 npm run test:kb
-
-# TypeScript 静态类型检查
-npm run typecheck
-
-# 服务端安全、备份与审计单元测试
-node server/security-cors.test.cjs
-node server/backup-quicknotes.test.cjs
-node server/audit-trail.test.cjs
-
-# Python 量化内核测试（如已配置 venv）
-pytest quant_engine/tests -v
+npm run test:memory
 ```
 
 ---
 
-## 开源许可与合规边界
+## 开源合规边界
 
-- 本项目源代码基于 **Apache License 2.0** 开源，详见 [LICENSE](./LICENSE) 与 [THIRD-PARTY-NOTICES.txt](./THIRD-PARTY-NOTICES.txt)。
-- 本项目开源仓库严格剔除了一切个人私有笔记、商业授权私钥、第三方二创形象素材以及未授权财经社区/加密交易所抓取脚本。任何 PR 均须遵守 [CONTRIBUTING.md](./CONTRIBUTING.md) 中的合规边界。
+- 本开源仓库严格遵循 Apache-2.0 许可，默认关闭虚拟货币扩展（`crypto: false`）与未授权第三方社区爬虫（`allowCommunityScrapers: false`）；
+- 资讯采集与智能体新闻信息流推送在开源版下默认仅接入公开标准 RSS/Atom 订阅、本地研报目录及用户自配的合规数据源/Webhook；
+- 第三方开源组件许可清单见 [THIRD-PARTY-NOTICES.txt](./THIRD-PARTY-NOTICES.txt)，安全漏洞披露见 [SECURITY.md](./SECURITY.md)。

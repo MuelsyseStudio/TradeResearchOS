@@ -39,10 +39,15 @@ const EULA_CLAUSES = [
   },
 ];
 
+function getEulaConsentPath() {
+  return stateFile('eula-consent.local.json');
+}
+
 function readConsentRaw() {
+  const consentPath = getEulaConsentPath();
   try {
-    if (fs.existsSync(EULA_CONSENT_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(EULA_CONSENT_PATH, 'utf8'));
+    if (fs.existsSync(consentPath)) {
+      const parsed = JSON.parse(fs.readFileSync(consentPath, 'utf8'));
       if (parsed && typeof parsed === 'object') return parsed;
     }
   } catch {
@@ -71,17 +76,25 @@ function getEulaStatus() {
 
 function acceptEula(payload = {}) {
   const ed = getEditionInfo();
-  if (payload.agreed === false) {
-    throw new Error('请先阅读并勾选同意《软件许可与工具中立免责协议》');
+  const isObj = Boolean(payload && typeof payload === 'object' && !Array.isArray(payload));
+  const hasAgreed = isObj && Object.prototype.hasOwnProperty.call(payload, 'agreed');
+  const hasLegacyAccepted = isObj && Object.prototype.hasOwnProperty.call(payload, 'accepted');
+  const consented = hasAgreed ? payload.agreed === true : hasLegacyAccepted && payload.accepted === true;
+  if (!consented) {
+    throw Object.assign(new Error('请先阅读并勾选同意《软件许可与工具中立免责协议》'), {
+      statusCode: 400,
+      code: 'EULA_CONSENT_REQUIRED',
+    });
   }
+  const consentPath = getEulaConsentPath();
   const record = {
     version: EULA_VERSION,
     accepted: true,
     edition: ed.edition,
     acceptedAt: new Date().toISOString(),
   };
-  fs.mkdirSync(path.dirname(EULA_CONSENT_PATH), { recursive: true });
-  fs.writeFileSync(EULA_CONSENT_PATH, JSON.stringify(record, null, 2) + '\n', 'utf8');
+  fs.mkdirSync(path.dirname(consentPath), { recursive: true });
+  fs.writeFileSync(consentPath, JSON.stringify(record, null, 2) + '\n', 'utf8');
   return getEulaStatus();
 }
 

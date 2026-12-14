@@ -14,17 +14,22 @@ import {
   TrendingUp,
   X,
 } from 'lucide-react';
-import { api } from '../api';
-import type { EntityRef, KbSearchResponse, SecuritySearchItem, WorkspaceData } from '../types';
+import { api, type WorkspaceSearchHit } from '../api';
+import type { ActiveTab, EntityRef, KbSearchResponse, SecuritySearchItem, WorkspaceData } from '../types';
 import { useI18n } from '../i18n';
+import { MODULE_REGISTRY, type ModuleDefinition } from '../config/uiCustomization';
+import { ModuleIcon } from './ModuleIcon';
+import { sanitizeDisplayText } from '../utils/sanitizeDisplayText';
 
 interface CommandPaletteProps {
   open: boolean;
   workspace: WorkspaceData;
   onClose: () => void;
   onSelectEntity: (ref: EntityRef) => void;
+  onSelectTab?: (tab: ActiveTab) => void;
   onOpenFullscreenStock?: (secid: string, name?: string) => void;
   onAddToWatchlist?: (item: SecuritySearchItem) => Promise<void> | void;
+  onEnsureFullWorkspace?: () => Promise<WorkspaceData | null> | void;
   initialFocusHint?: 'all' | 'stock';
 }
 
@@ -63,6 +68,16 @@ type PaletteEntry =
       title: string;
       snippet: string;
       score: number;
+    }
+  | {
+      kind: 'module';
+      tabId: ActiveTab;
+      iconKey: ModuleDefinition['iconKey'];
+      group: string;
+      code: string;
+      title: string;
+      snippet: string;
+      score: number;
     };
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
@@ -70,8 +85,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   workspace,
   onClose,
   onSelectEntity,
+  onSelectTab,
   onOpenFullscreenStock,
   onAddToWatchlist,
+  onEnsureFullWorkspace,
   initialFocusHint = 'all',
 }) => {
   const { t } = useI18n();
@@ -83,6 +100,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [kbResp, setKbResp] = useState<KbSearchResponse | null>(null);
   const [kbLoading, setKbLoading] = useState(false);
   const [kbError, setKbError] = useState<string | null>(null);
+  const [wsSearchHits, setWsSearchHits] = useState<WorkspaceSearchHit[]>([]);
   const [addingSecid, setAddingSecid] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const isKbV2 = workspace.kbMode === 'v2';
@@ -95,11 +113,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       setSecError(null);
       setKbResp(null);
       setKbError(null);
+      setWsSearchHits([]);
       setTimeout(() => inputRef.current?.focus(), 30);
     }
   }, [open]);
 
-  // KB v2 混合图谱检索（仅在 v2 模式且输入 >= 2 字符时防抖 180ms 触发，自动取消过期请求）
+  useEffect(() => {
+    if (!open || workspace.mode !== 'index' || !onEnsureFullWorkspace) return;
+    if (query.trim().length >= 1) {
+      void onEnsureFullWorkspace();
+    }
+  }, [open, workspace.mode, query, onEnsureFullWorkspace]);
+
+  // KB v2 混合图谱检索（仅在 v2 模式且输入 >= 1 字符时防抖 180ms 触发，自动取消过期请求）
   useEffect(() => {
     if (!open || !isKbV2) {
       setKbResp(null);
@@ -108,7 +134,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       return;
     }
     const q = query.trim();
-    if (q.length < 2) {
+    if (q.length < 1) {
       setKbResp(null);
       setKbError(null);
       setKbLoading(false);
@@ -128,7 +154,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         .catch((err: any) => {
           if (!alive || err?.name === 'AbortError') return;
           setKbResp(null);
-          setKbError(err?.message || t('KB v2 混合检索暂不可用', 'KB v2 hybrid search unavailable'));
+          setKbError(sanitizeDisplayText(err?.message) || t('知识库关联检索暂不可用', 'Knowledge search unavailable'));
         })
         .finally(() => {
           if (alive) setKbLoading(false);
@@ -140,6 +166,37 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       controller.abort();
     };
   }, [open, isKbV2, query, t]);
+
+  // 服务端 SQLite FTS5 / 实体极速检索（/api/workspace/search，自动降级至本地检索）
+  useEffect(() => {
+    if (!open) {
+      setWsSearchHits([]);
+      return;
+    }
+    const q = query.trim();
+    if (q.length < 1) {
+      setWsSearchHits([]);
+      return;
+    }
+    let alive = true;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      api
+        .searchWorkspace(q, { limit: 16, signal: controller.signal })
+        .then((res) => {
+          if (!alive) return;
+          setWsSearchHits(Array.isArray(res?.results) ? res.results : []);
+        })
+        .catch(() => {
+          if (alive) setWsSearchHits([]);
+        });
+    }, 140);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, query]);
 
   // 实时证券检索（支持空三库/空自选状态下按代码/拼音/名称直接搜股并一键加自选或开全屏 K 线）
   useEffect(() => {
@@ -164,7 +221,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         .catch((err: any) => {
           if (!alive) return;
           setSecHits([]);
-          setSecError(err?.message || t('证券检索暂不可用', 'Security search unavailable'));
+          setSecError(sanitizeDisplayText(err?.message) || t('证券检索暂不可用', 'Security search unavailable'));
         })
         .finally(() => {
           if (alive) setSecLoading(false);
@@ -232,7 +289,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         kbEntries.push({
           kind: 'entity',
           ref,
-          group: t('KB v2 混合图谱检索', 'KB v2 Hybrid Graph'),
+          group: t('三库关联命中', 'Research Matches'),
           code: item.id,
           title: item.title,
           snippet: (item.coreSummary || item.invalidationText || '').slice(0, 92),
@@ -252,7 +309,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         kbEntries.push({
           kind: 'entity',
           ref,
-          group: t('1-Hop 反证卡', '1-Hop Refuter'),
+          group: t('关联反证卡', 'Related Refuter'),
           code: rc.id,
           title: rc.title,
           snippet: (rc.coreSummary || '').slice(0, 92),
@@ -271,7 +328,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         kbEntries.push({
           kind: 'entity',
           ref,
-          group: t('1-Hop 关联冲突', '1-Hop Conflict'),
+          group: t('关联冲突项', 'Related Conflict'),
           code: cf.id,
           title: cf.title,
           snippet: (cf.conflictPoint || cf.resolution || '').slice(0, 92),
@@ -280,6 +337,65 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           reasons: [t('图谱冲突判别', 'Graph conflict')],
         });
       });
+    }
+
+    if (wsSearchHits.length > 0 && q.length >= 2) {
+      wsSearchHits.forEach((item, i) => {
+        const rawKind = String(item.kind || '').toLowerCase();
+        const ref: EntityRef | null =
+          rawKind === 'dailyreview' || rawKind === 'daily'
+            ? { kind: 'daily', id: item.legacyId || item.id }
+            : rawKind === 'judgment' || rawKind === 'backfill'
+            ? { kind: 'judgment', id: item.legacyId || item.id }
+            : parseKbIdToEntityRef(item.legacyId || item.id, rawKind);
+        if (!ref) return;
+        const key = `${ref.kind}-${ref.id}`;
+        if (kbSeenKeys.has(key)) return;
+        kbSeenKeys.add(key);
+        const groupLabel =
+          ref.kind === 'methodology'
+            ? t('方法论卡片库 (FTS)', 'Methodology (FTS)')
+            : ref.kind === 'cognition'
+            ? t('行业前沿认知库 (FTS)', 'Industry Intel (FTS)')
+            : ref.kind === 'conflict'
+            ? t('冲突矩阵 (FTS)', 'Conflicts (FTS)')
+            : ref.kind === 'daily'
+            ? t('日度复盘台账 (FTS)', 'Daily Reviews (FTS)')
+            : t('标的研判台账 (FTS)', 'Thesis Ledger (FTS)');
+        kbEntries.push({
+          kind: 'entity',
+          ref,
+          group: groupLabel,
+          code: item.legacyId || item.id,
+          title: item.title,
+          snippet: String(item.snippet || '').slice(0, 96),
+          score: 320 - i,
+          kbSection: 'hit',
+        });
+      });
+    }
+
+    // 全量 17 个功能模块直达（即使已从导航栏隐藏，仍可随时通过 Ctrl+K 秒开）
+    if (onSelectTab) {
+      for (const mod of MODULE_REGISTRY) {
+        const hayTitle = `${mod.labelZh} ${mod.labelEn} ${mod.shortZh} ${mod.shortEn} ${mod.id}`.toLowerCase();
+        const hayDesc = `${mod.descZh} ${mod.descEn}`.toLowerCase();
+        let ms = 0;
+        if (hayTitle.includes(q)) ms = 215;
+        else if (hayDesc.includes(q)) ms = 140;
+        if (ms > 0) {
+          hits.push({
+            kind: 'module',
+            tabId: mod.id,
+            iconKey: mod.iconKey,
+            group: t('功能页面直达', 'Jump to Module'),
+            code: mod.shortZh,
+            title: mod.labelZh,
+            snippet: mod.descZh,
+            score: ms,
+          });
+        }
+      }
     }
 
     // 实时证券标的匹配（支持在空库/空自选场景下直达全屏研股与添加自选）
@@ -304,7 +420,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       if (c.title.toLowerCase().includes(q)) s += 80;
       if (c.system.toLowerCase().includes(q)) s += 40;
       if (c.coreThesis.toLowerCase().includes(q)) s += 30;
-      if (c.rawMarkdown.toLowerCase().includes(q)) s += 10;
+      if ((c.rawMarkdown || '').toLowerCase().includes(q)) s += 10;
       if (s > 0) {
         hits.push({
           kind: 'entity',
@@ -322,7 +438,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       let s = 0;
       if (`冲突${cf.id}` === q || String(cf.id) === q) s += 150;
       if (cf.title.toLowerCase().includes(q)) s += 75;
-      if (cf.rawMarkdown.toLowerCase().includes(q)) s += 15;
+      if ((cf.rawMarkdown || '').toLowerCase().includes(q)) s += 15;
       if (s > 0) {
         hits.push({
           kind: 'entity',
@@ -342,7 +458,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       if (c.title.toLowerCase().includes(q)) s += 80;
       if (c.aShareMapping.toLowerCase().includes(q)) s += 50;
       if (c.facts.toLowerCase().includes(q)) s += 25;
-      if (c.rawMarkdown.toLowerCase().includes(q)) s += 10;
+      if ((c.rawMarkdown || '').toLowerCase().includes(q)) s += 10;
       if (s > 0) {
         hits.push({
           kind: 'entity',
@@ -360,7 +476,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       let s = 0;
       if (j.recordKey.toLowerCase().includes(q)) s += 120;
       if (j.target.toLowerCase().includes(q)) s += 80;
-      if (j.rawMarkdown.toLowerCase().includes(q)) s += 15;
+      if ((j.rawMarkdown || '').toLowerCase().includes(q)) s += 15;
       if (s > 0) {
         hits.push({
           kind: 'entity',
@@ -378,7 +494,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       let s = 0;
       if (d.date.includes(q)) s += 140;
       if (d.title.toLowerCase().includes(q)) s += 70;
-      if (d.rawMarkdown.toLowerCase().includes(q)) s += 12;
+      if ((d.rawMarkdown || '').toLowerCase().includes(q)) s += 12;
       if (s > 0) {
         hits.push({
           kind: 'entity',
@@ -398,15 +514,25 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       .slice(0, 26);
 
     return [...kbEntries, ...dedupedLocal];
-  }, [query, workspace, secHits, kbResp, isKbV2, onOpenFullscreenStock, onAddToWatchlist, initialFocusHint, t]);
+  }, [query, workspace, secHits, kbResp, wsSearchHits, isKbV2, onSelectTab, onOpenFullscreenStock, onAddToWatchlist, initialFocusHint, t]);
 
   useEffect(() => {
     setActiveIdx(0);
   }, [query, secHits.length, kbResp]);
 
+  const kbEntryCount = useMemo(
+    () => results.filter((r) => r.kind === 'entity' && Boolean(r.kbSection)).length,
+    [results]
+  );
+
   if (!open) return null;
 
   const activateEntry = (hit: PaletteEntry) => {
+    if (hit.kind === 'module') {
+      onSelectTab?.(hit.tabId);
+      onClose();
+      return;
+    }
     if (hit.kind === 'security') {
       onOpenFullscreenStock?.(hit.item.secid, hit.item.name);
       onClose();
@@ -431,17 +557,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   };
 
   const iconFor = (entry: PaletteEntry) => {
+    if (entry.kind === 'module') return <ModuleIcon iconKey={entry.iconKey} size={15} />;
     if (entry.kind === 'security') return <TrendingUp size={15} color="var(--emerald)" />;
     if (entry.ref.kind === 'methodology') return <BookOpen size={15} color="var(--navy)" />;
     if (entry.ref.kind === 'conflict') return <Flame size={15} color="var(--crimson)" />;
     if (entry.ref.kind === 'cognition') return <Lightbulb size={15} color="var(--teal)" />;
     return <Calendar size={15} color="var(--amber)" />;
   };
-
-  const kbEntryCount = useMemo(
-    () => results.filter((r) => r.kind === 'entity' && Boolean(r.kbSection)).length,
-    [results]
-  );
 
   return (
     <div
@@ -467,9 +589,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             placeholder={
               initialFocusHint === 'stock'
                 ? t('输入证券代码、名称或拼音（如 600519 / 茅台 / NVDA）打开全屏 K 线或加入自选…', 'Type stock ticker or name (e.g. 600519 / AAPL / NVDA) to open chart or add to watchlist...')
-                : isKbV2
-                ? t('KB v2 混合图谱检索 + 全市场标的：输入代码(688809)、同义词(CPO/MEMS)或卡号…', 'KB v2 Hybrid Graph + Tickers: type code (688809), synonym (CPO/MEMS), or card ID...')
-                : t('跨三库与全市场检索：输入代码/标的(600519/NVDA)、卡号(001)或关键词…', 'Search 3-library notes or market tickers (e.g. 600519, NVDA, Card 001)...')
+                : t('跨三库与全市场检索：输入证券代码(688809)、产业关键词(CPO/算力)或卡号…', 'Search 3-library notes & live tickers (e.g. 600519, NVDA, CPO, Card 001)...')
             }
             style={{
               flex: 1,
@@ -480,11 +600,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               fontSize: 14.5,
             }}
           />
-          {isKbV2 && (
-            <span className="badge badge-teal mono" style={{ fontSize: 10.5, flexShrink: 0 }}>
-              <Database size={10} /> KB v2
-            </span>
-          )}
           <button
             type="button"
             className="btn btn-ghost btn-sm"
@@ -498,7 +613,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         <div style={{ overflowY: 'auto', padding: '8px 10px', flex: 1 }}>
           {kbError && isKbV2 && query.trim().length >= 2 && (
             <div style={{ fontSize: 11.5, color: 'var(--amber)', padding: '4px 10px 4px' }}>
-              {t('KB v2 混合检索异常：', 'KB v2 search error: ')}
+              {t('三库语义检索异常：', 'Library search error: ')}
               {kbError}
             </div>
           )}
@@ -522,7 +637,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               }}
             >
               <Database size={12} />
-              <span>{t('KB v2 混合图谱检索', 'KB v2 Hybrid Graph Search')}</span>
+              <span>{t('三库语义关联命中', 'Research Knowledge Matches')}</span>
               {kbResp && (
                 <span className="badge badge-teal mono" style={{ fontSize: 10, padding: '0 5px' }}>
                   {kbResp.elapsedMs}ms
@@ -554,7 +669,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               const showLocalDivider =
                 isKbV2 && kbEntryCount > 0 && idx === kbEntryCount;
               const key =
-                hit.kind === 'security'
+                hit.kind === 'module'
+                  ? `mod-${hit.tabId}`
+                  : hit.kind === 'security'
                   ? `sec-${hit.item.secid}`
                   : `${hit.kbSection ? `kb-${hit.kbSection}-` : ''}${hit.ref.kind}-${hit.ref.id}`;
               return (
@@ -652,7 +769,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                                 className="badge badge-crimson"
                                 style={{ fontSize: 10, padding: '0 5px', display: 'inline-flex', alignItems: 'center', gap: 3 }}
                               >
-                                <AlertTriangle size={9} /> {w}
+                                <AlertTriangle size={9} /> {sanitizeDisplayText(w)}
                               </span>
                             ))}
                             {(hit.reasons || []).slice(0, 3).map((r, ri) => (
@@ -661,7 +778,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                                 className="badge badge-navy"
                                 style={{ fontSize: 10, padding: '0 5px' }}
                               >
-                                {r}
+                                {sanitizeDisplayText(r)}
                               </span>
                             ))}
                           </div>
@@ -726,9 +843,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         >
           <span>{t('↑↓ 切换 · Enter 打开 · Esc 关闭', '↑↓ Navigate · Enter Open · Esc Close')}</span>
           <span>
-            {isKbV2
-              ? t('KB v2 SQLite FTS5 混合图谱 + 全市场证券代码', 'KB v2 Hybrid Graph + Live Market Tickers')
-              : t('同时检索本地三库与全市场证券代码', 'Searches 3-library notes & live market tickers')}
+            {t('同时检索本地三库与全市场证券代码', 'Searches 3-library notes & live market tickers')}
           </span>
         </div>
       </div>

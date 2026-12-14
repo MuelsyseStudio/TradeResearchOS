@@ -33,11 +33,13 @@ export const OrderBookPanel: React.FC<OrderBookPanelProps> = ({
     onOrderBookData?.(null);
 
     let ws: WebSocket | null = null;
+    let wsOpen = false;
     const attachWs = (wsUrl: string) => {
       if (!wsUrl || ws || typeof WebSocket === 'undefined') return;
       try {
         ws = new WebSocket(wsUrl);
         ws.onopen = () => {
+          wsOpen = true;
           const code = secid.split('.')[1] || secid;
           ws?.send(JSON.stringify({ action: 'subscribe', secid, code }));
         };
@@ -69,11 +71,17 @@ export const OrderBookPanel: React.FC<OrderBookPanelProps> = ({
             // ignore non-JSON frame
           }
         };
+        ws.onclose = () => {
+          wsOpen = false;
+          ws = null;
+        };
         ws.onerror = () => {
+          wsOpen = false;
           ws?.close();
           ws = null;
         };
       } catch {
+        wsOpen = false;
         ws = null;
       }
     };
@@ -95,6 +103,7 @@ export const OrderBookPanel: React.FC<OrderBookPanelProps> = ({
     };
     fetchOb();
     const timer = setInterval(() => {
+      if (wsOpen) return;
       if (typeof document !== 'undefined' && document.hidden) return;
       fetchOb();
     }, 6000);
@@ -134,9 +143,9 @@ export const OrderBookPanel: React.FC<OrderBookPanelProps> = ({
   const isCnA = /^(0|1)\.\d{6}$/.test(secid);
 
   return (
-    <div className="st-term-pane num" style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+    <div className="st-term-pane st-term-pane-fill num">
       {/* Header */}
-      <div className="st-pane-hdr">
+      <div className="st-pane-hdr" style={{ flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
           <strong style={{ color: 'var(--text)', fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {ob?.name || stockName || secid}
@@ -165,18 +174,19 @@ export const OrderBookPanel: React.FC<OrderBookPanelProps> = ({
       </div>
 
       {!isCnA ? (
-        <div style={{ padding: 14, fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.55 }}>
-          <div>当前标的为非 A 股个股或指数（{secid}），五档买卖盘仅适用于沪深京 A 股个股。</div>
-          {onOpenDataSources && (
-            <button
-              type="button"
-              className="st-slot-pill"
-              style={{ marginTop: 8 }}
-              onClick={() => onOpenDataSources('global_markets')}
-            >
-              <Lock size={10} /> {CRYPTO_ENABLED ? '配置海外/加密高阶行情源' : '配置海外股市/期货行情源'}
-            </button>
-          )}
+        <div className="st-dock-scroll-body">
+          <div className="st-dock-empty-state" style={{ color: 'var(--text-secondary)' }}>
+            <div>当前标的为非 A 股个股或指数（{secid}），五档买卖盘仅适用于沪深京 A 股个股。</div>
+            {onOpenDataSources && (
+              <button
+                type="button"
+                className="st-slot-pill"
+                onClick={() => onOpenDataSources('global_markets')}
+              >
+                <Lock size={10} /> {CRYPTO_ENABLED ? '配置海外/加密高阶行情源' : '配置海外股市/期货行情源'}
+              </button>
+            )}
+          </div>
         </div>
       ) : subTab === 'book' ? (
         <div style={{ flex: 1, overflowY: 'auto', padding: '6px 8px', display: 'flex', flexDirection: 'column', gap: 5 }}>

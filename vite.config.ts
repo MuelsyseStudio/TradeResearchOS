@@ -1,7 +1,7 @@
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 
-const rawEdition = (process.env.VITE_EDITION || 'personal').trim();
+const rawEdition = (process.env.VITE_EDITION || 'open_source').trim();
 const isCnEdition = rawEdition === 'cn_commercial';
 const isPartnerEdition = rawEdition === 'partner';
 const isCommercialEdition = isCnEdition || isPartnerEdition || rawEdition === 'global_commercial';
@@ -11,6 +11,7 @@ const enableCrypto =
     : process.env.VITE_ENABLE_CRYPTO !== undefined
     ? process.env.VITE_ENABLE_CRYPTO === 'true'
     : true;
+const isResearchOnly = process.env.VITE_RESEARCH_ONLY !== 'false';
 
 /**
  * Compile-time constant folding for imports from `src/config/edition.ts`.
@@ -25,6 +26,7 @@ function editionConstantFoldPlugin(): Plugin {
     IS_COMMERCIAL_EDITION: JSON.stringify(isCommercialEdition),
     CRYPTO_ENABLED: JSON.stringify(enableCrypto),
     ALLOW_COMMUNITY_SCRAPERS: JSON.stringify(!isCommercialEdition),
+    RESEARCH_ONLY_MODE: JSON.stringify(isResearchOnly),
   };
   return {
     name: 'srw-edition-constant-fold',
@@ -62,24 +64,32 @@ function editionConstantFoldPlugin(): Plugin {
   };
 }
 
+const parsedDevPort = Number.parseInt(process.env.SRW_DEV_PORT || '', 10);
+const hasExplicitDevPort = Number.isInteger(parsedDevPort) && parsedDevPort >= 1024 && parsedDevPort <= 65535;
+const devPort = hasExplicitDevPort ? parsedDevPort : 5173;
+const parsedApiPort = Number.parseInt(process.env.SRW_API_PORT || '', 10);
+const apiPort = Number.isInteger(parsedApiPort) && parsedApiPort >= 1 && parsedApiPort <= 65535 ? parsedApiPort : 3721;
+
 export default defineConfig({
   plugins: [editionConstantFoldPlugin(), react()],
   define: {
     'import.meta.env.VITE_EDITION': JSON.stringify(rawEdition),
     'import.meta.env.VITE_ENABLE_CRYPTO': JSON.stringify(enableCrypto ? 'true' : 'false'),
+    'import.meta.env.VITE_RESEARCH_ONLY': JSON.stringify(isResearchOnly ? 'true' : 'false'),
   },
   server: {
-    port: 5173,
+    port: devPort,
     strictPort: true,
     proxy: {
       '/api': {
-        target: `http://127.0.0.1:${process.env.SRW_API_PORT || 3721}`,
+        target: `http://127.0.0.1:${apiPort}`,
         changeOrigin: false,
       },
     },
   },
   preview: {
     proxy: {},
+    ...(hasExplicitDevPort ? { port: devPort } : {}),
   },
   build: {
     outDir: 'dist',

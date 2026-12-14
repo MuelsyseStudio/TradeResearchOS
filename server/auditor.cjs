@@ -4,12 +4,19 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { loadWorkspace } = require('./knowledge-store.cjs');
 
+const auditCacheByWorkspace = new WeakMap();
+
 /**
  * 工作模式五：三库全量深度质检引擎
  * 默认只读诊断，输出问题定位、严重级别、依据与建议动作，绝不静默改库。
+ * 与 loadWorkspace() 共享版本化内存快照，相同快照对象直接命中缓存（<0.1ms）。
  */
 function runQualityAudit(workspaceInput) {
-  const ws = workspaceInput || loadWorkspace();
+  const ws = workspaceInput || loadWorkspace({ readOnly: true });
+  const cached = ws && typeof ws === 'object' ? auditCacheByWorkspace.get(ws) : null;
+  if (cached) {
+    return cached;
+  }
   const { methodology, cognition, ledger } = ws;
 
   const issues = [];
@@ -306,7 +313,15 @@ function runQualityAudit(workspaceInput) {
     versions: { methodology: mVer, cognition: cVer, ledger: lVer },
   };
 
-  return { summary, issues };
+  const result = {
+    summary,
+    issues,
+    ...(ws.workspaceEpoch ? { workspaceEpoch: ws.workspaceEpoch } : {}),
+  };
+  if (ws && typeof ws === 'object') {
+    auditCacheByWorkspace.set(ws, result);
+  }
+  return result;
 }
 
 module.exports = {

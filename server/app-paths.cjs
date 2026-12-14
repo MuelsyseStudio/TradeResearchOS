@@ -259,6 +259,12 @@ function copyDirRecursive(src, dest) {
   }
 }
 
+const STARTER_LOCAL_STATE_FILES = [
+  'sentiment-chain.local.json',
+  'trade-ledger.local.json',
+  'veto-ledger.local.json',
+];
+
 function initializeWorkspaceDir(targetDir, template = 'starter') {
   const resolved = path.resolve(targetDir);
   const currentDir = path.join(resolved, '现行三库');
@@ -266,6 +272,29 @@ function initializeWorkspaceDir(targetDir, template = 'starter') {
 
   if (template === 'starter' && fs.existsSync(path.join(STARTER_TEMPLATE_DIR, '现行三库'))) {
     copyDirRecursive(path.join(STARTER_TEMPLATE_DIR, '现行三库'), currentDir);
+    const defaultRootLower = path.resolve(getDefaultProjectRoot()).toLowerCase();
+    const resolvedLower = resolved.toLowerCase();
+    const baseStateResolved = path.resolve(BASE_STATE_DIR);
+    const shouldSeedSeparateStateDir =
+      resolvedLower === defaultRootLower &&
+      baseStateResolved.toLowerCase() !== resolvedLower &&
+      (Boolean(ENV_STATE_DIR) || Boolean(ENV_DATA_DIR) || resolvedLower === path.resolve(LOCAL_FALLBACK_DATA_DIR).toLowerCase());
+
+    for (const stateName of STARTER_LOCAL_STATE_FILES) {
+      const srcFile = path.join(STARTER_TEMPLATE_DIR, stateName);
+      if (!fs.existsSync(srcFile)) continue;
+      const destInTarget = path.join(resolved, stateName);
+      if (!fs.existsSync(destInTarget)) {
+        fs.copyFileSync(srcFile, destInTarget);
+      }
+      if (shouldSeedSeparateStateDir) {
+        ensureDir(baseStateResolved);
+        const destInState = path.join(baseStateResolved, stateName);
+        if (!fs.existsSync(destInState)) {
+          fs.copyFileSync(srcFile, destInState);
+        }
+      }
+    }
   } else {
     const files = [
       ['方法论卡片库.md', BLANK_METHODOLOGY_MD],
@@ -345,6 +374,62 @@ function workspaceStateFile(fileName) {
   }
   const hash = crypto.createHash('sha256').update(active).digest('hex').slice(0, 12);
   return stateFile(`ws-${hash}-${fileName}`);
+}
+
+/**
+ * 纯读获取当前激活项目根目录（绝不触发 initializeWorkspaceDir / mkdirSync 等磁盘写入副作用）
+ */
+function getActiveProjectRootReadOnly() {
+  const profile = loadProfile();
+  if (profile.activeProjectRoot && hasThreeLibraries(profile.activeProjectRoot)) {
+    return path.resolve(profile.activeProjectRoot);
+  }
+  if (ENV_DATA_DIR) {
+    return ENV_DATA_DIR;
+  }
+  if (hasThreeLibraries(DEFAULT_PROJECT_ROOT)) {
+    return DEFAULT_PROJECT_ROOT;
+  }
+  return LOCAL_FALLBACK_DATA_DIR;
+}
+
+/**
+ * 100% 纯读版工作空间状态文件路径解析（绝不创建目录、绝不初始化三库、绝不执行 copyFileSync 迁移）。
+ * 专供 GET 只读入口使用；旧版哈希文件存在时直接回退读取，迁移仅留给写入口。
+ */
+function workspaceStateFileReadOnly(fileName) {
+  const activeResolved = path.resolve(getActiveProjectRootReadOnly());
+  const active = activeResolved.toLowerCase();
+  const defRoot = path.resolve(getDefaultProjectRoot()).toLowerCase();
+  const baseDir = BASE_STATE_DIR;
+  if (active === defRoot) {
+    return path.join(baseDir, fileName);
+  }
+  const subWsRoot = path.resolve(baseDir, 'workspaces');
+  const relSub = path.relative(subWsRoot, activeResolved);
+  if (relSub && !relSub.startsWith('..') && !path.isAbsolute(relSub) && !/[\\/]/.test(relSub)) {
+    const portableHash = crypto.createHash('sha256').update(`sub:${relSub.toLowerCase()}`).digest('hex').slice(0, 12);
+    const portablePath = path.join(baseDir, `ws-sub-${portableHash}-${fileName}`);
+    if (fs.existsSync(portablePath)) return portablePath;
+    const legacyHash = crypto.createHash('sha256').update(active).digest('hex').slice(0, 12);
+    const legacyPath = path.join(baseDir, `ws-${legacyHash}-${fileName}`);
+    if (fs.existsSync(legacyPath)) return legacyPath;
+    return portablePath;
+  }
+  const hash = crypto.createHash('sha256').update(active).digest('hex').slice(0, 12);
+  return path.join(baseDir, `ws-${hash}-${fileName}`);
+}
+
+function resolveStateDirNoCreate() {
+  return BASE_STATE_DIR;
+}
+
+function resolveStateFileNoCreate(fileName) {
+  return path.join(BASE_STATE_DIR, fileName);
+}
+
+function resolveStateSubDirNoCreate(dirName) {
+  return path.join(BASE_STATE_DIR, dirName);
 }
 
 function stateSubDir(dirName) {
@@ -447,6 +532,7 @@ function getWorkspaceProfileInfo() {
   return {
     ok: true,
     appVersion,
+    buildInfo: require('./build-info.cjs').buildInfo,
     isPortableMode: IS_PORTABLE_MODE,
     kbMode: detectKbMode(active),
     activeProjectRoot: active,
@@ -502,9 +588,16 @@ module.exports = {
   STARTER_TEMPLATE_DIR,
   PATHS,
   getDynamicPaths,
+  getActiveProjectRootReadOnly,
+  encodePortableWorkspacePath,
   getStateDir,
+  getStateDirReadOnly: () => BASE_STATE_DIR,
+  resolveStateDirNoCreate,
+  resolveStateFileNoCreate,
+  resolveStateSubDirNoCreate,
   stateFile,
   workspaceStateFile,
+  workspaceStateFileReadOnly,
   stateSubDir,
   registerWorkspaceChangeHook,
   notifyWorkspaceChanged,

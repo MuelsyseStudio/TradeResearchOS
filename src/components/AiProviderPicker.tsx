@@ -12,6 +12,7 @@ export const AI_PROVIDER_OPTIONS: {
   group: 'cli' | 'cn' | 'intl';
 }[] = [
   { id: 'codex_cli', label: '本机 Codex CLI（ChatGPT 官方套餐）', labelEn: 'Local Codex CLI (ChatGPT Plan)', shortLabel: 'CODEX 套餐', shortLabelEn: 'CODEX CLI', group: 'cli' },
+  { id: 'agy_cli', label: '本机 Antigravity CLI（agy 官方订阅）', labelEn: 'Local Antigravity CLI (agy)', shortLabel: 'AGY CLI', shortLabelEn: 'AGY CLI', group: 'cli' },
   { id: 'gemini_cli', label: '本机 Gemini CLI（Google 官方授权）', labelEn: 'Local Gemini CLI (Google Auth)', shortLabel: 'GEMINI CLI', shortLabelEn: 'GEMINI CLI', group: 'cli' },
   { id: 'deepseek', label: 'DeepSeek API（V3 / R1）', labelEn: 'DeepSeek API (V3 / R1)', shortLabel: 'DEEPSEEK', shortLabelEn: 'DEEPSEEK', group: 'cn' },
   { id: 'qwen', label: '阿里通义千问 Qwen API', labelEn: 'Alibaba Qwen API', shortLabel: 'QWEN', shortLabelEn: 'QWEN', group: 'cn' },
@@ -25,6 +26,7 @@ export const AI_PROVIDER_OPTIONS: {
 export function isAiProviderReady(config: AiSafeConfig | null, provider: AiProvider): boolean {
   if (!config) return false;
   if (provider === 'codex_cli') return config.codex_cli.loggedIn;
+  if (provider === 'agy_cli') return Boolean(config.agy_cli?.installed);
   if (provider === 'gemini_cli') return config.gemini_cli.installed;
   if (provider === 'custom') {
     const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/i.test(config.custom.baseUrl || '');
@@ -43,6 +45,7 @@ export function getAiProviderBadgeText(config: AiSafeConfig | null, provider?: A
 export function getAiProviderModelLabel(config: AiSafeConfig | null, provider: AiProvider, lang: 'zh' | 'en' = 'zh'): string {
   if (!config) return provider;
   if (provider === 'codex_cli') return `Codex CLI (${config.codex_cli.model || (lang === 'en' ? 'plan default' : '官方套餐默认')})`;
+  if (provider === 'agy_cli') return `Antigravity CLI (${config.agy_cli?.model || (lang === 'en' ? 'default' : '官方默认')})`;
   if (provider === 'gemini_cli') return `Gemini CLI (${config.gemini_cli.model || (lang === 'en' ? 'default' : '官方默认')})`;
   const opt = AI_PROVIDER_OPTIONS.find((x) => x.id === provider);
   const model = config[provider]?.model || '';
@@ -72,6 +75,8 @@ export const AiProviderPicker: React.FC<AiProviderPickerProps> = ({
     const model =
       opt.id === 'codex_cli'
         ? config?.codex_cli.model || t('套餐默认', 'default')
+        : opt.id === 'agy_cli'
+        ? config?.agy_cli?.model || t('默认', 'default')
         : opt.id === 'gemini_cli'
         ? config?.gemini_cli.model || t('默认', 'default')
         : config?.[opt.id]?.model || '';

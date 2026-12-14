@@ -27,8 +27,8 @@ def compute_performance_metrics(
             {
                 "totalReturnPct": 0.0,
                 "annualizedReturnPct": 0.0,
-                "benchmarkReturnPct": 0.0,
-                "excessReturnPct": 0.0,
+                "benchmarkReturnPct": None,
+                "excessReturnPct": None,
                 "sharpeRatio": 0.0,
                 "sortinoRatio": 0.0,
                 "maxDrawdownPct": 0.0,
@@ -48,21 +48,36 @@ def compute_performance_metrics(
         )
 
     equities = np.array([float(x["equity"]) for x in equity_curve], dtype=np.float64)
-    benches = np.array([float(x.get("benchmarkNav") or 1.0) for x in equity_curve], dtype=np.float64)
+    benches = np.asarray([x.get("benchmarkNav") for x in equity_curve], dtype=np.float64)
     dates = [str(x["date"]) for x in equity_curve]
 
     final_eq = float(equities[-1])
     total_ret = (final_eq / initial_cash) - 1.0 if initial_cash > 0 else 0.0
-    bench_ret = (float(benches[-1]) / float(benches[0])) - 1.0 if benches[0] > 0 else 0.0
-    excess_ret = total_ret - bench_ret
+    observed = np.isfinite(benches) & (benches > 0)
+    matched = len(benches) >= 2 and observed[0] and observed[-1]
+    bench_ret = float(benches[-1] / benches[0] - 1) if matched else None
+    excess_ret = total_ret - bench_ret if bench_ret is not None else None
+    valid_points = np.flatnonzero(observed)
+    coverage = {"observed": len(valid_points), "total": len(dates), "first": None, "last": None,
+                "comparableExcessPct": None}
+    if len(valid_points):
+        first, last = valid_points[0], valid_points[-1]
+        coverage.update(first=dates[first], last=dates[last])
+        if len(valid_points) >= 2 and equities[first] > 0:
+            comparable = equities[last] / equities[first] - benches[last] / benches[first]
+            coverage["comparableExcessPct"] = round(float(comparable) * 100, 2)
 
-    n_periods = max(1, len(equities) - 1)
+    # Intraday bars share a trading date. Use session closes for annualized risk
+    # and return, retaining the full-resolution curve for drawdowns and execution.
+    daily_close = {day[:10]: equity for day, equity in zip(dates, equities)}
+    closes = np.fromiter(daily_close.values(), dtype=float)
+    n_periods = max(1, len(closes) - 1)
     years = max(n_periods / float(annual_days), 1.0 / float(annual_days))
     ann_ret = ((1.0 + total_ret) ** (1.0 / years) - 1.0) if total_ret > -0.999 else -1.0
 
     # Daily / bar returns
-    if len(equities) > 1:
-        rets = np.diff(equities) / np.where(equities[:-1] > 0, equities[:-1], 1.0)
+    if len(closes) > 1:
+        rets = np.diff(closes) / np.where(closes[:-1] > 0, closes[:-1], 1.0)
     else:
         rets = np.array([0.0], dtype=np.float64)
 
@@ -71,9 +86,9 @@ def compute_performance_metrics(
     rf_bar = risk_free_rate / float(annual_days)
     sharpe = ((mean_r - rf_bar) / std_r * math.sqrt(annual_days)) if std_r > 1e-12 else 0.0
 
-    downside = rets[rets < rf_bar] - rf_bar
-    down_std = float(np.sqrt(np.mean(downside**2))) if len(downside) > 0 else 0.0
-    sortino = ((mean_r - rf_bar) / down_std * math.sqrt(annual_days)) if down_std > 1e-12 else 0.0
+    downside = np.minimum(0.0, rets - rf_bar)
+    down_std = float(np.sqrt(np.mean(downside**2))) if len(rets) > 0 else 0.0
+    sortino = ((mean_r - rf_bar) / down_std * math.sqrt(annual_days)) if (std_r > 1e-12 and down_std > 1e-12) else 0.0
 
     # Max drawdown + dates
     running_max = np.maximum.accumulate(equities)
@@ -132,8 +147,9 @@ def compute_performance_metrics(
     metrics = {
         "totalReturnPct": round(total_ret * 100.0, 2),
         "annualizedReturnPct": round(ann_ret * 100.0, 2),
-        "benchmarkReturnPct": round(bench_ret * 100.0, 2),
-        "excessReturnPct": round(excess_ret * 100.0, 2),
+        "benchmarkReturnPct": round(bench_ret * 100.0, 2) if bench_ret is not None else None,
+        "benchmarkCoverage": coverage,
+        "excessReturnPct": round(excess_ret * 100.0, 2) if excess_ret is not None else None,
         "sharpeRatio": round(sharpe, 2),
         "sortinoRatio": round(sortino, 2),
         "maxDrawdownPct": round(max_dd * 100.0, 2),
@@ -141,6 +157,7 @@ def compute_performance_metrics(
         "maxDrawdownEnd": dates[min_dd_idx] if dates else None,
         "calmarRatio": round(calmar, 2),
         "winRatePct": round(win_rate, 2),
+        "tradePnlBasis": "round_trip_net",
         "profitLossRatio": round(pl_ratio, 2),
         "tradeCount": len(trades),
         "closedTradeCount": len(closed),

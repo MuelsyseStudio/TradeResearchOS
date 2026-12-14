@@ -10,13 +10,13 @@
 
 const fs = require('node:fs');
 const crypto = require('node:crypto');
-const { stateFile } = require('./app-paths.cjs');
+const { stateFile, workspaceStateFileReadOnly } = require('./app-paths.cjs');
 const { getEditionInfo } = require('./edition.cjs');
 const { loadWorkspace } = require('./knowledge-store.cjs');
 
 function readRawTradesSync() {
   try {
-    const p = stateFile('trade-ledger.local.json');
+    const p = workspaceStateFileReadOnly('trade-ledger.local.json');
     if (fs.existsSync(p)) {
       const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
       if (parsed && Array.isArray(parsed.trades)) return parsed.trades;

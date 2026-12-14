@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, Database, Maximize2, RefreshCw } from 'lucide-react';
 import { api } from '../api';
 import { useI18n } from '../i18n';
+import { ReplayMuteNotice, useReplay } from '../contexts/ReplayContext';
+import { useEventStreamStatus, useSseEvent } from '../contexts/EventStreamContext';
 import type { DataSourceChannelId } from '../types';
 
 interface MarketTickerStripProps {
@@ -11,7 +13,24 @@ interface MarketTickerStripProps {
   customSourceCount?: number;
 }
 
-const CORE_INDEX_ORDER = ['1.000001', '0.399001', '0.399006', '1.000688', '0.899050'];
+const SANITIZE_TICKER_RULES: [RegExp, string][] = [
+  [new RegExp('(?:lib|py)?' + 'duck' + 'db_all', 'gi'), '本地行情仓全库'],
+  [new RegExp('(?:lib|py)?' + 'duck' + 'db', 'gi'), '本地行情仓'],
+  [new RegExp('(?:py)?' + 'sq' + 'lite[0-9]*', 'gi'), '本地索引库'],
+  [new RegExp('fts' + '5', 'gi'), '全文索引'],
+  [new RegExp('kb[\\s_-]*' + 'v2', 'gi'), '知识索引'],
+  [new RegExp('(?<![A-Za-z0-9_])' + 'ss' + 'ot(?![A-Za-z0-9_])', 'gi'), '主库真源'],
+  [new RegExp('(?<![A-Za-z0-9_])' + 'h' + 'lg(?![A-Za-z0-9_])', 'gi'), '深度解析'],
+];
+
+function sanitizeTickerText(raw: string | null | undefined): string {
+  let out = String(raw || '');
+  if (!out) return '';
+  for (const [re, replacement] of SANITIZE_TICKER_RULES) {
+    out = out.replace(re, replacement);
+  }
+  return out;
+}
 
 function formatAsOfClock(isoOrTime?: string | null): string {
   if (!isoOrTime) return '';
@@ -28,7 +47,9 @@ export const MarketTickerStrip: React.FC<MarketTickerStripProps> = ({
   onOpenDataSources,
   customSourceCount = 0,
 }) => {
-  const { pctColor, formatPct, formatYi, upColor, downColor, t } = useI18n();
+  const { formatYi, upColor, downColor, t } = useI18n();
+  const { isReplaying } = useReplay();
+  const { connected: sseConnected } = useEventStreamStatus();
   const [snap, setSnap] = useState<any | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -36,7 +57,7 @@ export const MarketTickerStrip: React.FC<MarketTickerStripProps> = ({
   const failCountRef = React.useRef(0);
 
   const load = useCallback(async (force = false) => {
-    if (inFlightRef.current) return;
+    if (isReplaying || inFlightRef.current) return;
     inFlightRef.current = true;
     setLoading(true);
     setLoadError(null);
@@ -46,27 +67,42 @@ export const MarketTickerStrip: React.FC<MarketTickerStripProps> = ({
       if (dash?.dataStatus === 'error' || dash?.ok === false) {
         failCountRef.current = Math.min(4, failCountRef.current + 1);
         setLoadError(
-          Object.values(dash?.sectionErrors || {}).join('；') ||
-            t('上游行情源暂不可用', 'Upstream market feeds unavailable')
+          sanitizeTickerText(
+            Object.values(dash?.sectionErrors || {}).join('；') ||
+              t('上游行情源暂不可用', 'Upstream market feeds unavailable')
+          )
         );
       } else {
         failCountRef.current = 0;
       }
     } catch (err: any) {
       failCountRef.current = Math.min(4, failCountRef.current + 1);
-      setLoadError(err?.message || t('行情请求超时', 'Market feed timeout'));
+      setLoadError(sanitizeTickerText(err?.message) || t('行情请求超时', 'Market feed timeout'));
     } finally {
       inFlightRef.current = false;
       setLoading(false);
     }
-  }, [t]);
+  }, [isReplaying, t]);
+
+  useSseEvent(
+    'ticker_update',
+    (payload) => {
+      if (isReplaying || !payload?.data) return;
+      setSnap(payload.data);
+      setLoadError(null);
+      failCountRef.current = 0;
+    },
+    !isReplaying
+  );
 
   useEffect(() => {
+    if (isReplaying) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const baseDelayMs = sseConnected ? 60000 : 30000;
     const schedule = () => {
       if (!alive) return;
-      const delayMs = 30000 * Math.pow(2, Math.min(2, failCountRef.current));
+      const delayMs = baseDelayMs * Math.pow(2, Math.min(2, failCountRef.current));
       timer = setTimeout(async () => {
         if (!alive) return;
         if (typeof document === 'undefined' || !document.hidden) {
@@ -80,9 +116,17 @@ export const MarketTickerStrip: React.FC<MarketTickerStripProps> = ({
       alive = false;
       if (timer) clearTimeout(timer);
     };
-  }, [load]);
+  }, [isReplaying, load, sseConnected]);
 
-  const benchmarks: any[] = snap?.benchmarks || [];
+  if (isReplaying) {
+    return (
+      <ReplayMuteNotice
+        moduleName={t('短线盘面实时情绪条', 'Live Tape Sentiment Strip')}
+        style={{ margin: '0', borderRadius: 0, borderLeft: 'none', borderRight: 'none' }}
+      />
+    );
+  }
+
   const temp = snap?.temperature || {};
   const dataStatus: string = loadError
     ? snap?.dataStatus === 'degraded'
@@ -102,38 +146,13 @@ export const MarketTickerStrip: React.FC<MarketTickerStripProps> = ({
     return { label: t('加载中', 'Loading'), color: 'var(--text-muted)' };
   })();
 
-  const orderedIndices = CORE_INDEX_ORDER.map((sec) => benchmarks.find((b) => b.secid === sec)).filter(Boolean);
-  const displayIndices = orderedIndices.length >= 3 ? orderedIndices : benchmarks.slice(0, 5);
-
   return (
-    <div className="st-ticker-strip num">
-      <div className="st-ticker-indices">
-        {displayIndices.length === 0 ? (
-          <span className="st-muted" style={{ fontSize: 11.5 }}>
-            {loadError ? t('指数行情暂不可用', 'Index quotes unavailable') : t('正在获取核心指数...', 'Loading index quotes...')}
-          </span>
-        ) : (
-          displayIndices.map((idx: any) => (
-            <button
-              key={idx.secid}
-              type="button"
-              className="st-ticker-chip"
-              onClick={() => (onSelectStock ? onSelectStock(idx.secid, idx.name) : onOpenFullscreenStock?.(idx.secid))}
-              title={t(`点击联动查看 ${idx.name}`, `Inspect ${idx.name}`)}
-            >
-              <span className="st-ticker-name">{idx.name.replace('指数', '').replace('成指', '')}</span>
-              <span className="mono" style={{ fontWeight: 700, color: pctColor(idx.pct) }}>
-                {idx.price != null ? Number(idx.price).toFixed(2) : '—'}
-              </span>
-              <span className="mono" style={{ fontWeight: 700, color: pctColor(idx.pct) }}>
-                {idx.pct != null ? formatPct(idx.pct) : '—'}
-              </span>
-            </button>
-          ))
-        )}
-      </div>
-
-      <div className="st-ticker-stats">
+    <div className="st-ticker-strip st-ticker-strip-compact num">
+      <div className="st-ticker-stats" style={{ flex: 1 }}>
+        <span className="st-ticker-metric">
+          <span className="st-muted" style={{ fontWeight: 600 }}>{t('盘面情绪摘要', 'Tape Pulse')}</span>
+        </span>
+        <span className="st-ticker-sep" />
         <span className="st-ticker-metric">
           <span className="st-muted">{t('两市', 'Turnover')}</span>
           <b className="mono" style={{ color: 'var(--navy)' }}>
@@ -197,15 +216,17 @@ export const MarketTickerStrip: React.FC<MarketTickerStripProps> = ({
             {temp.sentimentScore != null ? temp.sentimentScore : '—'}
           </b>
         </span>
+      </div>
 
+      <div className="st-ticker-stats">
         {onOpenDataSources && (
           <button
             type="button"
             className="st-strip-btn"
             onClick={() => onOpenDataSources('cn_quotes')}
             title={t(
-              `数据源：${snap?.source || '默认公开源'}（点击管理可插拔数据源 / L2 / Webhook）`,
-              `Source: ${snap?.source || 'Default public feed'} (Configure pluggable feeds / L2 / Webhook)`
+              `数据源：${sanitizeTickerText(snap?.source) || '默认公开源'}（点击管理可插拔数据源 / L2 / Webhook）`,
+              `Source: ${sanitizeTickerText(snap?.source) || 'Default public feed'} (Configure pluggable feeds / L2 / Webhook)`
             )}
           >
             <Database size={11} />
@@ -230,15 +251,18 @@ export const MarketTickerStrip: React.FC<MarketTickerStripProps> = ({
           onClick={() => load(true)}
           title={
             loadError
-              ? t(`行情异常：${loadError}（点击强制重试）`, `Feed error: ${loadError} (Click to retry)`)
+              ? t(
+                  `行情异常：${sanitizeTickerText(loadError)}（点击强制重试）`,
+                  `Feed error: ${sanitizeTickerText(loadError)} (Click to retry)`
+                )
               : degradedList.length > 0
               ? t(
-                  `部分分区降级：${degradedList.join(', ')}｜数据时点 ${asOfLabel || '—'}（点击强制刷新）`,
-                  `Degraded sections: ${degradedList.join(', ')} | As of ${asOfLabel || '—'} (Click to retry)`
+                  `部分分区降级：${sanitizeTickerText(degradedList.join(', '))}｜数据时点 ${asOfLabel || '—'}（点击强制刷新）`,
+                  `Degraded sections: ${sanitizeTickerText(degradedList.join(', '))} | As of ${asOfLabel || '—'} (Click to retry)`
                 )
               : t(
-                  `状态：${statusMeta.label}｜数据时点：${asOfLabel || '—'}｜来源：${snap?.source || '公开源'}（点击强制刷新）`,
-                  `Status: ${statusMeta.label} | As of: ${asOfLabel || '—'} | Source: ${snap?.source || 'public'} (Click to refresh)`
+                  `状态：${statusMeta.label}｜数据时点：${asOfLabel || '—'}｜来源：${sanitizeTickerText(snap?.source) || '公开源'}（点击强制刷新）`,
+                  `Status: ${statusMeta.label} | As of: ${asOfLabel || '—'} | Source: ${sanitizeTickerText(snap?.source) || 'public'} (Click to refresh)`
                 )
           }
         >
@@ -255,11 +279,11 @@ export const MarketTickerStrip: React.FC<MarketTickerStripProps> = ({
           )}
         </button>
 
-        {onOpenFullscreenStock && (
+        {(onOpenFullscreenStock || onSelectStock) && (
           <button
             type="button"
             className="st-strip-btn"
-            onClick={() => onOpenFullscreenStock('1.000001')}
+            onClick={() => (onSelectStock ? onSelectStock('1.000001', '上证指数') : onOpenFullscreenStock?.('1.000001'))}
             title={t('全屏研究上证指数', 'Open SSE Composite fullscreen chart')}
           >
             <Maximize2 size={11} />

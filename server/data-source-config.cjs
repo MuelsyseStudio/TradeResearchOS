@@ -38,6 +38,20 @@ const CHANNEL_PRESETS = {
       desc: '零 Key 开箱即用：实时报价、1分钟分时、多周期 K 线、五档盘口与分笔明细。十档/L2 逐笔留槽位待接付费源。',
     },
     {
+      id: 'xueqiu_cookie',
+      label: '雪球行情源（复用工作台 Cookie · 报价/五档/分时/K线）',
+      mode: 'custom',
+      baseUrl: '',
+      quotePath: '',
+      orderbookPath: '',
+      tickPath: '',
+      intradayPath: '',
+      klinePath: '',
+      authHeaderName: '',
+      authHeaderPrefix: '',
+      desc: '个人版零重复配置：直接复用工作台雪球登录态 Cookie，承接实时报价、五档盘口、分时与多周期前复权 K 线；Cookie 过期或缺失字段自动回退东财/腾讯免费源。',
+    },
+    {
       id: 'tushare_pro',
       label: 'Tushare Pro Token',
       mode: 'custom',
@@ -86,6 +100,20 @@ const CHANNEL_PRESETS = {
       label: '免费默认（东财短线精灵/涨停池/龙虎榜）',
       mode: 'default',
       desc: '零 Key 开箱即用：盘口短线精灵、涨跌停池、连板天梯与龙虎榜。封单金额分时曲线等高阶数据留槽位。',
+    },
+    {
+      id: 'xueqiu_short_term',
+      label: '雪球短线热度源（人气热股/关注度异动 + 东财涨跌停/龙虎榜补位）',
+      mode: 'custom',
+      baseUrl: '',
+      spritePath: '',
+      auctionPath: '',
+      sealFlowPath: '',
+      lhbPath: '',
+      chipPath: '',
+      authHeaderName: '',
+      authHeaderPrefix: '',
+      desc: '个人版零重复配置：复用工作台雪球 Cookie，将人气热股与关注度异动映射为短线精灵流；涨跌停池、竞价与龙虎榜自动由东财官方源补位。',
     },
     {
       id: 'custom_http',
@@ -158,7 +186,19 @@ const CHANNEL_PRESETS = {
   ],
 };
 
+function isXueqiuChannelPreset(cid, preset) {
+  return (cid === 'cn_quotes' && preset === 'xueqiu_cookie') || (cid === 'cn_short_term' && preset === 'xueqiu_short_term');
+}
+
 function getEffectivePresets() {
+  const ed = getEditionInfo();
+  const allowXueqiu = Boolean(ed.features.allowCommunityScrapers);
+  const cnQuotes = CHANNEL_PRESETS.cn_quotes
+    .filter((p) => allowXueqiu || p.id !== 'xueqiu_cookie')
+    .map((p) => ({ ...p }));
+  const cnShortTerm = CHANNEL_PRESETS.cn_short_term
+    .filter((p) => allowXueqiu || p.id !== 'xueqiu_short_term')
+    .map((p) => ({ ...p }));
   const ext = getMarketExtension('crypto');
   const baseGlobal = CHANNEL_PRESETS.global_markets.map((p) => ({ ...p }));
   if (ext && Array.isArray(ext.DATA_SOURCE_PRESETS)) {
@@ -169,11 +209,15 @@ function getEffectivePresets() {
         : [...baseGlobal, ...ext.DATA_SOURCE_PRESETS];
     return {
       ...CHANNEL_PRESETS,
+      cn_quotes: cnQuotes,
+      cn_short_term: cnShortTerm,
       global_markets: mergedGlobal,
     };
   }
   return {
     ...CHANNEL_PRESETS,
+    cn_quotes: cnQuotes,
+    cn_short_term: cnShortTerm,
     global_markets: baseGlobal,
   };
 }
@@ -473,11 +517,7 @@ function loadStoredDataSourceConfig() {
     }
   }
   if (!stored || typeof stored !== 'object') {
-    try {
-      fs.writeFileSync(CONFIG_PATH, JSON.stringify(def, null, 2) + '\n', 'utf8');
-    } catch {
-      // ignore
-    }
+    // 严格纯读：缺失配置文件时直接返回内存默认对象，绝不在行情 GET 回退路径中隐式写盘
     return def;
   }
   const out = {
@@ -547,6 +587,17 @@ function loadRawDataSourceConfig() {
     merged.mode = merged.mode === 'custom' ? 'custom' : 'default';
     merged.fallbackOnError = merged.fallbackOnError !== false;
 
+    if ((id === 'cn_quotes' || id === 'cn_short_term') && merged.mode === 'custom' && isXueqiuChannelPreset(id, merged.preset)) {
+      const ed = getEditionInfo();
+      if (!ed.features.allowCommunityScrapers) {
+        merged.mode = 'default';
+        merged.preset = 'default_eastmoney';
+        merged.label = id === 'cn_quotes' ? '免费默认（东财 + 腾讯五档）' : '免费默认（东财短线引擎）';
+        merged.needsReconfigure = true;
+        merged.migrationNotice = '当前版本已禁用雪球社区数据源预设，已自动回退免费默认源（仅限本地个人研究版使用）。';
+      }
+    }
+
     if (id === 'global_markets') {
       const ed = getEditionInfo();
       if (!ed.features.crypto) {
@@ -586,8 +637,14 @@ function loadRawDataSourceConfig() {
 function computeCapabilities(cfg) {
   const ext = getMarketExtension('crypto');
   const gm = cfg.global_markets || {};
-  const qCustom = cfg.cn_quotes.mode === 'custom' && Boolean(cfg.cn_quotes.baseUrl || cfg.cn_quotes.apiKey || cfg.cn_quotes.wsUrl);
-  const stCustom = cfg.cn_short_term.mode === 'custom' && Boolean(cfg.cn_short_term.baseUrl);
+  const isXqQuotes = cfg.cn_quotes.mode === 'custom' && cfg.cn_quotes.preset === 'xueqiu_cookie';
+  const isXqShortTerm = cfg.cn_short_term.mode === 'custom' && cfg.cn_short_term.preset === 'xueqiu_short_term';
+  const qCustom =
+    cfg.cn_quotes.mode === 'custom' &&
+    Boolean(isXqQuotes || cfg.cn_quotes.baseUrl || cfg.cn_quotes.apiKey || cfg.cn_quotes.wsUrl);
+  const stCustom =
+    cfg.cn_short_term.mode === 'custom' &&
+    Boolean(isXqShortTerm || cfg.cn_short_term.baseUrl);
   const nfCustom = cfg.news_feeds.mode === 'custom' && Boolean(cfg.news_feeds.pollUrl || cfg.news_feeds.communityUrl);
   const gcCustom =
     gm.mode === 'custom' &&
@@ -595,29 +652,37 @@ function computeCapabilities(cfg) {
 
   return {
     customChannelCount: [qCustom, stCustom, nfCustom, gcCustom].filter(Boolean).length,
-    cnQuotesSource: qCustom ? `自定义 (${cfg.cn_quotes.preset})` : '免费默认 (东财/腾讯)',
+    cnQuotesSource: isXqQuotes
+      ? '雪球行情源 (复用 Cookie)'
+      : qCustom
+      ? `自定义 (${cfg.cn_quotes.preset})`
+      : '免费默认 (东财/腾讯)',
     orderbook5Level: {
       available: true,
       tier: qCustom ? 'custom' : 'free',
-      label: qCustom ? '自定义盘口源' : '五档盘口（腾讯免费实时）',
+      label: isXqQuotes
+        ? '五档盘口（雪球 Cookie · 失败回退腾讯）'
+        : qCustom
+        ? '自定义盘口源'
+        : '五档盘口（腾讯免费实时）',
     },
     l2Orderbook10: {
-      available: qCustom && Boolean(cfg.cn_quotes.orderbookPath),
-      tier: qCustom && Boolean(cfg.cn_quotes.orderbookPath) ? 'custom' : 'slot_required',
+      available: qCustom && !isXqQuotes && Boolean(cfg.cn_quotes.orderbookPath),
+      tier: qCustom && !isXqQuotes && Boolean(cfg.cn_quotes.orderbookPath) ? 'custom' : 'slot_required',
       channel: 'cn_quotes',
-      label: qCustom && Boolean(cfg.cn_quotes.orderbookPath) ? 'L2 十档盘口已接入' : '十档盘口 · 待接入付费源',
+      label: qCustom && !isXqQuotes && Boolean(cfg.cn_quotes.orderbookPath) ? 'L2 十档盘口已接入' : '十档盘口 · 待接入付费源',
     },
     l2TickByTick: {
-      available: qCustom && Boolean(cfg.cn_quotes.tickPath),
-      tier: qCustom && Boolean(cfg.cn_quotes.tickPath) ? 'custom' : 'slot_required',
+      available: qCustom && !isXqQuotes && Boolean(cfg.cn_quotes.tickPath),
+      tier: qCustom && !isXqQuotes && Boolean(cfg.cn_quotes.tickPath) ? 'custom' : 'slot_required',
       channel: 'cn_quotes',
-      label: qCustom && Boolean(cfg.cn_quotes.tickPath) ? 'L2 逐笔大单已接入' : '逐笔大单检测 · 待接入付费源',
+      label: qCustom && !isXqQuotes && Boolean(cfg.cn_quotes.tickPath) ? 'L2 逐笔大单已接入' : '逐笔大单检测 · 待接入付费源',
     },
     sealFlowIntraday: {
-      available: stCustom && Boolean(cfg.cn_short_term.sealFlowPath),
-      tier: stCustom && Boolean(cfg.cn_short_term.sealFlowPath) ? 'custom' : 'slot_required',
+      available: stCustom && !isXqShortTerm && Boolean(cfg.cn_short_term.sealFlowPath),
+      tier: stCustom && !isXqShortTerm && Boolean(cfg.cn_short_term.sealFlowPath) ? 'custom' : 'slot_required',
       channel: 'cn_short_term',
-      label: stCustom && Boolean(cfg.cn_short_term.sealFlowPath) ? '封单金额分时已接入' : '封单金额分时曲线 · 待接入付费源',
+      label: stCustom && !isXqShortTerm && Boolean(cfg.cn_short_term.sealFlowPath) ? '封单金额分时已接入' : '封单金额分时曲线 · 待接入付费源',
     },
     communityDeepPost: {
       available: (nfCustom && Boolean(cfg.news_feeds.communityUrl)) || Boolean(cfg.news_feeds.webhookEnabled),
@@ -725,8 +790,18 @@ function readPersistedWebhookTokenRaw() {
 }
 
 function getWebhookTokenRaw() {
-  const cfg = loadRawDataSourceConfig();
-  return cfg.news_feeds.webhookToken;
+  const existing = readPersistedWebhookTokenRaw();
+  if (existing) return existing;
+  // 仅在显式 POST 获取/初始化 Webhook Token 入口落盘持久化；若旧密文因换密钥无法解密则重新生成明文并原子落盘，确保鉴权可用
+  const stored = loadStoredDataSourceConfig();
+  const tok = generateWebhookToken();
+  stored.news_feeds = { ...(stored.news_feeds || {}), webhookToken: encryptSecret(tok) };
+  try {
+    atomicWriteFileSync(CONFIG_PATH, JSON.stringify(stored, null, 2) + '\n', 'utf8', { mode: 0o600 });
+  } catch {
+    // ignore
+  }
+  return tok;
 }
 
 function normalizeAuthHeaderPrefix(rawPrefix) {
@@ -745,8 +820,19 @@ function normalizeChannelPatch(cid, cur, p = {}) {
 
   if (p.mode === 'default' || p.mode === 'custom') next.mode = p.mode;
   if (typeof p.preset === 'string' && p.preset.trim()) next.preset = p.preset.trim();
-  if (typeof p.label === 'string') next.label = p.label.trim();
+  if (typeof p.label === 'string') {
+    next.label = p.label.trim();
+  } else if (typeof p.preset === 'string' && p.preset.trim() && p.preset.trim() !== cur.preset) {
+    const matchedPreset = (CHANNEL_PRESETS[cid] || []).find((x) => x.id === next.preset);
+    if (matchedPreset?.label) next.label = matchedPreset.label;
+  }
   if (typeof p.fallbackOnError === 'boolean') next.fallbackOnError = p.fallbackOnError;
+
+  // 雪球预设复用工作台登录态 Cookie，无需自定义 baseUrl/apiKey；若仅切换 preset 自动归一化模式与默认空路径
+  if (isXueqiuChannelPreset(cid, next.preset)) {
+    if (p.mode === undefined) next.mode = 'custom';
+    if (p.baseUrl === undefined) next.baseUrl = '';
+  }
 
   const strFields = [
     'baseUrl',
@@ -861,6 +947,13 @@ function saveDataSourceConfig(patch = {}, port = 3721) {
         ? persisted.global_markets || { ...def.global_markets, ...(persisted.global_crypto || {}) }
         : persisted[cid] || def[cid];
     const nextChan = normalizeChannelPatch(cid, baseChan, p);
+    if ((cid === 'cn_quotes' || cid === 'cn_short_term') && nextChan.mode === 'custom' && isXueqiuChannelPreset(cid, nextChan.preset)) {
+      if (!ed.features.allowCommunityScrapers) {
+        throw new Error('当前商业版/开源版已禁用雪球社区数据源预设（仅限本地个人研究版使用）');
+      }
+      delete nextChan.needsReconfigure;
+      delete nextChan.migrationNotice;
+    }
     if (cid === 'global_markets' && !ed.features.crypto) {
       const compat = validateGlobalMarketsForEdition(nextChan, { fromLegacyKey: false, requireConfirmedInCn: false });
       if (!compat.compatible) {
@@ -926,6 +1019,7 @@ module.exports = {
   CONFIG_PATH,
   CHANNEL_IDS,
   CHANNEL_PRESETS,
+  isXueqiuChannelPreset,
   normalizeChannelId,
   getEffectivePresets,
   normalizeAuthHeaderPrefix,

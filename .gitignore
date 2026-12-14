@@ -1,9 +1,6 @@
-# Dependencies & build outputs
 node_modules/
 dist/
 release/
-
-# Local user data, runtime state, caches & backups
 data/
 workspaces/
 backups/
@@ -21,8 +18,6 @@ quant_data/
 .index/
 .env
 .env.local
-
-# Python virtualenv & caches
 quant_engine/.venv/
 .venv/
 **/__pycache__/
@@ -30,14 +25,8 @@ quant_engine/.venv/
 *.pyc
 *.pyo
 *.egg-info/
-
-# Binaries & logs
 *.exe
 *.zip
 *.log
-
-# OS & editors
 .DS_Store
 Thumbs.db
-.vscode/
-.idea/

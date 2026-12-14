@@ -4,6 +4,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { PATHS } = require('./app-paths.cjs');
+const { EVIDENCE_ID_RE } = require('./evidence-snapshot-store.cjs');
+const { normalizeLegacyCheck, parseAnchorTable } = require('./daily-review-anchors.cjs');
+const { persistedRules } = require('./daily-review-window-service.cjs');
+const { equitySession } = require('./equity-session-calendar.cjs');
 
 function sha256(text) {
   return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
@@ -85,9 +89,9 @@ function expandIdSegment(seg, targetSet) {
 /**
  * 解析文件头部的版本、同步日期、修订摘要等元数据
  */
-function parseHeaderMeta(lines) {
+function parseHeaderMeta(lines, maxLines = 45) {
   const metaLines = [];
-  for (let i = 0; i < Math.min(lines.length, 45); i++) {
+  for (let i = 0; i < Math.min(lines.length, maxLines); i++) {
     const line = lines[i];
     if (/^## 完整目录/.test(line) || /^## 研究观点归档/.test(line)) break;
     if (line.startsWith('> ') || line.startsWith('<!--')) metaLines.push(line);
@@ -95,7 +99,7 @@ function parseHeaderMeta(lines) {
   const joined = metaLines.join('\n');
   const versionMatch = joined.match(/>\s*版本[：:]\s*(v\d+(?:\.\d+)*)/);
   const syncMatch = joined.match(/同步日期[：:]\s*(\d{4}-\d{2}-\d{2})/);
-  const latestReviewMatch = joined.match(/日度复盘(?:仍)?截至\s*(\d{4}-\d{2}-\d{2})|最新日度正文(?:仍为|对应)\s*(\d{4}-\d{2}-\d{2})/);
+  const latestReviewMatch = joined.match(/日度复盘(?:仍)?截至[：:]?\s*(\d{4}-\d{2}-\d{2})|最新日度正文(?:仍?为|对应)[：:]?\s*(\d{4}-\d{2}-\d{2})/);
   const companionLine = metaLines.find((l) => /^>\s*(?:配套现行文件|关联文件)[：:]/.test(l)) || '';
   const revisionSummaries = metaLines
     .filter((l) => /^>\s*v\d+(?:\.\d+)*\+?\s*(?:修订摘要|质检修复|版本基线)/.test(l) || /^>\s*\d{4}-\d{2}-\d{2}\s*增订摘要/.test(l))
@@ -264,7 +268,11 @@ function parseMethodology(rawText) {
         else if (key === '来源') fields.source = val;
         else if (/^复盘(?:记录|日志)/.test(key)) {
           const dm = key.match(/(\d{4}-\d{2}-\d{2})/) || val.match(/(\d{4}-\d{2}-\d{2})/);
-          reviewLogs.push({ label: key, date: dm ? dm[1] : '', content: val, line: block.lineIdx + k + 1 });
+          const trace = val.match(/ <!-- evidence-chain: (\S+) delta: (-?[\d.]+) -->$/);
+          let chain = null;
+          try { if (trace) chain = decodeURIComponent(trace[1]); } catch { /* ignore malformed historical trace */ }
+          reviewLogs.push({ label: key, date: dm ? dm[1] : '', content: trace ? val.slice(0, trace.index) : val,
+            line: block.lineIdx + k + 1, ...(chain ? { evidence_chain_id: chain, legacy_delta: Number(trace[2]) } : {}) });
         } else if (/增订|修订|补充/.test(key)) {
           amendments.push({ label: key, content: val, line: block.lineIdx + k + 1 });
         } else {
@@ -274,12 +282,12 @@ function parseMethodology(rawText) {
 
       const scoreMatch = fields.credibilityRaw.match(/(\d+(?:\.\d+)?)/);
       const credibilityScore = scoreMatch ? parseFloat(scoreMatch[1]) : null;
-      const isRevoked = /已撤销|已并入卡片|撤销.*保留不复用|【撤销】/.test(block.heading);
+      const isRevoked = /已撤销|已并入卡片|撤销.*保留不复用|【(?:撤销|墓碑|tombstone)】/i.test(block.heading);
       const combinedStatus = `${block.heading} ${fields.credibilityRaw} ${reviewLogs.slice(-2).map((r) => r.content).join(' ')}`;
       const isArchived = /封存/.test(combinedStatus);
       const isHighPaused = /高位暂停|暂停上调/.test(combinedStatus);
       const isPendingVerify = /【(?:部分)?待核/.test(`${block.heading} ${fields.credibilityRaw} ${fields.source}`);
-      const isPendingRetire = (credibilityScore !== null && credibilityScore < 0.3) || /【待淘汰】/.test(combinedStatus);
+      const isPendingRetire = !isArchived && ((credibilityScore !== null && credibilityScore < 0.3) || /【待淘汰】/.test(combinedStatus));
 
       const refs = extractReferences(rawMarkdown);
       // 剔除自身引用
@@ -413,7 +421,7 @@ function parseMethodology(rawText) {
 /**
  * 解析《行业前沿认知库.md》
  */
-function parseCognition(rawText) {
+function parseCognition(rawText, paths = PATHS) {
   const lines = splitLines(rawText);
   const meta = parseHeaderMeta(lines);
 
@@ -425,12 +433,14 @@ function parseCognition(rawText) {
     for (let i = archStart + 1; i < tocStart; i++) {
       const m = lines[i].match(/^- (\d{4}-\d{2}-\d{2})\s*·\s*\[(.+?)\]\(<?([^)>]+)>?\)\s*·?\s*(.*)$/);
       if (m) {
-        const resolved = path.resolve(PATHS.currentDir, m[3]);
+        const resolved = paths && typeof paths.currentDir === 'string' && paths.currentDir
+          ? path.resolve(paths.currentDir, m[3])
+          : null;
         researchArchives.push({
           date: m[1],
           title: m[2],
           relativePath: m[3],
-          exists: fs.existsSync(resolved),
+          exists: Boolean(resolved && fs.existsSync(resolved)),
           summary: m[4].trim(),
         });
       }
@@ -548,6 +558,8 @@ function parseCognition(rawText) {
       else if (key === '置信度') fields.confidence = val;
       else if (/失效|更新条件|证伪条件/.test(key)) fields.invalidationConditions = val;
       else if (key === '更新日志') fields.updateLog = val;
+      else if (key === 'valid_until' || key === '有效期至') fields.validUntil = val;
+      else if (key === 'next_check_date' || key === '下次复核日') fields.nextCheckDate = val;
       else if (/^关联/.test(key)) fields.relatedRaw = fields.relatedRaw ? `${fields.relatedRaw}；${key}：${val}` : `${key}：${val}`;
       else if (/增订|更新|补充|校准|复核/.test(key)) {
         amendments.push({ label: key, content: val, line: block.lineIdx + k + 1 });
@@ -557,11 +569,9 @@ function parseCognition(rawText) {
     }
 
     // 提炼主证据等级 A / B / C
-    const evidenceGrades = [];
-    if (/(?:^|[^A-Za-z])A[+\-]?(?:$|[^A-Za-z])/.test(fields.evidenceLevelRaw)) evidenceGrades.push('A');
-    if (/(?:^|[^A-Za-z])B[+\-]?(?:$|[^A-Za-z])/.test(fields.evidenceLevelRaw)) evidenceGrades.push('B');
-    if (/(?:^|[^A-Za-z])C[+\-]?(?:$|[^A-Za-z])/.test(fields.evidenceLevelRaw)) evidenceGrades.push('C');
-    const primaryGrade = evidenceGrades[0] || 'U';
+    const { explicitGrade, extractEvidenceGrades } = require('./kb/kb-candidate.cjs');
+    const evidenceGrades = extractEvidenceGrades(fields.evidenceLevelRaw);
+    const primaryGrade = explicitGrade(fields.evidenceLevelRaw) || evidenceGrades[0] || 'U';
 
     const refs = extractReferences(rawMarkdown);
     refs.cognitionIds = refs.cognitionIds.filter((x) => x !== id);
@@ -636,20 +646,22 @@ function parseCognition(rawText) {
  */
 function parseLedger(rawText) {
   const lines = splitLines(rawText);
-  const meta = parseHeaderMeta(lines);
+  const firstH2 = lines.findIndex((line) => /^## /.test(line));
+  const headerLength = firstH2 === -1 ? Math.min(lines.length, 45) : firstH2;
+  const meta = parseHeaderMeta(lines, headerLength);
 
   // 解析头部复盘框架增订 ①-⑥
   const frameworkAmendments = [];
-  for (let i = 0; i < Math.min(lines.length, 30); i++) {
+  for (let i = 0; i < headerLength; i++) {
     const m = lines[i].match(/^>\s*([①②③④⑤⑥⑦⑧])(.+)$/);
     if (m) frameworkAmendments.push({ index: m[1], text: m[2].trim() });
   }
 
-  const firstEntryIdx = lines.findIndex((l) => /^## 研判记录 #001/.test(l));
-  const startScan = firstEntryIdx >= 0 ? firstEntryIdx : 0;
-
+  const tocStart = lines.findIndex((line) => /^## 完整目录/.test(line));
   const tocEntries = [];
-  for (let i = 0; i < startScan; i++) {
+  let tocEnd = tocStart;
+  for (let i = tocStart + 1; tocStart >= 0 && i < lines.length && !/^#{1,2} /.test(lines[i]); i++) {
+    tocEnd = i;
     const tm = lines[i].match(/^\|\s*H(\d)\s*\|\s*\[(.+?)\]\(#([a-zA-Z0-9_-]+)\)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|$/);
     if (tm) {
       tocEntries.push({
@@ -663,9 +675,13 @@ function parseLedger(rawText) {
     }
   }
 
+  const firstEntryIdx = lines.findIndex((l) => /^## (?:研判记录\s*#?\d+|复盘记录\s*\d{4}-\d{2}-\d{2}|复盘回填)/.test(l));
+  const startScan = firstEntryIdx >= 0 ? firstEntryIdx : tocStart >= 0 ? tocEnd + 1 : 0;
+
   const h2Blocks = [];
   for (let i = startScan; i < lines.length; i++) {
     if (/^## /.test(lines[i])) {
+      if (/^##\s*(?:完整目录|目录)\s*$/.test(lines[i].trim())) continue;
       let anchorLine = '';
       if (i >= 1 && /^<a id="([^"]+)"><\/a>$/.test(lines[i - 1].trim())) {
         anchorLine = lines[i - 1].trim().match(/^<a id="([^"]+)"><\/a>$/)[1];
@@ -752,15 +768,22 @@ function parseLedger(rawText) {
       const pendingOptNote = optMatch ? optMatch[1].trim() : '';
 
       // 提取第六节锚核对表格
-      const anchorChecks = [];
-      const tableRe = /^\|\s*([①②③④⑤⑥⑦⑧⑨⑩][^|]*)\|\s*([^|]*)\|\s*([^|]*)\|\s*([^|]*)\|$/gm;
-      for (const tm of rawMarkdown.matchAll(tableRe)) {
-        anchorChecks.push({
-          anchor: tm[1].trim(),
-          preset: tm[2].trim(),
-          evidence: tm[3].trim(),
-          verdict: tm[4].replace(/\*\*/g, '').trim(),
-        });
+      const anchorSection = formattedSubsections.find((s) => /跟踪锚.*(?:回填|核对)/.test(s.title));
+      const anchorChecks = parseAnchorTable(anchorSection?.content || rawMarkdown, Boolean(anchorSection));
+      const rulesSection = formattedSubsections.find(s => s.title === '十一、事前量化观察窗口');
+      const windowRules = persistedRules(rulesSection?.content);
+      const target = rawMarkdown.match(/^- \*\*(?:(\d{2})-(\d{2})|次日)跟踪锚\*\*[：:]/m);
+      let nextAnchorDate = '';
+      if (target?.[1]) {
+        const year = Number(date.slice(0, 4)) + Number(target[1] < date.slice(5, 7));
+        nextAnchorDate = year + '-' + target[1] + '-' + target[2];
+      } else if (target) {
+        for (let days = 1; days <= 20; days++) {
+          const candidate = new Date(Date.parse(date) + days * 86400000).toISOString().slice(0, 10);
+          const session = equitySession(candidate, 'CN');
+          if (session === null) break;
+          if (session) { nextAnchorDate = candidate; break; }
+        }
       }
 
       // 提取第七节卡片可信度记录
@@ -791,6 +814,8 @@ function parseLedger(rawText) {
         score,
         marketState,
         nextAnchors,
+        nextAnchorDate,
+        windowRules,
         gaps,
         pendingOptNote,
         anchorChecks,
@@ -808,6 +833,9 @@ function parseLedger(rawText) {
     const judgeMatch = title.match(/^研判记录 (#\d+[a-zA-Z]*)(.*)$/);
     if (judgeMatch) {
       const recordKey = judgeMatch[1];
+      // Only the dedicated header can link chart evidence. Free-form research text may mention other snapshots.
+      const firstField = blockLines.slice(1).find(line => line.trim());
+      const chartId = firstField?.match(/^- 看图证据快照[：:]\s*(\S+)\s*$/)?.[1];
       const suffix = judgeMatch[2].trim();
       const targetMatch = rawMarkdown.match(/^- (?:标的|观察标的|核心标的)[：:]\s*([^\n]+)/m);
       const dateMatch = rawMarkdown.match(/^- 研判日期[：:]\s*(\d{4}-\d{2}-\d{2})/m) || title.match(/(\d{4}-\d{2}-\d{2})/);
@@ -835,6 +863,7 @@ function parseLedger(rawText) {
         id: `judge-${recordKey.replace('#', '')}-${block.lineIdx}`,
         type: 'judgment',
         recordKey,
+        evidenceSnapshotId: chartId && EVIDENCE_ID_RE.test(chartId) ? chartId : null,
         title,
         suffix,
         target: targetMatch ? targetMatch[1].trim() : title,
@@ -854,14 +883,17 @@ function parseLedger(rawText) {
     }
 
     // 3. 编号复盘回填
-    const backfillMatch = title.match(/^复盘(?:记录|回填) (#\d+[a-zA-Z]*)(.*)$/);
+    const backfillMatch = title.match(/^复盘(?:记录|回填) (#S01-F|#\d+[a-zA-Z]*)(.*)$/);
     if (backfillMatch) {
       const recordKey = backfillMatch[1];
       const dateMatch = title.match(/(\d{4}-\d{2}-\d{2})/) || rawMarkdown.match(/复盘日[期]?\s*(\d{4}-\d{2}-\d{2})/);
       const isPostHoc = /事后复盘，无事前/.test(title);
       const isLegacyRef = /旧库/.test(rawMarkdown) && ['#001', '#002', '#003a'].includes(recordKey);
       const refs = extractReferences(rawMarkdown, { skipLegacyMethod: isLegacyRef });
+      const metadata = rawMarkdown.match(/^<!-- anchor-id: (\S+) verdict: (verified_pass|verified_fail|partial|inconclusive) -->$/m);
       backfills.push({
+        targetAnchorId: metadata?.[1] || null,
+        verdict: metadata?.[2] || null,
         id: `backfill-${recordKey.replace('#', '')}-${block.lineIdx}`,
         type: 'backfill',
         recordKey,
@@ -962,6 +994,10 @@ function parseLedger(rawText) {
 
   // 最新日度复盘
   const sortedDaily = [...dailyReviews].sort((a, b) => b.date.localeCompare(a.date));
+  for (const [i, review] of sortedDaily.entries()) {
+    review.anchorChecks = review.anchorChecks.map(row => row.windowEvidence ? row :
+      normalizeLegacyCheck(row, review.date, sortedDaily[i + 1]?.nextAnchorDate));
+  }
   const latestDaily = sortedDaily[0] || null;
 
   const targetGroups = [];
@@ -1301,13 +1337,14 @@ function buildBacklinks(methodology, cognition, ledger) {
 /**
  * 扫描日度复盘工作台中的证据 JSON 文件
  */
-function listEvidenceFiles() {
-  if (!fs.existsSync(PATHS.reviewWorkbenchDir)) return [];
+function listEvidenceFiles(paths = PATHS) {
+  const dir = paths && typeof paths.reviewWorkbenchDir === 'string' ? paths.reviewWorkbenchDir.trim() : '';
+  if (!dir || !fs.existsSync(dir)) return [];
   return fs
-    .readdirSync(PATHS.reviewWorkbenchDir)
+    .readdirSync(dir)
     .filter((f) => f.endsWith('.json'))
     .map((name) => {
-      const fullPath = path.join(PATHS.reviewWorkbenchDir, name);
+      const fullPath = path.join(dir, name);
       let summary = {};
       try {
         const parsed = JSON.parse(fs.readFileSync(fullPath, 'utf8').replace(/^\uFEFF/, ''));
@@ -1326,16 +1363,16 @@ function listEvidenceFiles() {
 /**
  * 加载并解析完整三库工作区状态
  */
-function loadWorkspace() {
-  const mRaw = fs.readFileSync(PATHS.methodology, 'utf8');
-  const cRaw = fs.readFileSync(PATHS.cognition, 'utf8');
-  const lRaw = fs.readFileSync(PATHS.ledger, 'utf8');
+function loadWorkspace(paths = PATHS) {
+  const mRaw = fs.readFileSync(paths.methodology, 'utf8');
+  const cRaw = fs.readFileSync(paths.cognition, 'utf8');
+  const lRaw = fs.readFileSync(paths.ledger, 'utf8');
 
   const methodology = parseMethodology(mRaw);
-  const cognition = parseCognition(cRaw);
+  const cognition = parseCognition(cRaw, paths);
   const ledger = parseLedger(lRaw);
   const backlinks = buildBacklinks(methodology, cognition, ledger);
-  const evidenceFiles = listEvidenceFiles();
+  const evidenceFiles = listEvidenceFiles(paths);
 
   // 提取高频复盘核心卡矩阵
   const highFreqCards = methodology.cards
@@ -1358,10 +1395,10 @@ function loadWorkspace() {
   return {
     loadedAt: new Date().toISOString(),
     paths: {
-      projectRoot: PATHS.projectRoot,
-      methodology: PATHS.methodology,
-      cognition: PATHS.cognition,
-      ledger: PATHS.ledger,
+      projectRoot: paths.projectRoot,
+      methodology: paths.methodology,
+      cognition: paths.cognition,
+      ledger: paths.ledger,
     },
     methodology,
     cognition,
@@ -1380,5 +1417,6 @@ module.exports = {
   parseMethodology,
   parseCognition,
   parseLedger,
+  listEvidenceFiles,
   loadWorkspace,
 };

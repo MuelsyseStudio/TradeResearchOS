@@ -27,8 +27,10 @@ export interface IndicatorParamsMap {
 export interface ChartTemplateConfig {
   id: string;
   name: string;
+  shortLabel?: string;
   builtin?: boolean;
   mainIndicator: MainIndicatorKey;
+  mainIndicators?: MainIndicatorKey[];
   subIndicators: SubIndicatorKey[];
   params: Partial<IndicatorParamsMap>;
   showSR: boolean;
@@ -36,6 +38,84 @@ export interface ChartTemplateConfig {
   showDemark: boolean;
   showRegression: boolean;
   showTradeMarkers: boolean;
+  subsystemTag?: string;
+  methodologyCards?: string[];
+  starterMethodologyCards?: string[];
+  starterDescription?: string;
+  recommendedTimeframes?: string[];
+  description?: string;
+}
+
+export const KLINE_PREFS_UPDATED_EVENT = 'srw:kline-prefs-updated';
+export const METHODOLOGY_CARDS_UPDATED_EVENT = 'srw:methodology-cards-updated';
+
+const METHODOLOGY_CARDS_GLOBAL_KEY = '__srwAvailableMethodologyCardIds';
+
+export function normalizeMethodologyCardId(id: string | null | undefined): string {
+  return String(id || '').trim().replace(/^M:/i, '');
+}
+
+export function setAvailableMethodologyCardIds(ids: string[] | null | undefined): void {
+  const g = globalThis as Record<string, any>;
+  if (!ids) {
+    g[METHODOLOGY_CARDS_GLOBAL_KEY] = null;
+  } else {
+    g[METHODOLOGY_CARDS_GLOBAL_KEY] = new Set(
+      ids.map((id) => normalizeMethodologyCardId(id)).filter(Boolean)
+    );
+  }
+  if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(METHODOLOGY_CARDS_UPDATED_EVENT));
+  }
+}
+
+export function getAvailableMethodologyCardIds(): Set<string> | null {
+  return ((globalThis as Record<string, any>)[METHODOLOGY_CARDS_GLOBAL_KEY] as Set<string> | null) ?? null;
+}
+
+export function resolveTemplateVisibleCards(
+  tpl: Pick<ChartTemplateConfig, 'methodologyCards' | 'starterMethodologyCards'> | null | undefined,
+  availableCardIds?: Set<string> | null
+): string[] {
+  if (!tpl || !availableCardIds || availableCardIds.size === 0) return [];
+  const hasCard = (cid: string) => {
+    const norm = normalizeMethodologyCardId(cid);
+    return Boolean(norm && (availableCardIds.has(norm) || availableCardIds.has(`M:${norm}`)));
+  };
+  const primary = (tpl.methodologyCards || []).filter(hasCard);
+  if (primary.length > 0) return primary;
+  return (tpl.starterMethodologyCards || []).filter(hasCard);
+}
+
+export function resolveTemplateDescription(
+  tpl: Pick<ChartTemplateConfig, 'methodologyCards' | 'starterMethodologyCards' | 'description' | 'starterDescription'> | null | undefined,
+  availableCardIds?: Set<string> | null
+): string {
+  if (!tpl) return '';
+  const visible = resolveTemplateVisibleCards(tpl, availableCardIds);
+  if (visible.length > 0 && availableCardIds) {
+    const primaryMatched = (tpl.methodologyCards || []).some((cid) => visible.includes(cid));
+    if (primaryMatched && tpl.description) return tpl.description;
+    if (!primaryMatched && tpl.starterDescription) return tpl.starterDescription;
+  }
+  const base = String(tpl.description || '');
+  return base.replace(/（关联[^）]*）\s*$/, '').trim();
+}
+
+export function resolveTemplateMainIndicators(
+  tpl: Pick<ChartTemplateConfig, 'mainIndicator' | 'mainIndicators'> | null | undefined
+): MainIndicatorKey[] {
+  if (!tpl) return ['MA'];
+  if (Array.isArray(tpl.mainIndicators)) {
+    const valid = tpl.mainIndicators.filter(
+      (k): k is MainIndicatorKey => k === 'MA' || k === 'EMA' || k === 'BOLL'
+    );
+    return Array.from(new Set(valid));
+  }
+  if (tpl.mainIndicator && tpl.mainIndicator !== 'NONE') {
+    return [tpl.mainIndicator];
+  }
+  return [];
 }
 
 export const DEFAULT_INDICATOR_PARAMS: IndicatorParamsMap = {
@@ -52,43 +132,129 @@ export const DEFAULT_INDICATOR_PARAMS: IndicatorParamsMap = {
 
 export const BUILTIN_CHART_TEMPLATES: ChartTemplateConfig[] = [
   {
-    id: 'short_term_board',
-    name: 'A股短线打板模板',
+    id: 's1_fundamental_valuation',
+    name: 'S1 基本面/估值通道',
+    shortLabel: 'S1 估值通道',
     builtin: true,
+    subsystemTag: 'S1',
+    methodologyCards: ['M:042', 'M:252'],
+    starterMethodologyCards: ['M:009'],
+    recommendedTimeframes: ['week', 'day'],
+    description: '周/日K · 回归通道 + 长期均线 + 成交量（关联 M:042 / M:252）',
+    starterDescription: '周/日K · 回归通道 + 长期均线 + 成交量（关联 M:009）',
     mainIndicator: 'MA',
-    subIndicators: ['VOL', 'MACD'],
-    params: { MA: [5, 10, 20], VOL: [5, 10], MACD: [12, 26, 9] },
+    mainIndicators: ['MA'],
+    subIndicators: ['VOL'],
+    params: { MA: [20, 60, 120, 250], VOL: [5, 10] },
     showSR: true,
     showVictor: false,
     showDemark: false,
-    showRegression: false,
-    showTradeMarkers: true,
-  },
-  {
-    id: 'swing_trend',
-    name: '波段趋势模板(6流派)',
-    builtin: true,
-    mainIndicator: 'MA',
-    subIndicators: ['VOL', 'MACD', 'RSI'],
-    params: { MA: [5, 20, 60], VOL: [5, 10], MACD: [12, 26, 9], RSI: [6, 12, 24] },
-    showSR: true,
-    showVictor: true,
-    showDemark: true,
     showRegression: true,
     showTradeMarkers: true,
   },
   {
-    id: 'naked_price',
-    name: '裸K纯净模板',
+    id: 's2_macro_allocation',
+    name: 'S2 宏观/大类配置',
+    shortLabel: 'S2 宏观配置',
     builtin: true,
+    subsystemTag: 'S2',
+    methodologyCards: ['M:274', 'M:276'],
+    starterMethodologyCards: ['M:008'],
+    recommendedTimeframes: ['week', 'month'],
+    description: '周/月K · 强弱趋势通道 + EMA + RSI（关联 M:274 / M:276）',
+    starterDescription: '周/月K · 强弱趋势通道 + EMA + RSI（关联 M:008）',
+    mainIndicator: 'EMA',
+    mainIndicators: ['EMA'],
+    subIndicators: ['RSI'],
+    params: { EMA: [20, 60, 120], RSI: [6, 12, 24] },
+    showSR: false,
+    showVictor: false,
+    showDemark: false,
+    showRegression: true,
+    showTradeMarkers: true,
+  },
+  {
+    id: 's3_price_action_smc',
+    name: 'S3 价格行为与 SMC',
+    shortLabel: 'S3 价格行为',
+    builtin: true,
+    subsystemTag: 'S3',
+    methodologyCards: ['M:260', 'M:295'],
+    starterMethodologyCards: ['M:001', 'M:003', 'M:005'],
+    recommendedTimeframes: ['day', '60m', '15m'],
+    description: '日/60m/15m · 裸K结构/关键支撑阻力位 + 趋势线 + 筹码峰 + VOL（关联 M:260 / M:295）',
+    starterDescription: '日/60m/15m · 裸K结构/关键支撑阻力位 + 趋势线 + 筹码峰 + VOL（关联 M:001 / M:003 / M:005）',
     mainIndicator: 'NONE',
+    mainIndicators: [],
     subIndicators: ['VOL'],
     params: { VOL: [5, 10] },
-    showSR: false,
+    showSR: true,
+    showVictor: true,
+    showDemark: true,
+    showRegression: false,
+    showTradeMarkers: true,
+  },
+  {
+    id: 's4_hotmoney_volume',
+    name: 'S4 游资情绪与量价',
+    shortLabel: 'S4 游资量价',
+    builtin: true,
+    subsystemTag: 'S4',
+    methodologyCards: ['M:290', 'M:291', 'M:292', 'M:293', 'M:294'],
+    starterMethodologyCards: ['M:006', 'M:007', 'M:012'],
+    recommendedTimeframes: ['day', '15m'],
+    description: '日/15m · 短线均线 + 换手率 + VOL + MACD（关联 M:290–M:294）',
+    starterDescription: '日/15m · 短线均线 + 换手率 + VOL + MACD（关联 M:006 / M:007 / M:012）',
+    mainIndicator: 'MA',
+    mainIndicators: ['MA'],
+    subIndicators: ['TURNOVER', 'VOL', 'MACD'],
+    params: { MA: [5, 10, 20], TURNOVER: [5, 10], VOL: [5, 10], MACD: [12, 26, 9] },
+    showSR: true,
     showVictor: false,
     showDemark: false,
     showRegression: false,
     showTradeMarkers: true,
+  },
+  {
+    id: 's5_volatility_inflection',
+    name: 'S5 波动率与拐点',
+    shortLabel: 'S5 波动拐点',
+    builtin: true,
+    subsystemTag: 'S5',
+    methodologyCards: ['M:286', 'M:289'],
+    starterMethodologyCards: ['M:002', 'M:004'],
+    recommendedTimeframes: ['day'],
+    description: '日K · 布林带 BOLL + MA 均线同显 + KDJ/RSI 拐点（关联 M:286 / M:289）',
+    starterDescription: '日K · 布林带 BOLL + MA 均线同显 + KDJ/RSI 拐点（关联 M:002 / M:004）',
+    mainIndicator: 'BOLL',
+    mainIndicators: ['BOLL', 'MA'],
+    subIndicators: ['KDJ', 'RSI'],
+    params: { BOLL: [20, 2], MA: [5, 20, 60], KDJ: [9, 3, 3], RSI: [6, 12, 24] },
+    showSR: true,
+    showVictor: false,
+    showDemark: true,
+    showRegression: false,
+    showTradeMarkers: true,
+  },
+  {
+    id: 'naked_price',
+    name: '纯净裸 K',
+    shortLabel: '裸K',
+    builtin: true,
+    subsystemTag: '裸K',
+    methodologyCards: [],
+    starterMethodologyCards: [],
+    recommendedTimeframes: ['day', 'week'],
+    description: '无主副图指标与叠加线干扰，专注纯粹价格走势与手工画线复盘',
+    mainIndicator: 'NONE',
+    mainIndicators: [],
+    subIndicators: [],
+    params: {},
+    showSR: false,
+    showVictor: false,
+    showDemark: false,
+    showRegression: false,
+    showTradeMarkers: false,
   },
 ];
 
@@ -97,27 +263,72 @@ const PREFS_STORAGE_KEY = 'srw-klinecharts-prefs-v1';
 export interface StoredChartPrefs {
   params: IndicatorParamsMap;
   customTemplates: ChartTemplateConfig[];
+  tooltipShowType?: 'standard' | 'rect';
 }
 
 export function loadStoredChartPrefs(): StoredChartPrefs {
   try {
     const raw = localStorage.getItem(PREFS_STORAGE_KEY);
-    if (!raw) return { params: { ...DEFAULT_INDICATOR_PARAMS }, customTemplates: [] };
+    if (!raw) return { params: { ...DEFAULT_INDICATOR_PARAMS }, customTemplates: [], tooltipShowType: 'standard' };
     const parsed = JSON.parse(raw);
     return {
       params: { ...DEFAULT_INDICATOR_PARAMS, ...(parsed.params || {}) },
       customTemplates: Array.isArray(parsed.customTemplates) ? parsed.customTemplates : [],
+      tooltipShowType: parsed.tooltipShowType === 'rect' ? 'rect' : 'standard',
     };
   } catch {
-    return { params: { ...DEFAULT_INDICATOR_PARAMS }, customTemplates: [] };
+    return { params: { ...DEFAULT_INDICATOR_PARAMS }, customTemplates: [], tooltipShowType: 'standard' };
   }
 }
 
-export function saveStoredChartPrefs(prefs: StoredChartPrefs) {
+export type KlinePrefsUpdateReason = 'prefs' | 'template_save' | 'template_delete' | 'params_change';
+
+export interface KlinePrefsUpdatedDetail {
+  prefs: StoredChartPrefs;
+  reason: KlinePrefsUpdateReason;
+  sourceChartId?: string;
+}
+
+function arraysEqualNum(a: number[] | undefined, b: number[] | undefined): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((v, i) => v === b[i]);
+}
+
+export function doesParamsDivergeFromTemplate(
+  tpl: ChartTemplateConfig | null | undefined,
+  nextParams: IndicatorParamsMap
+): boolean {
+  if (!tpl) return false;
+  const keys = new Set<keyof IndicatorParamsMap>([
+    ...((Object.keys(tpl.params || {}) as Array<keyof IndicatorParamsMap>)),
+    ...resolveTemplateMainIndicators(tpl).filter((k): k is Exclude<MainIndicatorKey, 'NONE'> => k !== 'NONE'),
+    ...tpl.subIndicators,
+  ]);
+  for (const key of keys) {
+    const expected = tpl.params?.[key] ?? DEFAULT_INDICATOR_PARAMS[key];
+    if (expected && !arraysEqualNum(nextParams[key], expected)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function saveStoredChartPrefs(
+  prefs: StoredChartPrefs,
+  meta?: { reason?: KlinePrefsUpdateReason; sourceChartId?: string }
+) {
   try {
     localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
   } catch {
     // ignore storage quota
+  }
+  if (typeof window !== 'undefined') {
+    const detail: KlinePrefsUpdatedDetail = {
+      prefs,
+      reason: meta?.reason || 'prefs',
+      ...(meta?.sourceChartId ? { sourceChartId: meta.sourceChartId } : {}),
+    };
+    window.dispatchEvent(new CustomEvent(KLINE_PREFS_UPDATED_EVENT, { detail }));
   }
 }
 
@@ -495,6 +706,12 @@ export function ensureKlineExtensionsRegistered() {
           attrs: { x, y: y + 0.5, text: isBuy ? 'B' : 'S', align: 'center', baseline: 'middle' },
           styles: { color: '#ffffff', backgroundColor: 'transparent', size: 10, weight: '800' },
         },
+        ...(ext.label ? [{
+          type: 'text' as const,
+          ignoreEvent: true,
+          attrs: { x: x + 13, y, text: ext.label, align: 'left', baseline: 'middle' },
+          styles: { color: fill, backgroundColor: 'transparent', size: 10 },
+        }] : []),
       ];
     },
   });

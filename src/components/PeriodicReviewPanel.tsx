@@ -210,21 +210,23 @@ export const PeriodicReviewPanel: React.FC<PeriodicReviewPanelProps> = ({
                 {summary.stats.anchorHitRatePct != null ? `${summary.stats.anchorHitRatePct}%` : '--'}
               </div>
               <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                成立 {summary.stats.anchorHit} / 证伪 {summary.stats.anchorFail} / 共 {summary.stats.anchorTotal}
+                已核 {summary.stats.anchorVerified}（成立 {summary.stats.anchorHit} / 部分成立 {summary.stats.anchorPartial} / 证伪 {summary.stats.anchorFail}） · 待核 {summary.stats.anchorPending}
               </div>
             </div>
-            <div className="panel panel-pad" style={{ padding: '10px 13px' }}>
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>区间实盘已实现盈亏</div>
-              <div
-                className="num"
-                style={{ fontSize: 20, fontWeight: 800, color: summary.stats.periodRealizedPnl >= 0 ? '#dc2626' : '#16a34a' }}
-              >
-                {summary.stats.periodRealizedPnl >= 0 ? '+' : ''}¥{summary.stats.periodRealizedPnl.toLocaleString()}
+            {summary.stats.accountPerformance.map((account) => (
+              <div key={account.accountType} className="panel panel-pad" style={{ padding: '10px 13px' }}>
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{account.accountType === 'sim' ? '模拟盘' : '实盘'}区间已实现盈亏</div>
+                {Object.entries(account.byCurrency).map(([currency, value]) => (
+                  <div key={currency} className="num" style={{ fontSize: 20, color: value >= 0 ? '#dc2626' : '#16a34a' }}>
+                    {currency} {value > 0 ? '+' : ''}{value.toLocaleString('zh-CN')}
+                  </div>
+                ))}
+                {account.closedCount === 0 && <div>无已平仓成交</div>}
+                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                  平仓 {account.closedCount} 笔 · 胜率 {account.winRatePct == null ? '—' : `${account.winRatePct}%`}
+                </div>
               </div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                平仓 {summary.stats.closedTradeCount} 笔 · 胜率 {summary.stats.periodWinRate != null ? `${summary.stats.periodWinRate}%` : '--'}
-              </div>
-            </div>
+            ))}
             <div className="panel panel-pad" style={{ padding: '10px 13px' }}>
               <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>标的研判 / 否决池 / 缺口</div>
               <div className="num" style={{ fontSize: 20, fontWeight: 800 }}>
@@ -341,11 +343,11 @@ export const PeriodicReviewPanel: React.FC<PeriodicReviewPanelProps> = ({
                     }}
                     onClick={() => onOpenEntity({ kind: 'daily', id: d.id })}
                   >
-                    <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      <span className="mono" style={{ color: 'var(--text-muted)', marginRight: 6 }}>{d.date}</span>
-                      <strong>{d.title}</strong>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 0, overflow: 'hidden' }}>
+                      <span className="mono" style={{ color: 'var(--text-muted)', flexShrink: 0 }}>{d.date}</span>
+                      <strong style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{d.title}</strong>
                     </div>
-                    <span className="badge badge-amber mono">{d.score ?? '-'}分</span>
+                    <span className="badge badge-amber mono" style={{ flexShrink: 0 }}>{d.score ?? '-'}分</span>
                   </div>
                 ))
               )}
@@ -370,7 +372,12 @@ export const PeriodicReviewPanel: React.FC<PeriodicReviewPanelProps> = ({
               </div>
             </div>
             <div className="modal-body" style={{ padding: 0, flex: 1 }}>
-              <iframe title="periodic-html" srcDoc={previewHtml.html} style={{ width: '100%', height: '100%', border: 'none' }} />
+              <iframe
+                title="periodic-html"
+                sandbox="allow-scripts allow-modals allow-popups allow-popups-to-escape-sandbox"
+                srcDoc={previewHtml.html}
+                style={{ width: '100%', height: '100%', border: 'none' }}
+              />
             </div>
           </div>
         </div>

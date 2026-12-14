@@ -11,6 +11,8 @@ export type AppEdition = 'personal' | 'open_source' | 'cn_commercial' | 'global_
 
 export const APP_EDITION = (import.meta.env.VITE_EDITION || 'personal') as AppEdition;
 export const IS_OPEN_SOURCE_EDITION = APP_EDITION === 'open_source';
+// The server marks its document only after its online approval gate grants access.
+export const IS_EMAIL_APPROVAL_EDITION = typeof document !== 'undefined' && document.documentElement.dataset.srwEmailApproval === '1';
 export const IS_CN_EDITION = APP_EDITION === 'cn_commercial';
 export const IS_PARTNER_EDITION = APP_EDITION === 'partner';
 export const IS_COMMERCIAL_EDITION =
@@ -18,6 +20,7 @@ export const IS_COMMERCIAL_EDITION =
 export const CRYPTO_ENABLED =
   !IS_CN_EDITION && !IS_PARTNER_EDITION && !IS_OPEN_SOURCE_EDITION && import.meta.env.VITE_ENABLE_CRYPTO === 'true';
 export const ALLOW_COMMUNITY_SCRAPERS = !IS_COMMERCIAL_EDITION && !IS_OPEN_SOURCE_EDITION;
+export const RESEARCH_ONLY_MODE = import.meta.env.VITE_RESEARCH_ONLY === 'true';
 
 export const EDITION_DISPLAY_LABEL = IS_OPEN_SOURCE_EDITION
   ? '开源社区版'

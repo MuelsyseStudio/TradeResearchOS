@@ -45,7 +45,8 @@ function discoverExtensions() {
       const flag = typeof mod?.featureFlag === 'string' ? mod.featureFlag : '';
       if (!flag) continue;
       if (ed.features && ed.features[flag] === true) {
-        map.set(flag, mod);
+        const role = typeof mod?.extensionRole === 'string' ? mod.extensionRole.trim() : '';
+        map.set(role ? `${flag}:${role}` : flag, mod);
       }
     } catch {
       // Optional extension unavailable or failed to load -> safely ignored
@@ -57,13 +58,14 @@ function discoverExtensions() {
   return map;
 }
 
-function getMarketExtension(featureFlag) {
+function getMarketExtension(featureFlag, role = '') {
   const ed = getEditionInfo();
   if (!ed.features || ed.features[featureFlag] !== true) {
     return null;
   }
   const map = discoverExtensions();
-  return map.get(featureFlag) || null;
+  const cleanRole = typeof role === 'string' ? role.trim() : '';
+  return map.get(cleanRole ? `${featureFlag}:${cleanRole}` : featureFlag) || null;
 }
 
 function resetExtensionCache() {

@@ -28,6 +28,22 @@ const {
   computeCapabilities,
 } = require('./data-source-config.cjs');
 const { getMarketExtension } = require('./extensions/index.cjs');
+const { getEditionInfo } = require('./edition.cjs');
+const xueqiuService = require('./xueqiu-service.cjs');
+const { normalizeVolume } = require('./cn-volume-unit-contract.cjs');
+const { normalizeSingleCapYi } = require('./cn-market-cap-contract.cjs');
+const { classifyCnCode, getCnBoardPriceLimitPct, toEmSecid } = require('./cn-board-rules.cjs');
+const { fetchEastmoneyJson, isEastmoneyUrl } = require('./eastmoney-rate-limiter.cjs');
+const { getTradingPeriodEndDate } = require('./equity-session-calendar.cjs');
+const { LruTtlCache } = require('./lru-cache.cjs');
+
+function isXueqiuQuotesActive(qCfg) {
+  return Boolean(qCfg && qCfg.mode === 'custom' && qCfg.preset === 'xueqiu_cookie');
+}
+
+function isXueqiuShortTermActive(stCfg) {
+  return Boolean(stCfg && stCfg.mode === 'custom' && stCfg.preset === 'xueqiu_short_term');
+}
 
 const INGEST_PATH = stateFile('feeds-ingest.local.json');
 const MAX_INGEST_ITEMS = 200;
@@ -38,15 +54,249 @@ const DEFAULT_HEADERS = {
   Referer: 'https://quote.eastmoney.com/',
 };
 
-const memCache = new Map();
+const MEM_CACHE_MAX_ENTRIES = 500;
+const MEM_CACHE_DEFAULT_TTL_MS = 60 * 1000;
+const memCache = new LruTtlCache({ maxEntries: MEM_CACHE_MAX_ENTRIES, defaultTtlMs: MEM_CACHE_DEFAULT_TTL_MS });
 function getCached(key, ttlMs) {
-  const hit = memCache.get(key);
-  if (hit && Date.now() - hit.ts < ttlMs) return hit.data;
-  return null;
+  return memCache.get(key, ttlMs);
 }
 function setCached(key, data) {
-  memCache.set(key, { ts: Date.now(), data });
-  return data;
+  return memCache.set(key, data);
+}
+
+// ----------------------------------------------------------------------------
+// 轻量级内存滑动窗口通道健康环形缓冲区（零磁盘 I/O 开销）
+// ----------------------------------------------------------------------------
+const CHANNEL_LABELS = {
+  cn_quotes: 'A股实时报价与K线',
+  cn_short_term: 'A股短线特色数据',
+  news_feeds: '新闻与舆情流',
+  global_markets: '海外股市与全球期货',
+};
+const MAX_OUTCOMES_PER_CHANNEL = 1000;
+const CHANNEL_HEALTH_WINDOW_MS = 60 * 60 * 1000;
+const MAX_OUTCOME_AGE_MS = CHANNEL_HEALTH_WINDOW_MS;
+const MAX_TRACKED_CHANNELS = 64;
+const channelOutcomeRing = new Map();
+
+function getOrCreateChannelSlot(cid) {
+  let slot = channelOutcomeRing.get(cid);
+  if (!slot) {
+    slot = { events: [], overflow: new Map() };
+    channelOutcomeRing.set(cid, slot);
+  }
+  return slot;
+}
+
+function pruneStaleChannelKeys(now) {
+  const ageCutoff = now - MAX_OUTCOME_AGE_MS;
+  for (const [key, slot] of channelOutcomeRing.entries()) {
+    while (slot.events.length > 0 && slot.events[0].ts < ageCutoff) {
+      slot.events.shift();
+    }
+    for (const [bTs] of slot.overflow.entries()) {
+      if (bTs < ageCutoff) {
+        slot.overflow.delete(bTs);
+      }
+    }
+    if (!CHANNEL_IDS.includes(key) && slot.events.length === 0 && slot.overflow.size === 0) {
+      channelOutcomeRing.delete(key);
+    }
+  }
+}
+
+function recordChannelOutcome(channelId, ok, latencyMs = 0, errCode = null, meta = {}) {
+  const raw = String(channelId || '').trim();
+  const normalized = normalizeChannelId(raw);
+  const cid = CHANNEL_IDS.includes(normalized) ? normalized : raw || 'unknown';
+  const now = Date.now();
+  const ageCutoff = now - MAX_OUTCOME_AGE_MS;
+
+  if (!CHANNEL_IDS.includes(cid) && !channelOutcomeRing.has(cid)) {
+    pruneStaleChannelKeys(now);
+    const maxUnknown = Math.max(1, MAX_TRACKED_CHANNELS - CHANNEL_IDS.length);
+    const unknownKeys = Array.from(channelOutcomeRing.keys()).filter((k) => !CHANNEL_IDS.includes(k));
+    if (unknownKeys.length >= maxUnknown) {
+      unknownKeys.sort((a, b) => {
+        const sa = channelOutcomeRing.get(a);
+        const sb = channelOutcomeRing.get(b);
+        const ta = sa?.events?.length > 0 ? sa.events[sa.events.length - 1].ts : 0;
+        const tb = sb?.events?.length > 0 ? sb.events[sb.events.length - 1].ts : 0;
+        return ta - tb;
+      });
+      while (unknownKeys.length >= maxUnknown) {
+        const dropKey = unknownKeys.shift();
+        if (dropKey) channelOutcomeRing.delete(dropKey);
+      }
+    }
+  }
+
+  const lat = Number(latencyMs);
+  const entry = {
+    ts: now,
+    ok: Boolean(ok),
+    latencyMs: Number.isFinite(lat) ? Math.max(0, Math.round(lat)) : 0,
+    errCode: errCode ? String(errCode).slice(0, 120) : null,
+    fallback: Boolean(meta?.fallback),
+  };
+  const slot = getOrCreateChannelSlot(cid);
+  slot.events.push(entry);
+  while (slot.events.length > 0 && slot.events[0].ts < ageCutoff) {
+    slot.events.shift();
+  }
+  // 维持有界详细环形缓冲，同时将窗口内超出上限的记录归并至按毫秒精确时间戳桶，绝不丢失统计窗口内的失败计数与延迟分布且不跨越亚秒边界混入窗外事件
+  while (slot.events.length > MAX_OUTCOMES_PER_CHANNEL) {
+    const dropped = slot.events.shift();
+    if (dropped && dropped.ts >= ageCutoff) {
+      const bucketTsMs = dropped.ts;
+      let b = slot.overflow.get(bucketTsMs);
+      if (!b) {
+        b = {
+          bucketStartMs: bucketTsMs,
+          requests: 0,
+          successes: 0,
+          failures: 0,
+          latencySum: 0,
+          latencyCounts: new Map(),
+          fallbackCount: 0,
+          lastErrorCode: null,
+          lastErrorTs: 0,
+        };
+        slot.overflow.set(bucketTsMs, b);
+      }
+      b.requests += 1;
+      if (dropped.ok) b.successes += 1;
+      else {
+        b.failures += 1;
+        if (dropped.ts >= b.lastErrorTs) {
+          b.lastErrorTs = dropped.ts;
+          b.lastErrorCode = dropped.errCode || 'ERROR';
+        }
+      }
+      b.latencySum += dropped.latencyMs;
+      if (Number.isFinite(dropped.latencyMs)) {
+        const rawLat = Math.max(0, Math.round(dropped.latencyMs));
+        const latKey = b.latencyCounts.size >= 512 && !b.latencyCounts.has(rawLat) ? Math.round(rawLat / 10) * 10 : rawLat;
+        b.latencyCounts.set(latKey, (b.latencyCounts.get(latKey) || 0) + 1);
+      }
+      if (dropped.fallback) b.fallbackCount += 1;
+    }
+  }
+  if (slot.overflow.size > 0) {
+    for (const [tsMs] of slot.overflow.entries()) {
+      if (tsMs < now - CHANNEL_HEALTH_WINDOW_MS) {
+        slot.overflow.delete(tsMs);
+      }
+    }
+  }
+  return entry;
+}
+
+function resetChannelHealthMetrics() {
+  channelOutcomeRing.clear();
+}
+
+function getChannelHealthSnapshot(options = {}) {
+  const winMin = Math.max(1, Math.min(60, Number(options?.windowMinutes) || 15));
+  const now = Date.now();
+  pruneStaleChannelKeys(now);
+  const cutoff = now - winMin * 60 * 1000;
+  const ids = [...CHANNEL_IDS, ...Array.from(channelOutcomeRing.keys()).filter((k) => !CHANNEL_IDS.includes(k))];
+  const items = ids.map((cid) => {
+    const slot = channelOutcomeRing.get(cid);
+    const events = slot?.events || [];
+    const recent = events.filter((e) => e.ts >= cutoff);
+    let overflowReq = 0;
+    let overflowSucc = 0;
+    let overflowLatSum = 0;
+    let overflowFallback = 0;
+    let overflowErrCode = null;
+    let overflowErrTs = 0;
+    const latFreq = new Map();
+    let totalLatCount = 0;
+    if (slot?.overflow) {
+      for (const b of slot.overflow.values()) {
+        if (b.bucketStartMs >= cutoff) {
+          overflowReq += b.requests;
+          overflowSucc += b.successes;
+          overflowLatSum += b.latencySum;
+          overflowFallback += b.fallbackCount;
+          if (b.latencyCounts) {
+            for (const [latVal, cnt] of b.latencyCounts.entries()) {
+              if (Number.isFinite(latVal) && cnt > 0) {
+                latFreq.set(latVal, (latFreq.get(latVal) || 0) + cnt);
+                totalLatCount += cnt;
+              }
+            }
+          }
+          if (b.failures > 0 && b.lastErrorTs >= cutoff && b.lastErrorTs >= overflowErrTs) {
+            overflowErrTs = b.lastErrorTs;
+            overflowErrCode = b.lastErrorCode || 'ERROR';
+          }
+        }
+      }
+    }
+    const requests = recent.length + overflowReq;
+    const successes = recent.filter((e) => e.ok).length + overflowSucc;
+    const failures = requests - successes;
+    const successRate = requests > 0 ? Number((successes / requests).toFixed(4)) : 1;
+    let recentLatSum = 0;
+    for (const e of recent) {
+      if (Number.isFinite(e.latencyMs)) {
+        recentLatSum += e.latencyMs;
+        latFreq.set(e.latencyMs, (latFreq.get(e.latencyMs) || 0) + 1);
+        totalLatCount += 1;
+      }
+    }
+    const avgCount = Math.max(totalLatCount, requests);
+    const avgLatencyMs = avgCount > 0 ? Math.round((recentLatSum + overflowLatSum) / avgCount) : 0;
+    let p95LatencyMs = 0;
+    if (totalLatCount > 0) {
+      const p95Rank = Math.max(1, Math.min(totalLatCount, Math.ceil(0.95 * totalLatCount)));
+      const sortedLat = Array.from(latFreq.entries()).sort((a, b) => a[0] - b[0]);
+      let seen = 0;
+      for (const [latVal, cnt] of sortedLat) {
+        seen += cnt;
+        if (seen >= p95Rank) {
+          p95LatencyMs = latVal;
+          break;
+        }
+      }
+    }
+    let lastErrorCode = overflowErrCode;
+    for (let i = recent.length - 1; i >= 0; i--) {
+      if (!recent[i].ok) {
+        lastErrorCode = recent[i].errCode || 'ERROR';
+        break;
+      }
+    }
+    const hasRecentFallback = recent.slice(-5).some((e) => e.fallback) || (recent.length === 0 && overflowFallback > 0);
+    const latestFailed = recent.length > 0 && !recent[recent.length - 1].ok;
+    let status = 'idle';
+    if (requests > 0) {
+      if (successes === 0) status = 'down';
+      else if (hasRecentFallback || successRate < 0.95 || latestFailed) status = 'degraded';
+      else status = 'healthy';
+    }
+    return {
+      channelId: cid,
+      label: CHANNEL_LABELS[cid] || cid,
+      requests,
+      successes,
+      failures,
+      successRate,
+      avgLatencyMs,
+      p95LatencyMs,
+      lastErrorCode,
+      status,
+    };
+  });
+  const degradedMode = items.some((x) => x.status === 'degraded' || x.status === 'down');
+  return {
+    degradedMode,
+    windowMinutes: winMin,
+    items,
+  };
 }
 
 function toNullableNum(v) {
@@ -141,20 +391,35 @@ function buildAuthHeaders(channelCfg) {
   return headers;
 }
 
-function resolveTemplateUrl(baseUrl, pathTpl, vars = {}) {
-  const tpl = String(pathTpl || '').trim();
+function stripUrlFragment(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  const hashIdx = s.indexOf('#');
+  return hashIdx >= 0 ? s.slice(0, hashIdx) : s;
+}
+
+function buildEffectiveTemplateUrl(baseUrl, pathTpl) {
+  const tpl = stripUrlFragment(pathTpl);
   if (!tpl) return '';
-  let full = /^https?:\/\//i.test(tpl)
-    ? tpl
-    : `${String(baseUrl || '').replace(/\/+$/, '')}/${tpl.replace(/^\/+/, '')}`;
+  if (/^https?:\/\//i.test(tpl)) return tpl;
+  const cleanBase = stripUrlFragment(baseUrl).replace(/\/+$/, '');
+  return `${cleanBase}/${tpl.replace(/^\/+/, '')}`;
+}
+
+function resolveTemplateUrl(baseUrl, pathTpl, vars = {}) {
+  let full = buildEffectiveTemplateUrl(baseUrl, pathTpl);
+  if (!full) return '';
   for (const [k, v] of Object.entries(vars)) {
-    full = full.replace(new RegExp(`\\{${k}\\}`, 'g'), encodeURIComponent(String(v ?? '')));
+    full = full.replace(new RegExp(`\\{${escapeRegExp(k)}\\}`, 'gi'), encodeURIComponent(String(v ?? '')));
   }
-  return full;
+  return stripUrlFragment(full);
 }
 
 async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 6500, extraSecrets = []) {
   try {
+    if (isEastmoneyUrl(url)) {
+      return await fetchEastmoneyJson(url, { ...options, timeoutMs });
+    }
     const res = await fetch(url, {
       ...options,
       signal: AbortSignal.timeout(timeoutMs),
@@ -170,6 +435,8 @@ async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 6500, extraSe
 
 function secidToTencentSym(secid) {
   const s = String(secid || '').trim();
+  const cnInfo = classifyCnCode(s);
+  if (cnInfo) return cnInfo.txCode;
   const [mkt, ...rest] = s.split('.');
   const code = rest.join('.');
   if (!code) return '';
@@ -188,7 +455,10 @@ function secidToCode(secid) {
 }
 
 function secidToTsCode(secid) {
-  const [mkt, ...rest] = String(secid || '').split('.');
+  const s = String(secid || '').trim();
+  const cnInfo = classifyCnCode(s);
+  if (cnInfo) return `${cnInfo.code}${cnInfo.suffix}`;
+  const [mkt, ...rest] = s.split('.');
   const code = rest.join('.');
   if (mkt === '1') return `${code}.SH`;
   if (mkt === '0') return code.startsWith('4') || code.startsWith('8') || code.startsWith('92') ? `${code}.BJ` : `${code}.SZ`;
@@ -223,6 +493,88 @@ function closeWsConnections() {
 function clearRouterCaches() {
   memCache.clear();
   closeWsConnections();
+  if (typeof xueqiuService.clearXueqiuCaches === 'function') {
+    xueqiuService.clearXueqiuCaches();
+  }
+}
+
+function parseVerifiableQuoteDate(raw) {
+  if (raw === null || raw === undefined || raw === '' || raw === '-') return null;
+  const s = String(raw).trim();
+  if (/^\d{8}$/.test(s)) {
+    const iso = `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+    return isValidCalendarDate(iso) ? iso : null;
+  }
+  const m = s.match(/^(\d{4})[-/](\d{2})[-/](\d{2})/);
+  if (m) {
+    const iso = `${m[1]}-${m[2]}-${m[3]}`;
+    return isValidCalendarDate(iso) ? iso : null;
+  }
+  return null;
+}
+
+const routerTzFmtCache = new LruTtlCache({ maxEntries: 32, defaultTtlMs: 24 * 60 * 60 * 1000 });
+function formatEpochToTzIso(epochMs, timeZone = 'Asia/Shanghai') {
+  if (!Number.isFinite(epochMs) || epochMs < 946684800000) return null;
+  const tz = String(timeZone || 'Asia/Shanghai');
+  let fmt = routerTzFmtCache.get(tz);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    routerTzFmtCache.set(tz, fmt);
+  }
+  const d = new Date(epochMs);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = fmt.formatToParts(d);
+  const byType = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') byType[p.type] = p.value;
+  }
+  const y = Number(byType.year);
+  const mo = Number(byType.month);
+  const da = Number(byType.day);
+  const h = Number(byType.hour === '24' ? 0 : byType.hour);
+  const mi = Number(byType.minute);
+  const s = Number(byType.second);
+  const localAsUtcMs = Date.UTC(y, mo - 1, da, h, mi, s);
+  const offsetMin = Math.round((localAsUtcMs - Math.floor(epochMs / 1000) * 1000) / 60000);
+  const pad = (x) => String(x).padStart(2, '0');
+  const sign = offsetMin >= 0 ? '+' : '-';
+  const absMin = Math.abs(offsetMin);
+  const offsetStr = tz === 'UTC' ? 'Z' : `${sign}${pad(Math.floor(absMin / 60))}:${pad(absMin % 60)}`;
+  return `${byType.year}-${byType.month}-${byType.day}T${pad(h)}:${pad(mi)}:${pad(s)}${offsetStr}`;
+}
+
+function parseVerifiableTimestampToIso(raw, timeZone = 'Asia/Shanghai') {
+  if (raw === null || raw === undefined || raw === '' || raw === '-' || typeof raw === 'boolean') return null;
+  if (typeof raw === 'number' || /^\d{10,19}$/.test(String(raw).trim())) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    let ms = n;
+    if (n >= 1e17) ms = Math.trunc(n / 1e6); // nanoseconds (e.g. Polygon)
+    else if (n >= 1e14) ms = Math.trunc(n / 1e3); // microseconds
+    else if (n < 1e12) ms = Math.trunc(n * 1000); // seconds
+    if (ms < 946684800000) return null;
+    return formatEpochToTzIso(ms, timeZone);
+  }
+  const s = String(raw).trim();
+  // Require explicit ISO timestamp with timezone offset (or Z) to avoid host-TZ fabrication
+  const normalized = s.replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(normalized)) {
+    const ms = Date.parse(normalized);
+    if (!Number.isFinite(ms) || ms < 946684800000) return null;
+    const match = normalized.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/);
+    return match ? `${match[1]}${match[2]}` : normalized;
+  }
+  return null;
 }
 
 function normalizeCustomQuoteNode(secid, d, sourceTier = 'custom') {
@@ -231,6 +583,17 @@ function normalizeCustomQuoteNode(secid, d, sourceTier = 'custom') {
   const price = round2(d.price ?? d.last ?? d.p);
   const preClose = round2(d.preClose ?? d.prevClose ?? d.yc);
   if (price == null && !d.name) return null;
+  const quoteTimezone =
+    typeof d.quoteTimezone === 'string' && d.quoteTimezone.trim()
+      ? d.quoteTimezone.trim()
+      : isCnSecid(secid)
+      ? 'Asia/Shanghai'
+      : null;
+  const rawTs = d.quoteTime ?? d.timestamp ?? d.ts ?? d.tradeTime ?? d.time ?? null;
+  const quoteTime = parseVerifiableTimestampToIso(rawTs, quoteTimezone || 'Asia/Shanghai');
+  const barDate =
+    parseVerifiableQuoteDate(d.barDate ?? d.quoteDate ?? d.tradeDate ?? d.date) ||
+    (quoteTime ? quoteTime.slice(0, 10) : null);
   return {
     secid,
     code: String(d.code || code),
@@ -243,6 +606,7 @@ function normalizeCustomQuoteNode(secid, d, sourceTier = 'custom') {
     pct: round2(d.pct ?? d.pc ?? (price != null && preClose ? ((price - preClose) / preClose) * 100 : null)),
     chg: round2(d.chg ?? (price != null && preClose != null ? price - preClose : null)),
     volume: toNullableNum(d.volume ?? d.vol ?? d.v),
+    ...(d.volumeUnit ? { volumeUnit: String(d.volumeUnit) } : {}),
     amount: toNullableNum(d.amount ?? d.amt),
     amplitudePct: round2(d.amplitudePct ?? d.zf),
     turnoverPct: round2(d.turnoverPct ?? d.hs),
@@ -250,6 +614,13 @@ function normalizeCustomQuoteNode(secid, d, sourceTier = 'custom') {
     peTtm: round2(d.peTtm ?? d.pe),
     pb: round2(d.pb),
     totalCap: toNullableNum(d.totalCap),
+    quoteTime,
+    quoteDate: barDate,
+    barDate,
+    quoteTimezone,
+    provider: d.provider ? String(d.provider) : sourceTier === 'custom_ws' ? 'custom_ws' : 'custom_provider',
+    ...(d.marketStatus ? { marketStatus: String(d.marketStatus) } : {}),
+    ...(d.marketStatusId != null ? { marketStatusId: d.marketStatusId } : {}),
     sourceTier,
   };
 }
@@ -305,11 +676,12 @@ function ingestWsMessage(client, rawData, presetLabel) {
   const payload = msg?.data && typeof msg.data === 'object' && !Array.isArray(msg.data) ? msg.data : msg;
   if (!payload || typeof payload !== 'object') return;
   const rawCode = String(payload.code || '').trim();
-  const secid = String(
-    payload.secid ||
-      msg.secid ||
-      (rawCode ? (rawCode.startsWith('6') || rawCode.startsWith('9') ? `1.${rawCode}` : `0.${rawCode}`) : '')
-  ).trim();
+  const explicitSecid = String(payload.secid || msg.secid || '').trim();
+  const secid = explicitSecid
+    ? toEmSecid(explicitSecid) || explicitSecid
+    : rawCode
+    ? toEmSecid(rawCode) || (rawCode.startsWith('6') || rawCode.startsWith('900') ? `1.${rawCode}` : `0.${rawCode}`)
+    : '';
   if (!secid) return;
 
   const entry = client.dataBySecid.get(secid) || { quote: null, orderbook: null, ticks: null, updatedAt: 0 };
@@ -371,7 +743,7 @@ async function requestCnWsSnapshot(qCfg, secid, waitMs = 1500) {
       state: 'connecting',
       activeSecid: '',
       subscribed: new Set(),
-      dataBySecid: new Map(),
+      dataBySecid: new LruTtlCache({ maxEntries: 256, defaultTtlMs: 10 * 60 * 1000 }),
       waiters: new Map(),
       openPromise: null,
       lastError: null,
@@ -733,7 +1105,103 @@ function parseCustomIntradayPayload(raw) {
   };
 }
 
-function parseCustomKlinesPayload(raw) {
+function normalizeKlineSortKey(rawDate) {
+  const s = String(rawDate || '').trim().replace(/\//g, '-');
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return `${s} 00:00:00`;
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}$/.test(s)) return `${s.replace('T', ' ')}:00`;
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/.test(s)) return s.replace('T', ' ').slice(0, 19);
+  return s;
+}
+
+function isValidCalendarDate(str) {
+  if (typeof str !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(str)) return false;
+  const [y, m, d] = str.split('-').map(Number);
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+function getCalendarPeriodEnd(dateStr, tf) {
+  if (!isValidCalendarDate(dateStr)) return null;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (tf === 'month') {
+    return new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);
+  }
+  if (tf === 'week') {
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    const day = dt.getUTCDay();
+    const daysToSun = day === 0 ? 0 : 7 - day;
+    dt.setUTCDate(dt.getUTCDate() + daysToSun);
+    return dt.toISOString().slice(0, 10);
+  }
+  return dateStr;
+}
+
+function getCalendarTradingPeriodEnd(dateStr, tf, market = 'CN') {
+  if (!isValidCalendarDate(dateStr)) return null;
+  if (tf !== 'month' && tf !== 'week') return dateStr;
+  const res = getTradingPeriodEndDate({ market, date: dateStr, tf });
+  if (res.ok && res.date) return res.date;
+  return null;
+}
+
+function validatePeriodEndDate(barDate, rawPeriodEnd, tf = null, opts = {}) {
+  if (rawPeriodEnd === null || rawPeriodEnd === undefined) return null;
+  const rawStr = String(rawPeriodEnd).trim().replace(/\//g, '-');
+  if (!rawStr) return null;
+  if (!/^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(rawStr)) {
+    return null;
+  }
+  const pe = rawStr.slice(0, 10);
+  if (!isValidCalendarDate(pe) || !isValidCalendarDate(barDate)) return null;
+  if (pe < barDate) return null;
+  if (tf === 'day') {
+    if (pe !== barDate) return null;
+  } else if (tf === 'week' || tf === 'month') {
+    const calEnd = getCalendarPeriodEnd(barDate, tf);
+    if (!calEnd || pe > calEnd) return null;
+    if (opts?.isPartial !== true && (opts?.aggregatedFromDaily !== true || opts?.isPartial === false)) {
+      const minTradingEnd = getCalendarTradingPeriodEnd(barDate, tf);
+      if (!minTradingEnd || pe < minTradingEnd) return null;
+    }
+  }
+  return pe;
+}
+
+function normalizeCustomTimeframeAlias(rawTf) {
+  const s = String(rawTf || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === '1d' || s === 'day' || s === 'daily' || s === '101') return 'day';
+  if (s === '1w' || s === 'week' || s === 'weekly' || s === '102' || s === '7d') return 'week';
+  if (s === '1mo' || s === 'month' || s === 'monthly' || s === '103' || String(rawTf).trim() === '1M') return 'month';
+  if (s === '60m' || s === '60' || s === '1h') return '60m';
+  if (s === '30m' || s === '30') return '30m';
+  if (s === '15m' || s === '15') return '15m';
+  if (s === '5m' || s === '5') return '5m';
+  if (s === '1m' || s === '1') return '1m';
+  return s;
+}
+
+function parseCustomKlinesPayload(raw, expectedTimeframe = null, parseOpts = {}) {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw) && expectedTimeframe) {
+    const normExp = normalizeCustomTimeframeAlias(expectedTimeframe);
+    const tfCandidates = [
+      raw.timeframe,
+      raw.tf,
+      raw.interval,
+      raw.meta?.timeframe,
+      raw.meta?.tf,
+      raw.meta?.interval,
+    ];
+    for (const cand of tfCandidates) {
+      if (cand !== undefined && cand !== null && String(cand).trim() !== '') {
+        const normCand = normalizeCustomTimeframeAlias(cand);
+        if (normCand && normExp && normCand !== normExp) return null;
+      }
+    }
+  }
   const arr = Array.isArray(raw)
     ? raw
     : Array.isArray(raw?.klines)
@@ -744,38 +1212,143 @@ function parseCustomKlinesPayload(raw) {
     ? raw.data
     : null;
   if (!Array.isArray(arr)) return null;
-  let prevClose = null;
-  return arr
-    .map((r) => {
-      const open = round2(r?.open ?? r?.o);
+
+  const payloadVolumeUnit =
+    (!Array.isArray(raw) && (raw?.volumeUnit ?? raw?.volUnit ?? raw?.volume_unit ?? raw?.meta?.volumeUnit)) ||
+    parseOpts?.defaultVolumeUnit ||
+    null;
+  const normExpTf = expectedTimeframe ? normalizeCustomTimeframeAlias(expectedTimeframe) : null;
+  const normalized = arr
+    .map((r, idx) => {
+      if (normExpTf) {
+        const barTfCandidates = [
+          r?.timeframe,
+          r?.tf,
+          r?.interval,
+          r?.meta?.timeframe,
+          r?.meta?.tf,
+          r?.meta?.interval,
+        ];
+        for (const barTf of barTfCandidates) {
+          if (barTf !== undefined && barTf !== null && String(barTf).trim() !== '') {
+            const normBarTf = normalizeCustomTimeframeAlias(barTf);
+            if (normBarTf && normBarTf !== normExpTf) return null;
+          }
+        }
+      }
+      const date = String(r?.date || r?.time || r?.t || '').trim().replace(/\//g, '-');
+      const barDate = date.slice(0, 10);
       const close = round2(r?.close ?? r?.c);
-      const high = round2(r?.high ?? r?.h);
-      const low = round2(r?.low ?? r?.l);
-      // 严禁将缺失成交量/成交额补 0：明确区分 null（未知）与 0（明确返回零）
-      const vol = toNullableNum(r?.vol ?? r?.volume ?? r?.v);
-      const amt = toNullableNum(r?.amt ?? r?.amount);
-      const chg = close != null && prevClose != null ? round2(close - prevClose) : round2(r?.chg);
-      const pct = close != null && prevClose ? round2(((close - prevClose) / prevClose) * 100) : round2(r?.pct);
-      prevClose = close ?? prevClose;
-      return {
-        date: String(r?.date || r?.time || r?.t || ''),
-        open,
+      if (!date || !isValidCalendarDate(barDate) || close == null) return null;
+      const nonEmptyEnds = [r?.periodEndDate, r?.endDate, r?.periodEnd].filter(
+        (v) => v != null && String(v).trim() !== ''
+      );
+      const hasExplicitPeriodEnd = nonEmptyEnds.length > 0;
+      let periodEndDate = null;
+      if (hasExplicitPeriodEnd) {
+        const validatedEnds = [];
+        for (const cand of nonEmptyEnds) {
+          const vEnd = validatePeriodEndDate(barDate, cand, normExpTf, {
+            isPartial: r?.isPartial,
+            aggregatedFromDaily: r?.aggregatedFromDaily,
+          });
+          if (!vEnd) return null;
+          validatedEnds.push(vEnd);
+        }
+        if (new Set(validatedEnds).size !== 1) return null;
+        periodEndDate = validatedEnds[0];
+      }
+      const rawVol = toNullableNum(r?.vol ?? r?.volume ?? r?.v);
+      const rawAmt = toNullableNum(r?.amt ?? r?.amount);
+      const barUnit = r?.volumeUnit ?? r?.volUnit ?? r?.volume_unit ?? payloadVolumeUnit;
+      const volNorm = normalizeVolume({
+        symbol: parseOpts?.secid || parseOpts?.symbol || r?.symbol || r?.code || '',
+        provider: 'custom',
+        endpoint: 'custom_rest',
+        freq: normExpTf || 'day',
+        rawVolume: rawVol,
+        rawUnit: barUnit,
+        targetUnit: 'lot',
+        amount: rawAmt,
         close,
-        high,
-        low,
-        vol,
-        amt,
-        ampPct: open && high != null && low != null ? round2(((high - low) / open) * 100) : round2(r?.ampPct),
-        pct,
-        chg,
+      });
+      return {
+        idx,
+        sortKey: normalizeKlineSortKey(date),
+        date,
+        open: round2(r?.open ?? r?.o),
+        close,
+        high: round2(r?.high ?? r?.h),
+        low: round2(r?.low ?? r?.l),
+        // 严禁将缺失成交量/成交额补 0：明确区分 null（未知）与 0（明确返回零）
+        vol: volNorm.volume,
+        volumeUnit: volNorm.volumeUnit,
+        amt: rawAmt,
+        preClose: toNullableNum(r?.preClose),
+        rawAmpPct: round2(r?.ampPct),
+        rawPct: round2(r?.pct),
+        rawChg: round2(r?.chg),
         turnoverPct: round2(r?.turnoverPct),
+        ...(periodEndDate ? { periodEndDate } : {}),
+        ...(typeof r?.isPartial === 'boolean' ? { isPartial: r.isPartial } : {}),
+        ...(typeof r?.aggregatedFromDaily === 'boolean' ? { aggregatedFromDaily: r.aggregatedFromDaily } : {}),
       };
     })
-    .filter((k) => k.date && k.close != null);
+    .filter(Boolean);
+
+  let reordered = false;
+  for (let i = 1; i < normalized.length; i++) {
+    if (normalized[i - 1].sortKey.localeCompare(normalized[i].sortKey) > 0) {
+      reordered = true;
+      break;
+    }
+  }
+  normalized.sort((a, b) => a.sortKey.localeCompare(b.sortKey) || a.idx - b.idx);
+
+  let prevClose = null;
+  return normalized.map((item, i) => {
+    const baseClose = i === 0 ? (item.preClose != null && item.preClose > 0 ? item.preClose : null) : prevClose;
+    const chg =
+      item.close != null && baseClose != null
+        ? round2(item.close - baseClose)
+        : !reordered
+        ? item.rawChg
+        : null;
+    const pct =
+      item.close != null && baseClose != null && baseClose > 0
+        ? round2(((item.close - baseClose) / baseClose) * 100)
+        : !reordered
+        ? item.rawPct
+        : null;
+    const ampBase = baseClose && baseClose > 0 ? baseClose : item.open;
+    const ampPct =
+      ampBase && item.high != null && item.low != null
+        ? round2(((item.high - item.low) / ampBase) * 100)
+        : item.rawAmpPct;
+    prevClose = item.close ?? prevClose;
+    return {
+      date: item.date,
+      open: item.open,
+      close: item.close,
+      high: item.high,
+      low: item.low,
+      vol: item.vol,
+      volumeUnit: item.volumeUnit,
+      amt: item.amt,
+      ampPct,
+      pct,
+      chg,
+      turnoverPct: item.turnoverPct,
+      ...(item.periodEndDate ? { periodEndDate: item.periodEndDate } : {}),
+      ...(typeof item.isPartial === 'boolean' ? { isPartial: item.isPartial } : {}),
+      ...(typeof item.aggregatedFromDaily === 'boolean' ? { aggregatedFromDaily: item.aggregatedFromDaily } : {}),
+    };
+  });
 }
 
 async function fetchFreeTencentOrderBook(secid) {
-  const sym = secidToTencentSym(secid);
+  const inputCnInfo = classifyCnCode(secid);
+  const sym = inputCnInfo ? inputCnInfo.txCode : secidToTencentSym(secid);
   if (!sym || (!sym.startsWith('sh') && !sym.startsWith('sz') && !sym.startsWith('bj'))) {
     return null;
   }
@@ -785,11 +1358,17 @@ async function fetchFreeTencentOrderBook(secid) {
   });
   if (!res.ok) throw new Error(`Tencent HTTP ${res.status}`);
   const buf = Buffer.from(await res.arrayBuffer());
-  const text = new TextDecoder('gbk').decode(buf);
+  const text = new TextDecoder('gb18030').decode(buf);
   const parts = text.split('~');
   if (parts.length < 48) throw new Error('腾讯行情字段不足');
 
   const num = (idx) => toNullableNum(parts[idx]);
+  const rawCodeFromParts = String(parts[2] || '').trim();
+  const code = (/^\d{6}$/.test(rawCodeFromParts) ? rawCodeFromParts : null) || inputCnInfo?.code || secidToCode(secid);
+  const resolvedCnInfo = inputCnInfo || classifyCnCode(code);
+  const resolvedSecid = resolvedCnInfo ? resolvedCnInfo.emSecid : secid;
+  const name = String(parts[1] || code || '').trim();
+  const last = round2(num(3));
 
   const bids = [];
   for (let i = 0; i < 5; i++) {
@@ -814,13 +1393,85 @@ async function fetchFreeTencentOrderBook(secid) {
   const askSum = validAsks.reduce((acc, x) => acc + x.volume, 0);
   const weicha = validBids.length || validAsks.length ? bidSum - askSum : null;
   const weibi = weicha != null && bidSum + askSum > 0 ? round2((weicha / (bidSum + askSum)) * 100) : null;
+
+  // 成交额单位契约：parts[37] 为万元，缺省回退 parts[35] 第三段（元），统一输出 amountYuan（CNY）与 amountYi（亿元）
+  const slash35 = String(parts[35] || '').split('/');
   const amountWan = num(37);
+  const rawAmountYuan35 = slash35.length >= 3 ? toNullableNum(slash35[2]) : null;
+  let amountYuan = null;
+  let amountUnitSource = null;
+  if (amountWan != null && amountWan >= 0) {
+    amountYuan = round2(amountWan * 10000);
+    amountUnitSource = 'tencent_qt_wan';
+  } else if (rawAmountYuan35 != null && rawAmountYuan35 >= 0) {
+    amountYuan = round2(rawAmountYuan35);
+    amountUnitSource = 'tencent_qt_yuan_f35';
+  }
+  const amountYi = amountYuan != null ? round2(amountYuan / 1e8) : null;
+
+  // 成交量统一经 CN Volume Unit Contract 归一化为「手」（科创板 688/689 腾讯原字段为股，自动 ÷100）
+  const rawVol = num(6);
+  const volNorm =
+    rawVol != null
+      ? normalizeVolume({
+          symbol: resolvedSecid,
+          provider: 'tencent',
+          endpoint: 'qt_gtimg',
+          freq: 'snapshot',
+          rawVolume: rawVol,
+          targetUnit: 'lot',
+          amount: amountYuan,
+          close: last,
+        })
+      : null;
+  const volumeLots = volNorm?.volume != null ? Math.round(volNorm.volume) : null;
+
+  // 市值单位契约：经 cn-market-cap-contract 校验/自动标定，不可信时 fail-closed 返回 null
+  const rawFloatCap = num(44);
+  const rawTotalCap = num(45);
+  const totalCapCheck =
+    rawTotalCap != null && rawTotalCap > 0
+      ? normalizeSingleCapYi(rawTotalCap, last, resolvedSecid, 'tencent_qt_yi')
+      : null;
+  const floatCapCheck =
+    rawFloatCap != null && rawFloatCap > 0
+      ? normalizeSingleCapYi(rawFloatCap, last, resolvedSecid, 'tencent_qt_yi', {
+          isFloat: true,
+          refTotalCapYi: totalCapCheck?.capYi ?? null,
+        })
+      : null;
+  const totalCapYi = totalCapCheck && totalCapCheck.capYi != null ? round2(totalCapCheck.capYi) : null;
+  const circCapYi = floatCapCheck && floatCapCheck.capYi != null ? round2(floatCapCheck.capYi) : null;
+  const capUnitAudit =
+    totalCapCheck || floatCapCheck
+      ? {
+          unitStatus:
+            totalCapCheck?.unitStatus === 'degraded_unverified' || floatCapCheck?.unitStatus === 'degraded_unverified'
+              ? 'degraded_unverified'
+              : totalCapCheck?.unitStatus || floatCapCheck?.unitStatus || 'degraded_unverified',
+          scaleApplied: totalCapCheck?.scaleApplied ?? floatCapCheck?.scaleApplied ?? null,
+          totalCapStatus: totalCapCheck?.unitStatus || null,
+          circCapStatus: floatCapCheck?.unitStatus || null,
+          degradedReason:
+            (totalCapCheck && totalCapCheck.unitStatus === 'degraded_unverified' && totalCapCheck.degradedReason) ||
+            (floatCapCheck && floatCapCheck.unitStatus === 'degraded_unverified' && floatCapCheck.degradedReason) ||
+            null,
+          sourceTag: 'tencent-qt-orderbook',
+        }
+      : null;
+
+  const quoteTime = String(parts[30] || '').trim() || null;
+  const qdate = quoteTime && /^\d{8}/.test(quoteTime) ? quoteTime.slice(0, 8) : null;
 
   return {
-    secid,
-    code: parts[2] || secidToCode(secid),
-    name: parts[1] || secidToCode(secid),
-    last: round2(num(3)),
+    secid: resolvedSecid,
+    code,
+    name,
+    market: resolvedCnInfo?.market || null,
+    board: resolvedCnInfo?.board || null,
+    priceLimitPct: getCnBoardPriceLimitPct(resolvedSecid, name),
+    tencentSymbol: sym,
+    last,
     preClose: round2(num(4)),
     open: round2(num(5)),
     high: round2(num(33)),
@@ -828,15 +1479,24 @@ async function fetchFreeTencentOrderBook(secid) {
     chg: round2(num(31)),
     pct: round2(num(32)),
     avgPrice: round2(num(51)),
-    volumeLots: toNullableInt(parts[6]),
-    amountYi: amountWan != null ? round2(amountWan / 10000) : null,
+    volumeLots,
+    volumeUnit: 'lot',
+    amountYi,
+    amountYuan,
+    amountUnit: 'CNY',
+    amountUnitSource,
     outVol: toNullableInt(parts[7]),
     inVol: toNullableInt(parts[8]),
     turnoverPct: round2(num(38)),
     peTtm: round2(num(39)),
     amplitudePct: round2(num(43)),
-    circCapYi: round2(num(44)),
-    totalCapYi: round2(num(45)),
+    circCapYi,
+    floatCapYi: circCapYi,
+    totalCapYi,
+    marketCapUnit: 'yi_cny',
+    capUnitAudit,
+    quoteTime,
+    qdate,
     limitUp: round2(num(47)),
     limitDown: round2(num(48)),
     volumeRatio: round2(num(49)),
@@ -855,7 +1515,7 @@ async function fetchFreeTencentOrderBook(secid) {
 async function fetchFreeEastmoneyTicks(secid, limit = 24) {
   try {
     const url = `https://push2.eastmoney.com/api/qt/stock/details/get?fields1=f1,f2,f3,f4&fields2=f51,f52,f53,f54,f55&pos=-${Math.min(limit, 40)}&secid=${encodeURIComponent(secid)}`;
-    const json = await fetchJsonWithTimeout(url, { headers: DEFAULT_HEADERS }, 6000);
+    const json = await fetchEastmoneyJson(url, { headers: DEFAULT_HEADERS, timeoutMs: 6000 });
     const details = json?.data?.details || [];
     return details
       .map((line) => {
@@ -878,10 +1538,99 @@ async function fetchFreeEastmoneyTicks(secid, limit = 24) {
  * 生产路径：A 股实时快照报价路由（支持 WebSocket 优先 + 自定义 HTTP + 回退免费源）
  */
 async function routeCnQuotesBatch(cnSecids, defaultFetcher) {
+  const t0 = Date.now();
   const cfg = loadRawDataSourceConfig();
   const qCfg = cfg.cn_quotes;
   const list = (cnSecids || []).filter(isCnSecid);
   const resultMap = new Map();
+
+  if (isXueqiuQuotesActive(qCfg) && list.length > 0) {
+    let xqErr = null;
+    try {
+      const xqMap = await xueqiuService.fetchXueqiuBatchQuotes(list, { timeoutMs: qCfg.timeoutMs || 6500 });
+      for (const [secid, xq] of xqMap.entries()) {
+        // 雪球 A 股批量行情 volume 为「股」，经统一量纲契约换算为「手」（÷100）并标注 volumeUnit: 'lot'
+        const volNorm =
+          xq.volume != null
+            ? normalizeVolume({
+                symbol: secid,
+                provider: 'xueqiu',
+                endpoint: 'batch_quote',
+                freq: 'snapshot',
+                rawVolume: xq.volume,
+                targetUnit: 'lot',
+                amount: xq.amount,
+                close: xq.price,
+              })
+            : null;
+        const norm = normalizeCustomQuoteNode(
+          secid,
+          {
+            code: secidToCode(secid),
+            name: xq.name,
+            price: xq.price,
+            preClose: xq.preClose,
+            open: xq.open,
+            high: xq.high,
+            low: xq.low,
+            pct: xq.pct,
+            chg: xq.chg,
+            volume: volNorm ? volNorm.volume : null,
+            volumeUnit: 'lot',
+            amount: xq.amount,
+            amplitudePct: xq.amplitudePct,
+            turnoverPct: xq.turnoverPct,
+            volumeRatio: xq.volumeRatio,
+            peTtm: xq.peTtm,
+            pb: xq.pb,
+            totalCap: xq.marketCap,
+            quoteTime: xq.quoteTime ?? null,
+            quoteDate: xq.quoteDate ?? null,
+            barDate: xq.quoteDate ?? null,
+            quoteTimezone: xq.quoteTimezone || 'Asia/Shanghai',
+            marketStatus: xq.marketStatus || null,
+            marketStatusId: xq.marketStatusId ?? null,
+            provider: 'xueqiu_cookie',
+          },
+          'custom'
+        );
+        if (norm) {
+          norm.quoteNote = `雪球行情源 (${xq.delayDesc || '复用 Cookie'})`;
+          resultMap.set(secid, norm);
+        }
+      }
+    } catch (err) {
+      xqErr = err?.message || String(err);
+    }
+
+    const missing = list.filter((s) => !resultMap.has(s));
+    if (missing.length === 0) {
+      recordChannelOutcome('cn_quotes', true, Date.now() - t0, null);
+      return { map: resultMap, sourceTier: 'custom', sourceProvider: 'xueqiu_cookie', fallbackError: null };
+    }
+    if (!qCfg.fallbackOnError) {
+      recordChannelOutcome('cn_quotes', false, Date.now() - t0, xqErr ? 'XUEQIU_ERROR' : 'PARTIAL_MISSING');
+      return {
+        map: resultMap,
+        sourceTier: 'custom',
+        sourceProvider: 'xueqiu_cookie',
+        fallbackError: xqErr ? redactSecrets(xqErr, [qCfg.apiKey]) : null,
+      };
+    }
+    const fbMap = await defaultFetcher(missing).catch(() => new Map());
+    for (const [k, v] of fbMap.entries()) {
+      if (!resultMap.has(k)) resultMap.set(k, v);
+    }
+    recordChannelOutcome('cn_quotes', false, Date.now() - t0, xqErr ? 'XUEQIU_FALLBACK' : 'PARTIAL_FALLBACK', {
+      fallback: true,
+    });
+    return {
+      map: resultMap,
+      sourceTier: resultMap.size > fbMap.size ? 'mixed' : 'free',
+      sourceProvider: resultMap.size > fbMap.size ? 'xueqiu_cookie' : 'free',
+      fallbackError: xqErr ? redactSecrets(xqErr, [qCfg.apiKey]) : null,
+    };
+  }
 
   if (qCfg.mode === 'custom' && list.length > 0 && (qCfg.wsUrl || qCfg.quotePath || qCfg.preset === 'tushare_pro')) {
     const headers = buildAuthHeaders(qCfg);
@@ -925,19 +1674,38 @@ async function routeCnQuotesBatch(cnSecids, defaultFetcher) {
 
     const missing = list.filter((s) => !resultMap.has(s));
     if (missing.length === 0) {
+      recordChannelOutcome('cn_quotes', true, Date.now() - t0, null);
       return { map: resultMap, sourceTier: 'custom', fallbackError: null };
     }
     if (!qCfg.fallbackOnError) {
+      recordChannelOutcome('cn_quotes', false, Date.now() - t0, anyErr ? 'CUSTOM_QUOTE_ERROR' : 'PARTIAL_MISSING');
       return { map: resultMap, sourceTier: 'custom', fallbackError: anyErr ? redactSecrets(anyErr, [qCfg.apiKey]) : null };
     }
     const fbMap = await defaultFetcher(missing).catch(() => new Map());
     for (const [k, v] of fbMap.entries()) {
       if (!resultMap.has(k)) resultMap.set(k, v);
     }
+    recordChannelOutcome('cn_quotes', false, Date.now() - t0, anyErr ? 'CUSTOM_FALLBACK' : 'PARTIAL_FALLBACK', {
+      fallback: true,
+    });
     return { map: resultMap, sourceTier: resultMap.size > fbMap.size ? 'mixed' : 'free', fallbackError: anyErr ? redactSecrets(anyErr, [qCfg.apiKey]) : null };
   }
 
-  const defMap = await defaultFetcher(list).catch(() => new Map());
+  let defErr = null;
+  const defMap = await defaultFetcher(list).catch((err) => {
+    defErr = err;
+    return new Map();
+  });
+  if (defErr || (list.length > 0 && defMap.size === 0)) {
+    recordChannelOutcome(
+      'cn_quotes',
+      false,
+      Date.now() - t0,
+      defErr ? defErr.code || defErr.message || 'FETCH_ERROR' : 'EMPTY_QUOTES'
+    );
+  } else if (list.length > 0) {
+    recordChannelOutcome('cn_quotes', true, Date.now() - t0, null);
+  }
   return { map: defMap, sourceTier: 'free', fallbackError: null };
 }
 
@@ -945,9 +1713,42 @@ async function routeCnQuotesBatch(cnSecids, defaultFetcher) {
  * 生产路径：A 股分时图路由
  */
 async function routeCnIntraday(secid, defaultFetcher) {
+  const t0 = Date.now();
   const cfg = loadRawDataSourceConfig();
   const qCfg = cfg.cn_quotes;
-  if (isCnSecid(secid) && qCfg.mode === 'custom' && qCfg.baseUrl && qCfg.intradayPath) {
+  let xqFallbackError = null;
+  if (isCnSecid(secid) && isXueqiuQuotesActive(qCfg)) {
+    try {
+      const parsed = await xueqiuService.fetchXueqiuIntraday(secid, { timeoutMs: qCfg.timeoutMs || 6500 });
+      if (parsed && parsed.available && parsed.points.length > 0) {
+        recordChannelOutcome('cn_quotes', true, Date.now() - t0, null);
+        return {
+          ...parsed,
+          sourceTier: 'custom',
+          sourceProvider: 'xueqiu_cookie',
+          wsUrl: null,
+        };
+      }
+      throw new Error('雪球分时未返回有效分时点');
+    } catch (err) {
+      xqFallbackError = redactSecrets(err?.message || String(err), [qCfg.apiKey]);
+      recordChannelOutcome('cn_quotes', false, Date.now() - t0, 'XUEQIU_INTRADAY_FALLBACK', {
+        fallback: Boolean(qCfg.fallbackOnError),
+      });
+      if (!qCfg.fallbackOnError) {
+        return {
+          available: false,
+          barCount: 0,
+          preClose: null,
+          tradeDate: '',
+          points: [],
+          sourceTier: 'custom',
+          sourceProvider: 'xueqiu_cookie',
+          fallbackError: xqFallbackError,
+        };
+      }
+    }
+  } else if (isCnSecid(secid) && qCfg.mode === 'custom' && qCfg.baseUrl && qCfg.intradayPath) {
     try {
       const code = secidToCode(secid);
       const url = resolveTemplateUrl(qCfg.baseUrl, qCfg.intradayPath, {
@@ -959,6 +1760,7 @@ async function routeCnIntraday(secid, defaultFetcher) {
       const raw = await fetchJsonWithTimeout(url, { headers: buildAuthHeaders(qCfg) }, qCfg.timeoutMs || 6500, [qCfg.apiKey]);
       const parsed = parseCustomIntradayPayload(raw);
       if (parsed) {
+        recordChannelOutcome('cn_quotes', true, Date.now() - t0, null);
         return {
           ...parsed,
           sourceTier: 'custom',
@@ -967,43 +1769,377 @@ async function routeCnIntraday(secid, defaultFetcher) {
       }
       throw new Error('自定义分时接口未返回 points 数组');
     } catch (err) {
+      recordChannelOutcome('cn_quotes', false, Date.now() - t0, 'CUSTOM_INTRADAY_ERROR', {
+        fallback: Boolean(qCfg.fallbackOnError),
+      });
       if (!qCfg.fallbackOnError) {
         return { available: false, barCount: 0, preClose: null, tradeDate: '', points: [], sourceTier: 'custom', fallbackError: redactSecrets(err.message, [qCfg.apiKey]) };
       }
     }
   }
-  const defRes = await defaultFetcher();
-  return { ...defRes, sourceTier: 'free', wsUrl: safeClientWsUrl(qCfg) };
+  try {
+    const defRes = await defaultFetcher();
+    if (!xqFallbackError) {
+      recordChannelOutcome('cn_quotes', defRes?.available !== false, Date.now() - t0, defRes?.available === false ? 'EMPTY_INTRADAY' : null);
+    }
+    return { ...defRes, sourceTier: 'free', wsUrl: safeClientWsUrl(qCfg), ...(xqFallbackError ? { fallbackError: xqFallbackError } : {}) };
+  } catch (err) {
+    recordChannelOutcome('cn_quotes', false, Date.now() - t0, err?.code || err?.message || 'INTRADAY_ERROR');
+    throw err;
+  }
+}
+
+function parseAdjustmentBooleanFlag(val) {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') {
+    if (val === 1) return true;
+    if (val === 0) return false;
+    return 'invalid';
+  }
+  if (typeof val === 'string') {
+    const s = val.trim().toLowerCase();
+    if (!s) return null;
+    if (['true', '1', 'yes'].includes(s)) return true;
+    if (['false', '0', 'no'].includes(s)) return false;
+    return 'invalid';
+  }
+  return 'invalid';
+}
+
+function inspectCustomReplayAdjustment(raw) {
+  const states = new Set();
+  let hasInvalidOrAdjusted = false;
+  let hasExplicitUnverified = false;
+
+  const arr = Array.isArray(raw)
+    ? raw
+    : Array.isArray(raw?.klines)
+    ? raw.klines
+    : Array.isArray(raw?.bars)
+    ? raw.bars
+    : Array.isArray(raw?.data)
+    ? raw.data
+    : [];
+
+  const checkObj = (obj) => {
+    if (!obj || typeof obj !== 'object') return;
+    for (const key of ['adjustMode', 'adjust']) {
+      if (obj[key] !== undefined && obj[key] !== null && String(obj[key]).trim() !== '') {
+        const v = String(obj[key]).trim().toLowerCase();
+        if (['qfq', 'hfq', 'forward', 'backward', 'forward_adjusted', 'backward_adjusted', '1', '2'].includes(v)) {
+          states.add('adjusted');
+          hasInvalidOrAdjusted = true;
+        } else if (['unadjusted', 'unadjusted_asof', 'none', '0'].includes(v)) {
+          states.add('unadjusted');
+        } else if (v === 'unavailable') {
+          states.add('unavailable');
+        } else {
+          hasInvalidOrAdjusted = true;
+        }
+      }
+    }
+    if (obj.fqt !== undefined && obj.fqt !== null && String(obj.fqt).trim() !== '') {
+      const f = String(obj.fqt).trim().toLowerCase();
+      if (['1', '2', 'qfq', 'hfq'].includes(f)) {
+        states.add('adjusted');
+        hasInvalidOrAdjusted = true;
+      } else if (['0', 'none', 'unadjusted'].includes(f)) {
+        states.add('unadjusted');
+      } else {
+        hasInvalidOrAdjusted = true;
+      }
+    }
+    const adjFlag = parseAdjustmentBooleanFlag(obj.adjusted);
+    if (adjFlag === true) {
+      states.add('adjusted');
+      hasInvalidOrAdjusted = true;
+    } else if (adjFlag === false) {
+      states.add('unadjusted');
+    } else if (adjFlag === 'invalid') {
+      hasInvalidOrAdjusted = true;
+    }
+    const unadjFlag = parseAdjustmentBooleanFlag(obj.unadjusted);
+    if (unadjFlag === false) {
+      states.add('adjusted');
+      hasInvalidOrAdjusted = true;
+    } else if (unadjFlag === true) {
+      states.add('unadjusted');
+    } else if (unadjFlag === 'invalid') {
+      hasInvalidOrAdjusted = true;
+    }
+    for (const vKey of ['verified', 'verifiedUnadjusted']) {
+      if (obj[vKey] !== undefined && obj[vKey] !== null) {
+        if (typeof obj[vKey] !== 'boolean') {
+          hasInvalidOrAdjusted = true;
+        } else if (obj[vKey] === false) {
+          hasExplicitUnverified = true;
+        }
+      }
+    }
+  };
+
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    checkObj(raw);
+    if (raw.meta && typeof raw.meta === 'object') checkObj(raw.meta);
+    if (raw.quoteMeta && typeof raw.quoteMeta === 'object') checkObj(raw.quoteMeta);
+    if (raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data)) {
+      checkObj(raw.data);
+      if (raw.data.meta && typeof raw.data.meta === 'object') checkObj(raw.data.meta);
+    }
+    if (raw.klines?._klineMeta && typeof raw.klines._klineMeta === 'object') {
+      checkObj(raw.klines._klineMeta);
+    }
+  }
+  for (const item of arr) {
+    if (item && typeof item === 'object') {
+      checkObj(item);
+      if (item.meta && typeof item.meta === 'object') checkObj(item.meta);
+    }
+  }
+
+  if (states.has('unavailable') && (arr.length > 0 || states.has('adjusted') || states.has('unadjusted'))) {
+    hasInvalidOrAdjusted = true;
+  }
+  const onlyUnavailable =
+    states.has('unavailable') && arr.length === 0 && !states.has('adjusted') && !states.has('unadjusted');
+  if (hasExplicitUnverified && !onlyUnavailable) {
+    hasInvalidOrAdjusted = true;
+  }
+  const hasConflict =
+    (states.has('adjusted') && states.has('unadjusted')) ||
+    (states.has('unavailable') && (states.has('adjusted') || states.has('unadjusted')));
+  const rejected = hasInvalidOrAdjusted || states.has('adjusted') || hasConflict;
+  const metaConfirmedUnadjusted = !rejected && !hasExplicitUnverified && states.has('unadjusted');
+  const unavailable = !rejected && states.has('unavailable');
+  return { rejected, hasConflict, metaConfirmedUnadjusted, unavailable };
+}
+
+const CUSTOM_REPLAY_CUTOFF_KEYS = new Set(['end', 'asofdate', 'enddate']);
+const CUSTOM_REPLAY_CUTOFF_PLACEHOLDER_RE = /^\{(end|asofdate|enddate)\}$/i;
+
+function safeDecodePathSegment(seg) {
+  try {
+    return decodeURIComponent(String(seg || ''));
+  } catch {
+    return String(seg || '');
+  }
+}
+
+function hasUnadjustedPathSegment(pathname) {
+  return String(pathname || '')
+    .split('/')
+    .some((seg) => safeDecodePathSegment(seg).trim().toLowerCase() === 'unadjusted');
+}
+
+function validateCustomReplayKlineTemplate(effectiveTemplate, qCfg) {
+  if (!effectiveTemplate) {
+    return { enforcesCutoff: false, enforcesUnadjusted: false };
+  }
+  let parsed;
+  try {
+    parsed = new URL(effectiveTemplate, 'https://dummy.local');
+  } catch {
+    return { enforcesCutoff: false, enforcesUnadjusted: false };
+  }
+  let validCutoffCount = 0;
+  let hasCutoffConflict = false;
+  let validAdjustCount = 0;
+  let hasAdjustConflict = false;
+
+  for (const [rawKey, rawVal] of parsed.searchParams.entries()) {
+    const key = String(rawKey || '').trim().toLowerCase();
+    const val = String(rawVal ?? '').trim();
+    const valLower = val.toLowerCase();
+    if (CUSTOM_REPLAY_CUTOFF_KEYS.has(key)) {
+      if (CUSTOM_REPLAY_CUTOFF_PLACEHOLDER_RE.test(val)) {
+        validCutoffCount += 1;
+      } else {
+        hasCutoffConflict = true;
+      }
+    } else if (key === 'fqt') {
+      if (valLower === '{fqt}' || valLower === '0') {
+        validAdjustCount += 1;
+      } else {
+        hasAdjustConflict = true;
+      }
+    } else if (key === 'adjust') {
+      if (valLower === '{adjust}' || valLower === 'none' || valLower === '0') {
+        validAdjustCount += 1;
+      } else {
+        hasAdjustConflict = true;
+      }
+    }
+  }
+
+  const unadjustedPath = hasUnadjustedPathSegment(parsed.pathname);
+  const enforcesCutoff = !hasCutoffConflict && validCutoffCount >= 1;
+  const enforcesUnadjusted =
+    !hasAdjustConflict && (validAdjustCount >= 1 || unadjustedPath || qCfg?.supportsAsOfUnadjusted === true);
+  return { enforcesCutoff, enforcesUnadjusted };
+}
+
+function validateCustomReplayKlineResolvedUrl(resolvedUrl, asOfDate, qCfg) {
+  let parsed;
+  try {
+    parsed = new URL(resolvedUrl);
+  } catch {
+    return { ok: false, reason: '自定义 K 线接口解析后的回放 URL 格式无效，已拒收' };
+  }
+  const cutoffValues = [];
+  let validAdjustCount = 0;
+  let hasAdjustConflict = false;
+
+  for (const [rawKey, rawVal] of parsed.searchParams.entries()) {
+    const key = String(rawKey || '').trim().toLowerCase();
+    const val = String(rawVal ?? '').trim();
+    const valLower = val.toLowerCase();
+    if (CUSTOM_REPLAY_CUTOFF_KEYS.has(key)) {
+      cutoffValues.push(val);
+    } else if (key === 'fqt') {
+      if (valLower === '0') {
+        validAdjustCount += 1;
+      } else {
+        hasAdjustConflict = true;
+      }
+    } else if (key === 'adjust') {
+      if (valLower === 'none' || valLower === '0') {
+        validAdjustCount += 1;
+      } else {
+        hasAdjustConflict = true;
+      }
+    }
+  }
+
+  if (cutoffValues.length === 0) {
+    return { ok: false, reason: '自定义 K 线接口解析后的回放 URL 未包含有效截止日参数，已拒收' };
+  }
+  if (asOfDate) {
+    if (cutoffValues.some((v) => v !== asOfDate)) {
+      return { ok: false, reason: '自定义 K 线接口解析后的回放 URL 截止日参数缺失或存在冲突值，已拒收' };
+    }
+  } else if (cutoffValues.some((v) => !v) || new Set(cutoffValues).size !== 1) {
+    return { ok: false, reason: '自定义 K 线接口解析后的回放 URL 存在空值或冲突的截止日参数，已拒收' };
+  }
+
+  if (hasAdjustConflict) {
+    return { ok: false, reason: '自定义 K 线接口解析后的回放 URL 包含冲突或非法的复权参数，已拒收' };
+  }
+  const unadjustedPath = hasUnadjustedPathSegment(parsed.pathname);
+  if (validAdjustCount === 0 && !unadjustedPath && qCfg?.supportsAsOfUnadjusted !== true) {
+    return { ok: false, reason: '自定义 K 线接口解析后的回放 URL 未包含未复权参数，已拒收' };
+  }
+  return { ok: true };
 }
 
 /**
  * 生产路径：A 股多周期 K 线路由（支持自定义 klinePath 与 Tushare Pro 日线，缺失量额严格保留 null）
  */
-async function routeCnKlines(secid, timeframe, defaultFetcher) {
+async function routeCnKlines(secid, timeframe, defaultFetcher, options = {}) {
+  const t0 = Date.now();
   const cfg = loadRawDataSourceConfig();
   const qCfg = cfg.cn_quotes;
+  const asOfDate = options?.asOfDate ? String(options.asOfDate).trim().replace(/\//g, '-').slice(0, 10) : null;
+  const isReplay = Boolean(asOfDate || options?.replayOnly);
+  let hadCustomFallback = false;
   if (isCnSecid(secid) && qCfg.mode === 'custom') {
     const code = secidToCode(secid);
     const headers = buildAuthHeaders(qCfg);
     let customAttempted = false;
     try {
-      if (qCfg.klinePath && qCfg.baseUrl) {
-        customAttempted = true;
-        const url = resolveTemplateUrl(qCfg.baseUrl, qCfg.klinePath, {
-          secid,
-          code,
-          symbol: code,
-          tf: timeframe,
-          timeframe,
-          token: qCfg.apiKey || '',
-        });
-        const raw = await fetchJsonWithTimeout(url, { headers }, qCfg.timeoutMs || 6500, [qCfg.apiKey]);
-        const parsed = parseCustomKlinesPayload(raw);
-        if (!parsed) throw new Error('自定义 K 线接口未返回数组');
-        return parsed;
+      if (isXueqiuQuotesActive(qCfg)) {
+        // 历史回放态严禁走基于 Date.now() + qfq 的雪球实时锚点接口
+        if (!isReplay && ['day', 'week', '60m', '15m', '1m'].includes(timeframe)) {
+          customAttempted = true;
+          const bars = await xueqiuService.fetchXueqiuKlines(secid, timeframe, timeframe === 'week' ? 150 : 240, {
+            timeoutMs: qCfg.timeoutMs || 7000,
+          });
+          if (!Array.isArray(bars) || bars.length === 0) throw new Error('雪球 K 线返回为空');
+          recordChannelOutcome('cn_quotes', true, Date.now() - t0, null);
+          return bars;
+        }
+      } else if (qCfg.klinePath && (qCfg.baseUrl || /^https?:\/\//i.test(String(qCfg.klinePath).trim()))) {
+        const effectiveTemplate = stripUrlFragment(buildEffectiveTemplateUrl(qCfg.baseUrl, qCfg.klinePath));
+        const { enforcesCutoff, enforcesUnadjusted } = isReplay
+          ? validateCustomReplayKlineTemplate(effectiveTemplate, qCfg)
+          : { enforcesCutoff: true, enforcesUnadjusted: true };
+        if (!isReplay || (enforcesCutoff && enforcesUnadjusted)) {
+          customAttempted = true;
+          const rawResolvedUrl = resolveTemplateUrl(qCfg.baseUrl, qCfg.klinePath, {
+            secid,
+            code,
+            symbol: code,
+            tf: timeframe,
+            timeframe,
+            asOfDate: asOfDate || '',
+            end: asOfDate || '',
+            endDate: asOfDate || '',
+            fqt: isReplay ? '0' : '1',
+            adjust: isReplay ? 'none' : 'qfq',
+            ...(isReplay ? { replayOnly: '1' } : {}),
+            token: qCfg.apiKey || '',
+          });
+          let url = stripUrlFragment(rawResolvedUrl);
+          try {
+            const parsedUrl = new URL(url);
+            parsedUrl.hash = '';
+            url = parsedUrl.toString();
+          } catch {
+            url = stripUrlFragment(url);
+          }
+          if (/\{[^}]+\}/.test(url)) {
+            throw new Error('自定义 K 线接口 URL 包含未替换的模板占位符，已拒收');
+          }
+          if (isReplay) {
+            const finalCheck = validateCustomReplayKlineResolvedUrl(url, asOfDate, qCfg);
+            if (!finalCheck.ok) {
+              throw new Error(finalCheck.reason);
+            }
+          }
+          const raw = await fetchJsonWithTimeout(url, { headers }, qCfg.timeoutMs || 6500, [qCfg.apiKey]);
+          let adjCheck = null;
+          if (isReplay) {
+            adjCheck = inspectCustomReplayAdjustment(raw);
+            if (adjCheck.rejected) {
+              throw new Error(
+                adjCheck.hasConflict
+                  ? '自定义 K 线接口在历史回放模式下存在冲突的复权元数据，已拒收'
+                  : '自定义 K 线接口在历史回放模式下返回了复权数据，已拒收'
+              );
+            }
+          }
+          const parsed = parseCustomKlinesPayload(raw, timeframe, {
+            secid,
+            defaultVolumeUnit: qCfg?.volumeUnit || null,
+          });
+          if (!parsed) throw new Error('自定义 K 线接口未返回合法数组或周期口径不匹配');
+          if (isReplay) {
+            const verifiedUnadjusted = Boolean(
+              parsed.length > 0 && adjCheck?.metaConfirmedUnadjusted === true
+            );
+            Object.defineProperty(parsed, '_klineMeta', {
+              value: {
+                adjustMode:
+                  parsed.length === 0 && adjCheck?.unavailable
+                    ? 'unavailable'
+                    : verifiedUnadjusted
+                    ? 'unadjusted_asof'
+                    : 'unverified',
+                verifiedUnadjusted,
+                source: 'custom_rest',
+              },
+              enumerable: false,
+              configurable: true,
+            });
+          }
+          recordChannelOutcome('cn_quotes', true, Date.now() - t0, null);
+          return parsed;
+        }
       } else if (qCfg.preset === 'tushare_pro' && qCfg.apiKey && timeframe === 'day') {
         customAttempted = true;
         const tsUrl = qCfg.baseUrl || 'https://api.tushare.pro';
+        const tsParams = { ts_code: secidToTsCode(secid), limit: 300 };
+        if (asOfDate) tsParams.end_date = asOfDate.replace(/-/g, '');
         const raw = await fetchJsonWithTimeout(
           tsUrl,
           {
@@ -1012,7 +2148,7 @@ async function routeCnKlines(secid, timeframe, defaultFetcher) {
             body: JSON.stringify({
               api_name: 'daily',
               token: qCfg.apiKey,
-              params: { ts_code: secidToTsCode(secid), limit: 300 },
+              params: tsParams,
               fields: 'trade_date,open,high,low,close,pre_close,change,pct_chg,vol,amount',
             }),
           },
@@ -1024,7 +2160,7 @@ async function routeCnKlines(secid, timeframe, defaultFetcher) {
         }
         const f = raw.data.fields || [];
         const idx = (name) => f.indexOf(name);
-        return raw.data.items
+        const mapped = raw.data.items
           .map((row) => {
             const dRaw = String(row[idx('trade_date')] || '');
             const date = dRaw.length === 8 ? `${dRaw.slice(0, 4)}-${dRaw.slice(4, 6)}-${dRaw.slice(6, 8)}` : dRaw;
@@ -1033,16 +2169,29 @@ async function routeCnKlines(secid, timeframe, defaultFetcher) {
             const low = round2(row[idx('low')]);
             const close = round2(row[idx('close')]);
             const preClose = round2(row[idx('pre_close')]);
-            const vol = toNullableNum(row[idx('vol')]);
-            const amt = toNullableNum(row[idx('amount')]);
+            const rawVol = toNullableNum(row[idx('vol')]);
+            const rawAmt = toNullableNum(row[idx('amount')]);
+            const amtYuan = rawAmt != null ? Number((rawAmt * 1000).toFixed(2)) : null;
+            // Tushare daily raw `vol` is already in lots (手), `amount` in thousand CNY (千元).
+            const volNorm = normalizeVolume({
+              symbol: secid,
+              provider: 'tushare',
+              endpoint: 'daily',
+              freq: 'day',
+              rawVolume: rawVol,
+              targetUnit: 'lot',
+              amount: amtYuan,
+              close,
+            });
             return {
               date,
               open,
               close,
               high,
               low,
-              vol: vol != null ? vol * 100 : null,
-              amt: amt != null ? amt * 1000 : null,
+              vol: volNorm.volume,
+              volumeUnit: volNorm.volumeUnit,
+              amt: amtYuan,
               ampPct: preClose && high != null && low != null ? round2(((high - low) / preClose) * 100) : null,
               pct: round2(row[idx('pct_chg')]),
               chg: round2(row[idx('change')]),
@@ -1050,14 +2199,41 @@ async function routeCnKlines(secid, timeframe, defaultFetcher) {
             };
           })
           .reverse();
+        if (isReplay) {
+          Object.defineProperty(mapped, '_klineMeta', {
+            value: {
+              adjustMode: 'unadjusted_asof',
+              verifiedUnadjusted: true,
+              source: 'tushare_daily',
+            },
+            enumerable: false,
+            configurable: true,
+          });
+        }
+        recordChannelOutcome('cn_quotes', true, Date.now() - t0, null);
+        return mapped;
       }
-    } catch {
+    } catch (err) {
+      hadCustomFallback = true;
+      recordChannelOutcome('cn_quotes', false, Date.now() - t0, err?.code || 'KLINE_CUSTOM_ERROR', {
+        fallback: Boolean(customAttempted && qCfg.fallbackOnError),
+      });
       if (customAttempted && !qCfg.fallbackOnError) {
         return [];
       }
     }
   }
-  return defaultFetcher();
+  try {
+    const bars = await defaultFetcher();
+    if (!hadCustomFallback) {
+      const ok = Array.isArray(bars) && bars.length > 0;
+      recordChannelOutcome('cn_quotes', ok, Date.now() - t0, ok ? null : 'EMPTY_KLINES');
+    }
+    return bars;
+  } catch (err) {
+    recordChannelOutcome('cn_quotes', false, Date.now() - t0, err?.code || err?.message || 'KLINE_ERROR');
+    throw err;
+  }
 }
 
 async function fetchStockOrderBookAndTicks(secid) {
@@ -1078,55 +2254,63 @@ async function fetchStockOrderBookAndTicks(secid) {
   let customError = null;
 
   if (qCfg.mode === 'custom') {
-    const headers = buildAuthHeaders(qCfg);
-
-    // 1) 若配置了 wsUrl，优先从 WebSocket 实时订阅获取盘口/逐笔
-    if (qCfg.wsUrl) {
+    if (isCnSecid(secid) && isXueqiuQuotesActive(qCfg)) {
       try {
-        const wsSnap = await requestCnWsSnapshot(qCfg, secid, 1400);
-        if (wsSnap?.orderbook) customOb = wsSnap.orderbook;
-        if (wsSnap?.ticks) customTicks = wsSnap.ticks;
+        customOb = await xueqiuService.fetchXueqiuOrderBook(secid, { timeoutMs: qCfg.timeoutMs || 6500 });
       } catch (err) {
-        customError = redactSecrets(err.message, [qCfg.apiKey]);
+        customError = redactSecrets(err?.message || String(err), [qCfg.apiKey]);
       }
-    }
+    } else {
+      const headers = buildAuthHeaders(qCfg);
 
-    // 2) HTTP 自定义盘口
-    if (!customOb && qCfg.baseUrl && qCfg.orderbookPath) {
-      try {
-        const url = resolveTemplateUrl(qCfg.baseUrl, qCfg.orderbookPath, {
-          secid,
-          code,
-          symbol: code,
-          token: qCfg.apiKey || '',
-        });
-        const raw = await fetchJsonWithTimeout(url, { headers }, qCfg.timeoutMs || 6500, [qCfg.apiKey]);
-        const data = raw?.data && !Array.isArray(raw.data) ? raw.data : raw;
-        const ob = normalizeCustomOrderBookNode(secid, data, qCfg.preset, 'custom');
-        if (ob) customOb = ob;
-        else customError = '自定义盘口响应缺少 bids/asks 数组';
-      } catch (err) {
-        customError = redactSecrets(err.message, [qCfg.apiKey]);
-      }
-    }
-
-    // 3) HTTP 自定义逐笔
-    if (customTicks == null && qCfg.baseUrl && qCfg.tickPath) {
-      try {
-        const url = resolveTemplateUrl(qCfg.baseUrl, qCfg.tickPath, {
-          secid,
-          code,
-          symbol: code,
-          token: qCfg.apiKey || '',
-        });
-        const raw = await fetchJsonWithTimeout(url, { headers }, qCfg.timeoutMs || 6500, [qCfg.apiKey]);
-        const list = Array.isArray(raw) ? raw : Array.isArray(raw?.ticks) ? raw.ticks : Array.isArray(raw?.data) ? raw.data : null;
-        if (Array.isArray(list)) {
-          customTicks = list.slice(0, 50).map(normalizeCustomTick);
-          if (list.length === 0) customTicksValidEmpty = true;
+      // 1) 若配置了 wsUrl，优先从 WebSocket 实时订阅获取盘口/逐笔
+      if (qCfg.wsUrl) {
+        try {
+          const wsSnap = await requestCnWsSnapshot(qCfg, secid, 1400);
+          if (wsSnap?.orderbook) customOb = wsSnap.orderbook;
+          if (wsSnap?.ticks) customTicks = wsSnap.ticks;
+        } catch (err) {
+          customError = redactSecrets(err.message, [qCfg.apiKey]);
         }
-      } catch (err) {
-        customError = customError || redactSecrets(err.message, [qCfg.apiKey]);
+      }
+
+      // 2) HTTP 自定义盘口
+      if (!customOb && qCfg.baseUrl && qCfg.orderbookPath) {
+        try {
+          const url = resolveTemplateUrl(qCfg.baseUrl, qCfg.orderbookPath, {
+            secid,
+            code,
+            symbol: code,
+            token: qCfg.apiKey || '',
+          });
+          const raw = await fetchJsonWithTimeout(url, { headers }, qCfg.timeoutMs || 6500, [qCfg.apiKey]);
+          const data = raw?.data && !Array.isArray(raw.data) ? raw.data : raw;
+          const ob = normalizeCustomOrderBookNode(secid, data, qCfg.preset, 'custom');
+          if (ob) customOb = ob;
+          else customError = '自定义盘口响应缺少 bids/asks 数组';
+        } catch (err) {
+          customError = redactSecrets(err.message, [qCfg.apiKey]);
+        }
+      }
+
+      // 3) HTTP 自定义逐笔
+      if (customTicks == null && qCfg.baseUrl && qCfg.tickPath) {
+        try {
+          const url = resolveTemplateUrl(qCfg.baseUrl, qCfg.tickPath, {
+            secid,
+            code,
+            symbol: code,
+            token: qCfg.apiKey || '',
+          });
+          const raw = await fetchJsonWithTimeout(url, { headers }, qCfg.timeoutMs || 6500, [qCfg.apiKey]);
+          const list = Array.isArray(raw) ? raw : Array.isArray(raw?.ticks) ? raw.ticks : Array.isArray(raw?.data) ? raw.data : null;
+          if (Array.isArray(list)) {
+            customTicks = list.slice(0, 50).map(normalizeCustomTick);
+            if (list.length === 0) customTicksValidEmpty = true;
+          }
+        } catch (err) {
+          customError = customError || redactSecrets(err.message, [qCfg.apiKey]);
+        }
       }
     }
   }
@@ -1135,7 +2319,7 @@ async function fetchStockOrderBookAndTicks(secid) {
   if (!baseOb && (qCfg.mode !== 'custom' || qCfg.fallbackOnError)) {
     baseOb = await fetchFreeTencentOrderBook(secid).catch(() => null);
   }
-  const hasCustomTickSrc = Boolean(qCfg.mode === 'custom' && (qCfg.tickPath || qCfg.wsUrl));
+  const hasCustomTickSrc = Boolean(qCfg.mode === 'custom' && !isXueqiuQuotesActive(qCfg) && (qCfg.tickPath || qCfg.wsUrl));
   const allowFreeTicks = customTicks == null && !customTicksValidEmpty && (!hasCustomTickSrc || qCfg.fallbackOnError);
   const freeTicks = allowFreeTicks ? await fetchFreeEastmoneyTicks(secid, 28) : null;
   const ticks = customTicks ?? freeTicks ?? [];
@@ -1275,9 +2459,107 @@ async function fetchShortTermChips(secid) {
 }
 
 async function routeShortTermSprite(defaultFetcher, pageSize = 40, sideFilter = 'all') {
+  const t0 = Date.now();
   const cfg = loadRawDataSourceConfig();
   const stCfg = cfg.cn_short_term;
-  if (stCfg.mode === 'custom' && stCfg.baseUrl && stCfg.spritePath) {
+  let xqFallbackError = null;
+  let customFallback = false;
+  if (isXueqiuShortTermActive(stCfg)) {
+    try {
+      const fetchSize = Math.min(40, Math.max(15, Number(pageSize) || 25));
+      const hot = await xueqiuService.fetchXueqiuHotStocks('cn', fetchSize, { timeoutMs: stCfg.timeoutMs || 6500 });
+      const rawItems = Array.isArray(hot?.items) ? hot.items : [];
+      if (rawItems.length === 0) {
+        throw new Error('雪球人气热股榜返回为空');
+      }
+      const nowTime = nowOffsetISO().slice(11, 19);
+      const mapped = rawItems
+        .filter((it) => it && it.secid && isCnSecid(it.secid))
+        .map((it) => {
+          const pct = round2(it.pct);
+          const price = round2(it.price);
+          const inc = toNullableNum(it.increment);
+          const heatVal = toNullableNum(it.heatValue);
+          const isBear = pct != null && pct <= -2;
+          const side = isBear ? 'bear' : 'bull';
+          let typeLabel = '雪球人气热股';
+          let typeLabelEn = 'Xueqiu Hot Stock';
+          const nearLimitThresh = Number((getCnBoardPriceLimitPct(it.secid, it.name) - 0.5).toFixed(2));
+          if (pct != null && pct >= nearLimitThresh) {
+            typeLabel = '雪球热度·封/逼涨停';
+            typeLabelEn = 'Xueqiu Hot · Near Limit-Up';
+          } else if (pct != null && pct <= -nearLimitThresh) {
+            typeLabel = '雪球热度·逼近跌停';
+            typeLabelEn = 'Xueqiu Hot · Near Limit-Down';
+          } else if (inc != null && inc > 0) {
+            typeLabel = '雪球热度·关注度飙升';
+            typeLabelEn = 'Xueqiu Hot · Attention Surge';
+          } else if (isBear) {
+            typeLabel = '雪球热度·高位回落';
+            typeLabelEn = 'Xueqiu Hot · Pullback';
+          }
+          const infoParts = [
+            `雪球人气#${it.rank}`,
+            heatVal != null ? `热度 ${heatVal}` : '',
+            inc != null ? `增量 ${inc > 0 ? '+' : ''}${inc}` : '',
+            it.tag ? it.tag : '',
+          ].filter(Boolean);
+          return {
+            id: `xq-hot-${it.xueqiuSymbol || it.secid}-${it.rank}`,
+            time: nowTime,
+            code: secidToCode(it.secid),
+            secid: it.secid,
+            name: String(it.name || secidToCode(it.secid)),
+            typeCode: 9000 + Math.min(99, Number(it.rank) || 0),
+            typeLabel,
+            typeLabelEn,
+            side,
+            sourceTag: '雪球热度',
+            infoRaw: infoParts.join(' · '),
+            price,
+            pct,
+          };
+        })
+        .filter((item) => {
+          if (sideFilter === 'bull') return item.side === 'bull';
+          if (sideFilter === 'bear') return item.side === 'bear';
+          if (sideFilter === 'limit') {
+            const thresh = Number((getCnBoardPriceLimitPct(item.secid, item.name) - 0.5).toFixed(2));
+            return item.pct != null && Math.abs(item.pct) >= thresh;
+          }
+          return true;
+        })
+        .slice(0, pageSize);
+
+      recordChannelOutcome('cn_short_term', true, Date.now() - t0, null);
+      return {
+        ok: true,
+        sourceTier: 'custom',
+        sourceProvider: 'xueqiu_short_term',
+        sourceLabel: '雪球短线热度源（人气热股/关注度异动）',
+        totalCount: mapped.length,
+        fetchedAt: nowOffsetISO(),
+        items: mapped,
+      };
+    } catch (err) {
+      xqFallbackError = redactSecrets(err?.message || String(err), [stCfg.apiKey]);
+      customFallback = true;
+      recordChannelOutcome('cn_short_term', false, Date.now() - t0, 'XUEQIU_SPRITE_FALLBACK', {
+        fallback: Boolean(stCfg.fallbackOnError),
+      });
+      if (!stCfg.fallbackOnError) {
+        return {
+          ok: false,
+          sourceTier: 'custom',
+          sourceProvider: 'xueqiu_short_term',
+          totalCount: 0,
+          fetchedAt: nowOffsetISO(),
+          items: [],
+          fallbackError: xqFallbackError,
+        };
+      }
+    }
+  } else if (stCfg.mode === 'custom' && stCfg.baseUrl && stCfg.spritePath) {
     try {
       const url = resolveTemplateUrl(stCfg.baseUrl, stCfg.spritePath, {
         side: sideFilter,
@@ -1291,7 +2573,11 @@ async function routeShortTermSprite(defaultFetcher, pageSize = 40, sideFilter = 
           id: String(r.id || `csp-${i}-${Date.now()}`),
           time: String(r.time || '--:--:--'),
           code: String(r.code || ''),
-          secid: String(r.secid || (String(r.code || '').startsWith('6') ? `1.${r.code}` : `0.${r.code}`)),
+          secid: String(
+            (r.secid ? toEmSecid(r.secid) || r.secid : '') ||
+              toEmSecid(r.code) ||
+              (String(r.code || '').startsWith('6') || String(r.code || '').startsWith('900') ? `1.${r.code}` : `0.${r.code}`)
+          ),
           name: String(r.name || r.code || ''),
           typeCode: toNullableInt(r.typeCode) ?? 0,
           typeLabel: String(r.typeLabel || r.signal || '异动'),
@@ -1301,6 +2587,7 @@ async function routeShortTermSprite(defaultFetcher, pageSize = 40, sideFilter = 
           price: round2(r.price),
           pct: round2(r.pct),
         }));
+        recordChannelOutcome('cn_short_term', true, Date.now() - t0, null);
         return {
           ok: true,
           sourceTier: 'custom',
@@ -1311,10 +2598,15 @@ async function routeShortTermSprite(defaultFetcher, pageSize = 40, sideFilter = 
       }
       throw new Error('自定义短线精灵未返回有效数组');
     } catch (err) {
+      customFallback = true;
+      recordChannelOutcome('cn_short_term', false, Date.now() - t0, 'CUSTOM_SPRITE_ERROR', {
+        fallback: Boolean(stCfg.fallbackOnError),
+      });
       if (!stCfg.fallbackOnError) {
         return {
           ok: false,
           sourceTier: 'custom',
+          sourceProvider: undefined,
           totalCount: 0,
           fetchedAt: nowOffsetISO(),
           items: [],
@@ -1323,13 +2615,38 @@ async function routeShortTermSprite(defaultFetcher, pageSize = 40, sideFilter = 
       }
     }
   }
-  const defRes = await defaultFetcher(pageSize, sideFilter);
-  return { ...defRes, sourceTier: 'free' };
+  try {
+    const defRes = await defaultFetcher(pageSize, sideFilter);
+    if (!customFallback) {
+      recordChannelOutcome('cn_short_term', defRes?.ok !== false, Date.now() - t0, defRes?.ok === false ? 'SPRITE_EMPTY' : null);
+    }
+    return { ...defRes, sourceTier: 'free', ...(xqFallbackError ? { fallbackError: xqFallbackError } : {}) };
+  } catch (err) {
+    recordChannelOutcome('cn_short_term', false, Date.now() - t0, err?.code || err?.message || 'SPRITE_ERROR');
+    throw err;
+  }
 }
 
 async function routeShortTermAuction(defaultFetcher) {
+  const t0 = Date.now();
   const cfg = loadRawDataSourceConfig();
   const stCfg = cfg.cn_short_term;
+  if (isXueqiuShortTermActive(stCfg)) {
+    try {
+      const defRes = await defaultFetcher();
+      recordChannelOutcome('cn_short_term', defRes?.ok !== false, Date.now() - t0, defRes?.ok === false ? 'AUCTION_ERROR' : null);
+      return {
+        ...defRes,
+        sourceTier: 'free',
+        supplementedBy: 'eastmoney_official',
+        sourceNote: '雪球短线模式下，涨跌停/竞价由东财官方免费源自动补位',
+      };
+    } catch (err) {
+      recordChannelOutcome('cn_short_term', false, Date.now() - t0, err?.code || err?.message || 'AUCTION_ERROR');
+      throw err;
+    }
+  }
+  let customFallback = false;
   if (stCfg.mode === 'custom' && stCfg.baseUrl && stCfg.auctionPath) {
     try {
       const url = resolveTemplateUrl(stCfg.baseUrl, stCfg.auctionPath, { token: stCfg.apiKey || '' });
@@ -1337,7 +2654,11 @@ async function routeShortTermAuction(defaultFetcher) {
       const customItems = getByJsonPath(raw, stCfg.jsonPaths?.auctionItems || 'items') ?? raw?.items ?? raw?.openMovers ?? raw?.auctionSeals;
       if (Array.isArray(customItems) || Array.isArray(raw?.topSealAmount) || Array.isArray(raw?.topSealRatio)) {
         const normItem = (s) => ({
-          secid: String(s.secid || (String(s.code || '').startsWith('6') ? `1.${s.code}` : `0.${s.code}`)),
+          secid: String(
+            (s.secid ? toEmSecid(s.secid) || s.secid : '') ||
+              toEmSecid(s.code) ||
+              (String(s.code || '').startsWith('6') || String(s.code || '').startsWith('900') ? `1.${s.code}` : `0.${s.code}`)
+          ),
           code: String(s.code || ''),
           name: String(s.name || s.code || ''),
           price: round2(s.price),
@@ -1369,6 +2690,7 @@ async function routeShortTermAuction(defaultFetcher) {
               .filter((x) => x.sealRatioPct != null)
               .sort((a, b) => b.sealRatioPct - a.sealRatioPct)
               .slice(0, 10);
+        recordChannelOutcome('cn_short_term', true, Date.now() - t0, null);
         return {
           ok: true,
           sourceTier: 'custom',
@@ -1381,6 +2703,10 @@ async function routeShortTermAuction(defaultFetcher) {
       }
       throw new Error('自定义竞价接口未返回有效数组');
     } catch (err) {
+      customFallback = true;
+      recordChannelOutcome('cn_short_term', false, Date.now() - t0, 'CUSTOM_AUCTION_ERROR', {
+        fallback: Boolean(stCfg.fallbackOnError),
+      });
       if (!stCfg.fallbackOnError) {
         return {
           ok: false,
@@ -1395,13 +2721,40 @@ async function routeShortTermAuction(defaultFetcher) {
       }
     }
   }
-  const defRes = await defaultFetcher();
-  return { ...defRes, sourceTier: 'free' };
+  try {
+    const defRes = await defaultFetcher();
+    if (!customFallback) {
+      recordChannelOutcome('cn_short_term', defRes?.ok !== false, Date.now() - t0, defRes?.ok === false ? 'AUCTION_ERROR' : null);
+    }
+    return { ...defRes, sourceTier: 'free' };
+  } catch (err) {
+    recordChannelOutcome('cn_short_term', false, Date.now() - t0, err?.code || err?.message || 'AUCTION_ERROR', {
+      fallback: customFallback,
+    });
+    throw err;
+  }
 }
 
 async function routeShortTermLhb(defaultFetcher, daysBack = 14) {
+  const t0 = Date.now();
   const cfg = loadRawDataSourceConfig();
   const stCfg = cfg.cn_short_term;
+  if (isXueqiuShortTermActive(stCfg)) {
+    try {
+      const defRes = await defaultFetcher(daysBack);
+      recordChannelOutcome('cn_short_term', defRes?.ok !== false, Date.now() - t0, defRes?.ok === false ? 'LHB_ERROR' : null);
+      return {
+        ...defRes,
+        sourceTier: 'free',
+        supplementedBy: 'eastmoney_official',
+        sourceNote: '雪球短线模式下，龙虎榜席位由东财官方免费源自动补位',
+      };
+    } catch (err) {
+      recordChannelOutcome('cn_short_term', false, Date.now() - t0, err?.code || err?.message || 'LHB_ERROR');
+      throw err;
+    }
+  }
+  let customFallback = false;
   if (stCfg.mode === 'custom' && stCfg.baseUrl && stCfg.lhbPath) {
     try {
       const url = resolveTemplateUrl(stCfg.baseUrl, stCfg.lhbPath, {
@@ -1412,7 +2765,11 @@ async function routeShortTermLhb(defaultFetcher, daysBack = 14) {
       const list = getByJsonPath(raw, stCfg.jsonPaths?.lhbItems || 'items') ?? raw?.items ?? raw?.data;
       if (Array.isArray(list)) {
         const items = list.map((r) => ({
-          secid: String(r.secid || (String(r.code || '').startsWith('6') ? `1.${r.code}` : `0.${r.code}`)),
+          secid: String(
+            (r.secid ? toEmSecid(r.secid) || r.secid : '') ||
+              toEmSecid(r.code) ||
+              (String(r.code || '').startsWith('6') || String(r.code || '').startsWith('900') ? `1.${r.code}` : `0.${r.code}`)
+          ),
           code: String(r.code || ''),
           name: String(r.name || r.code || ''),
           date: String(r.date || nowOffsetISO().slice(0, 10)),
@@ -1427,6 +2784,7 @@ async function routeShortTermLhb(defaultFetcher, daysBack = 14) {
           tags: Array.isArray(r.tags) ? r.tags.map(String) : ['自定义龙虎榜'],
           seats: Array.isArray(r.seats) ? r.seats : null,
         }));
+        recordChannelOutcome('cn_short_term', true, Date.now() - t0, null);
         return {
           ok: true,
           sourceTier: 'custom',
@@ -1438,6 +2796,10 @@ async function routeShortTermLhb(defaultFetcher, daysBack = 14) {
       }
       throw new Error('自定义龙虎榜接口未返回有效数组');
     } catch (err) {
+      customFallback = true;
+      recordChannelOutcome('cn_short_term', false, Date.now() - t0, 'CUSTOM_LHB_ERROR', {
+        fallback: Boolean(stCfg.fallbackOnError),
+      });
       if (!stCfg.fallbackOnError) {
         return {
           ok: false,
@@ -1451,8 +2813,18 @@ async function routeShortTermLhb(defaultFetcher, daysBack = 14) {
       }
     }
   }
-  const defRes = await defaultFetcher(daysBack);
-  return { ...defRes, sourceTier: 'free' };
+  try {
+    const defRes = await defaultFetcher(daysBack);
+    if (!customFallback) {
+      recordChannelOutcome('cn_short_term', defRes?.ok !== false, Date.now() - t0, defRes?.ok === false ? 'LHB_ERROR' : null);
+    }
+    return { ...defRes, sourceTier: 'free' };
+  } catch (err) {
+    recordChannelOutcome('cn_short_term', false, Date.now() - t0, err?.code || err?.message || 'LHB_ERROR', {
+      fallback: customFallback,
+    });
+    throw err;
+  }
 }
 
 // ============================================================================
@@ -1553,6 +2925,7 @@ async function fetchCustomPulledNews() {
 }
 
 async function mergeRoutedNewsFeeds(defaultLiveNewsOrFn = [], defaultCatalystsOrFn = [], rssFetcher = null) {
+  const t0 = Date.now();
   const cfg = loadRawDataSourceConfig();
   const nf = cfg.news_feeds;
   const webhookItems = nf.webhookEnabled !== false ? loadIngestedFeeds() : [];
@@ -1591,6 +2964,14 @@ async function mergeRoutedNewsFeeds(defaultLiveNewsOrFn = [], defaultCatalystsOr
     (a, b) => (b.timestamp || 0) - (a.timestamp || 0)
   );
   const catalysts = [...communityPosts, ...defaultCatalysts].slice(0, 30);
+
+  if (pulled.liveStatus === 'error' || pulled.communityStatus === 'error') {
+    recordChannelOutcome('news_feeds', false, Date.now() - t0, 'NEWS_POLL_ERROR', {
+      fallback: nf.fallbackOnError !== false,
+    });
+  } else {
+    recordChannelOutcome('news_feeds', true, Date.now() - t0, null);
+  }
 
   return {
     liveNews,
@@ -1641,6 +3022,7 @@ async function routeCryptoTickers(pairs, defaultFetcher) {
 }
 
 async function routeGlobalEquityQuotes(items, defaultFetcher) {
+  const t0 = Date.now();
   const cfg = loadRawDataSourceConfig();
   const gc = cfg.global_markets || {};
   const list = Array.isArray(items) ? items : [];
@@ -1656,6 +3038,7 @@ async function routeGlobalEquityQuotes(items, defaultFetcher) {
     const base = gc.proxyUrl || gc.baseUrl || '';
     const map = new Map();
     const targetItems = list.filter((it) => it.marketKind === 'US' || gc.preset === 'custom_global').slice(0, 18);
+    let customErr = null;
 
     await Promise.all(
       targetItems.map(async (it) => {
@@ -1670,6 +3053,9 @@ async function routeGlobalEquityQuotes(items, defaultFetcher) {
               [gc.apiKey]
             );
             if (d?.error || toNullableNum(d?.c) == null || Number(d.c) <= 0) return;
+            const fhTz = it.marketKind === 'US' ? 'America/New_York' : 'UTC';
+            const fhQuoteTime = parseVerifiableTimestampToIso(d.t, fhTz);
+            const fhQuoteDate = fhQuoteTime ? fhQuoteTime.slice(0, 10) : null;
             map.set(it.secid, {
               price: round2(d.c),
               chg: round2(d.d),
@@ -1679,6 +3065,11 @@ async function routeGlobalEquityQuotes(items, defaultFetcher) {
               open: round2(d.o),
               preClose: round2(d.pc),
               volume: null,
+              quoteTime: fhQuoteTime,
+              quoteDate: fhQuoteDate,
+              barDate: fhQuoteDate,
+              quoteTimezone: fhTz,
+              provider: 'finnhub',
               sourceTier: 'custom',
             });
           } else if (gc.preset === 'polygon' && gc.apiKey) {
@@ -1702,6 +3093,11 @@ async function routeGlobalEquityQuotes(items, defaultFetcher) {
               const pct =
                 toNullableNum(tkr?.todaysChangePerc) ??
                 (snapPrevClose > 0 ? round2(((snapPrice - snapPrevClose) / snapPrevClose) * 100) : null);
+              const polyQuoteTime = parseVerifiableTimestampToIso(
+                tkr?.lastTrade?.t ?? tkr?.updated ?? tkr?.min?.t ?? null,
+                'America/New_York'
+              );
+              const polyQuoteDate = polyQuoteTime ? polyQuoteTime.slice(0, 10) : null;
               map.set(it.secid, {
                 price: round2(snapPrice),
                 close: round2(snapPrice),
@@ -1712,6 +3108,11 @@ async function routeGlobalEquityQuotes(items, defaultFetcher) {
                 chg: round2(chg),
                 pct: round2(pct),
                 volume: toNullableNum(tkr?.day?.v),
+                quoteTime: polyQuoteTime,
+                quoteDate: polyQuoteDate,
+                barDate: polyQuoteDate,
+                quoteTimezone: 'America/New_York',
+                provider: 'polygon_snapshot',
                 sourceTier: 'custom',
               });
             } else {
@@ -1727,12 +3128,11 @@ async function routeGlobalEquityQuotes(items, defaultFetcher) {
               if (!r || toNullableNum(r.c) == null) return;
               const closePrice = round2(r.c);
               const openPrice = round2(r.o);
+              const polyPrevQuoteTime = parseVerifiableTimestampToIso(r.t, 'UTC');
               const barDate =
                 typeof r.t === 'number' && Number.isFinite(r.t)
                   ? new Date(r.t).toISOString().slice(0, 10)
-                  : typeof r.date === 'string'
-                  ? r.date.slice(0, 10)
-                  : null;
+                  : parseVerifiableQuoteDate(r.date) || null;
               map.set(it.secid, {
                 price: closePrice,
                 close: closePrice,
@@ -1740,6 +3140,11 @@ async function routeGlobalEquityQuotes(items, defaultFetcher) {
                 high: round2(r.h),
                 low: round2(r.l),
                 barDate,
+                quoteDate: barDate,
+                quoteTime: polyPrevQuoteTime,
+                quoteTimezone: 'UTC',
+                isPrevClose: true,
+                provider: 'polygon_prev',
                 preClose: null,
                 chg: null,
                 pct: null,
@@ -1759,6 +3164,7 @@ async function routeGlobalEquityQuotes(items, defaultFetcher) {
             );
             const gq = d?.['Global Quote'];
             if (!gq || toNullableNum(gq['05. price']) == null) return;
+            const avDate = parseVerifiableQuoteDate(gq['07. latest trading day']);
             map.set(it.secid, {
               price: round2(gq['05. price']),
               open: round2(gq['02. open']),
@@ -1768,6 +3174,11 @@ async function routeGlobalEquityQuotes(items, defaultFetcher) {
               chg: round2(gq['09. change']),
               pct: round2(String(gq['10. change percent'] || '').replace('%', '')),
               volume: toNullableNum(gq['06. volume']),
+              quoteTime: null,
+              quoteDate: avDate,
+              barDate: avDate,
+              quoteTimezone: 'America/New_York',
+              provider: 'alpha_vantage',
               sourceTier: 'custom',
             });
           } else if (gc.preset === 'custom_global' && base) {
@@ -1775,6 +3186,19 @@ async function routeGlobalEquityQuotes(items, defaultFetcher) {
             const raw = await fetchJsonWithTimeout(url, { headers }, timeout, [gc.apiKey]);
             const d = raw?.data && !Array.isArray(raw.data) ? raw.data : raw;
             if (d && toNullableNum(d.price ?? d.last ?? d.c) != null) {
+              const cgTz =
+                typeof d.quoteTimezone === 'string' && d.quoteTimezone.trim()
+                  ? d.quoteTimezone.trim()
+                  : it.marketKind === 'US'
+                  ? 'America/New_York'
+                  : 'UTC';
+              const cgQuoteTime = parseVerifiableTimestampToIso(
+                d.quoteTime ?? d.timestamp ?? d.ts ?? d.tradeTime ?? d.time ?? null,
+                cgTz
+              );
+              const cgQuoteDate =
+                parseVerifiableQuoteDate(d.barDate ?? d.quoteDate ?? d.tradeDate ?? d.date) ||
+                (cgQuoteTime ? cgQuoteTime.slice(0, 10) : null);
               map.set(it.secid, {
                 price: round2(d.price ?? d.last ?? d.c),
                 open: round2(d.open ?? d.o),
@@ -1784,27 +3208,49 @@ async function routeGlobalEquityQuotes(items, defaultFetcher) {
                 chg: round2(d.chg ?? d.d),
                 pct: round2(d.pct ?? d.dp),
                 volume: toNullableNum(d.volume ?? d.v),
+                quoteTime: cgQuoteTime,
+                quoteDate: cgQuoteDate,
+                barDate: cgQuoteDate,
+                quoteTimezone: cgTz,
+                provider: 'custom_global',
                 sourceTier: 'custom',
               });
             }
           }
-        } catch {
-          // handled below via fallbackOnError
+        } catch (err) {
+          customErr = err?.code || err?.message || 'GLOBAL_CUSTOM_ERROR';
         }
       })
     );
 
     const missing = list.filter((it) => !map.has(it.secid));
-    if (missing.length === 0) return map;
-    if (!gc.fallbackOnError) return map;
+    if (missing.length === 0) {
+      recordChannelOutcome('global_markets', true, Date.now() - t0, null);
+      return map;
+    }
+    if (!gc.fallbackOnError) {
+      recordChannelOutcome('global_markets', false, Date.now() - t0, customErr || 'PARTIAL_MISSING');
+      return map;
+    }
     const fbMap = await defaultFetcher(missing).catch(() => new Map());
     for (const [k, v] of fbMap.entries()) {
       if (!map.has(k)) map.set(k, v);
     }
+    recordChannelOutcome('global_markets', false, Date.now() - t0, customErr || 'GLOBAL_FALLBACK', { fallback: true });
     return map;
   }
 
-  return defaultFetcher(list);
+  let defErr = null;
+  const defMap = await defaultFetcher(list).catch((err) => {
+    defErr = err;
+    return new Map();
+  });
+  if (defErr || (list.length > 0 && defMap.size === 0)) {
+    recordChannelOutcome('global_markets', false, Date.now() - t0, defErr ? defErr.code || defErr.message : 'EMPTY_GLOBAL_QUOTES');
+  } else if (list.length > 0) {
+    recordChannelOutcome('global_markets', true, Date.now() - t0, null);
+  }
+  return defMap;
 }
 
 // ============================================================================
@@ -1840,10 +3286,9 @@ async function testChannelConnection(rawChannelId, draftPatch = null) {
         return res;
       }
       if (channelId === 'cn_short_term') {
-        const json = await fetchJsonWithTimeout(
+        const json = await fetchEastmoneyJson(
           'https://push2ex.eastmoney.com/getAllStockChanges?type=8201,8193,4&pageindex=0&pagesize=5&ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wzchanges',
-          { headers: DEFAULT_HEADERS },
-          6500
+          { headers: DEFAULT_HEADERS, timeoutMs: 6500 }
         );
         const latencyMs = Date.now() - startedAt;
         const count = (json?.data?.allstock || []).length;
@@ -1902,10 +3347,9 @@ async function testChannelConnection(rawChannelId, draftPatch = null) {
           recordChannelCheck(channelId, res);
           return res;
         }
-        const json = await fetchJsonWithTimeout(
+        const json = await fetchEastmoneyJson(
           'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&fields=f2,f12,f14&secids=101.GC00Y,105.NVDA',
-          { headers: DEFAULT_HEADERS },
-          6500
+          { headers: DEFAULT_HEADERS, timeoutMs: 6500 }
         );
         const latencyMs = Date.now() - startedAt;
         const sample = (json?.data?.diff || []).find((x) => x && x.f2 !== '-' && x.f2 != null);
@@ -1932,7 +3376,111 @@ async function testChannelConnection(rawChannelId, draftPatch = null) {
     const sampleVars = { secid: '0.300308', code: '300308', symbol: '300308', tf: 'day', timeframe: 'day', side: 'all', limit: 5, days: 7, token: ch.apiKey || '' };
 
     if (channelId === 'cn_quotes') {
-      if (ch.preset === 'tushare_pro') {
+      if (ch.preset === 'xueqiu_cookie') {
+        const xqCfg = xueqiuService.getSafeConfig();
+        if (!xqCfg.allowed) {
+          throw new Error('当前商业版/开源版已禁用雪球社区数据源（仅限本地个人研究版使用）');
+        }
+        if (!xqCfg.hasCookie) {
+          const latencyMs = Date.now() - startedAt;
+          const res = {
+            ok: false,
+            channel: channelId,
+            mode: 'custom',
+            preset: ch.preset,
+            cookieStatus: 'missing',
+            cookieUser: '',
+            latencyMs,
+            message: `雪球 Cookie 未配置（${latencyMs}ms）：请先点击「弹出雪球登录」完成登录，即可零重复配置复用；未登录时将按回退开关自动使用东财/腾讯免费源`,
+          };
+          recordChannelCheck(channelId, res);
+          return res;
+        }
+        const xqProbes = [
+          {
+            name: '雪球报价(SH600519)',
+            run: async () => {
+              const qMap = await xueqiuService.fetchXueqiuBatchQuotes(['1.600519'], {
+                timeoutMs: timeout,
+                bypassCache: true,
+              });
+              const q = qMap.get('1.600519');
+              if (!q || q.price == null) throw new Error('报价响应为空');
+              return `${q.name || 'SH600519'} ${q.price}${q.pct != null ? ` (${q.pct > 0 ? '+' : ''}${q.pct}%)` : ''}`;
+            },
+          },
+          {
+            name: '雪球五档(SZ300308)',
+            run: async () => {
+              const ob = await xueqiuService.fetchXueqiuOrderBook('0.300308', {
+                timeoutMs: timeout,
+                bypassCache: true,
+                fetchQuoteMeta: false,
+              });
+              if (!ob || (ob.bids.length === 0 && ob.asks.length === 0)) throw new Error('五档档位为空');
+              return `买${ob.bids.length}/卖${ob.asks.length}档`;
+            },
+          },
+          {
+            name: '雪球分时(SZ300308)',
+            run: async () => {
+              const intra = await xueqiuService.fetchXueqiuIntraday('0.300308', {
+                timeoutMs: timeout,
+                bypassCache: true,
+              });
+              return `${intra.barCount} 点`;
+            },
+          },
+          {
+            name: '雪球日K(SZ300308)',
+            run: async () => {
+              const kl = await xueqiuService.fetchXueqiuKlines('0.300308', 'day', 15, {
+                timeoutMs: timeout,
+                bypassCache: true,
+              });
+              return `${kl.length} 根`;
+            },
+          },
+        ];
+        const endpointResults = [];
+        let anyExpired = false;
+        for (const p of xqProbes) {
+          try {
+            const detail = await p.run();
+            endpointResults.push({ endpoint: p.name, ok: true, detail, scope: 'equities_futures' });
+          } catch (err) {
+            if (err?.sessionExpired || err?.code === 'XUEQIU_SESSION_EXPIRED') anyExpired = true;
+            endpointResults.push({
+              endpoint: p.name,
+              ok: false,
+              detail: redactSecrets(err?.message || String(err), secretsToMask),
+              scope: 'equities_futures',
+            });
+          }
+        }
+        const allOk = endpointResults.every((r) => r.ok);
+        const latencyMs = Date.now() - startedAt;
+        const cookieUser = xqCfg.screenName || xqCfg.userId || '';
+        const cookieTag = allOk
+          ? `Cookie 有效${cookieUser ? `(${cookieUser})` : ''}`
+          : anyExpired
+          ? 'Cookie 已失效/需重新登录'
+          : 'Cookie 异常或接口受限';
+        const summaryText = endpointResults.map((r) => `${r.endpoint}:${r.ok ? `✓${r.detail}` : `✗${r.detail}`}`).join('；');
+        const res = {
+          ok: allOk,
+          channel: channelId,
+          mode: 'custom',
+          preset: ch.preset,
+          cookieStatus: allOk ? 'valid' : anyExpired ? 'expired' : 'error',
+          cookieUser,
+          latencyMs,
+          endpoints: endpointResults,
+          message: `${allOk ? '雪球行情源连通正常' : '雪球行情源部分/全部探测失败'} [${cookieTag}]（${latencyMs}ms）：${summaryText}`,
+        };
+        recordChannelCheck(channelId, res);
+        return res;
+      } else if (ch.preset === 'tushare_pro') {
         if (!ch.apiKey) throw new Error('请先填入 Tushare Pro Token');
         probes.push({
           name: 'Tushare Pro',
@@ -2021,6 +3569,74 @@ async function testChannelConnection(rawChannelId, draftPatch = null) {
         if (probes.length === 0) throw new Error('请先填写自定义行情 Base URL + 至少一个能力路径，或填写 WebSocket 地址');
       }
     } else if (channelId === 'cn_short_term') {
+      if (ch.preset === 'xueqiu_short_term') {
+        const xqCfg = xueqiuService.getSafeConfig();
+        if (!xqCfg.allowed) {
+          throw new Error('当前商业版/开源版已禁用雪球社区数据源（仅限本地个人研究版使用）');
+        }
+        if (!xqCfg.hasCookie) {
+          const latencyMs = Date.now() - startedAt;
+          const res = {
+            ok: false,
+            channel: channelId,
+            mode: 'custom',
+            preset: ch.preset,
+            cookieStatus: 'missing',
+            cookieUser: '',
+            latencyMs,
+            message: `雪球 Cookie 未配置（${latencyMs}ms）：请先点击「弹出雪球登录」完成登录后再测试（未登录时短线精灵将自动回退东财免费源）`,
+          };
+          recordChannelCheck(channelId, res);
+          return res;
+        }
+        const endpointResults = [];
+        let anyExpired = false;
+        try {
+          const hot = await xueqiuService.fetchXueqiuHotStocks('cn', 10, { timeoutMs: timeout, bypassCache: true });
+          const items = Array.isArray(hot?.items) ? hot.items : [];
+          if (items.length === 0) throw new Error('雪球人气热股返回为空');
+          const top = items[0];
+          const topSample = top
+            ? `榜首 ${top.name}${top.pct != null ? ` (${top.pct > 0 ? '+' : ''}${top.pct}%)` : ''}`
+            : '';
+          endpointResults.push({
+            endpoint: '雪球人气热股(A股)',
+            ok: true,
+            detail: `${items.length} 条${topSample ? `，${topSample}` : ''}`,
+            scope: 'equities_futures',
+          });
+        } catch (err) {
+          if (err?.sessionExpired || err?.code === 'XUEQIU_SESSION_EXPIRED') anyExpired = true;
+          endpointResults.push({
+            endpoint: '雪球人气热股(A股)',
+            ok: false,
+            detail: redactSecrets(err?.message || String(err), secretsToMask),
+            scope: 'equities_futures',
+          });
+        }
+        const allOk = endpointResults.every((r) => r.ok);
+        const latencyMs = Date.now() - startedAt;
+        const cookieUser = xqCfg.screenName || xqCfg.userId || '';
+        const cookieTag = allOk
+          ? `Cookie 有效${cookieUser ? `(${cookieUser})` : ''}`
+          : anyExpired
+          ? 'Cookie 已失效/需重新登录'
+          : 'Cookie 异常或接口受限';
+        const summaryText = endpointResults.map((r) => `${r.endpoint}:${r.ok ? `✓${r.detail}` : `✗${r.detail}`}`).join('；');
+        const res = {
+          ok: allOk,
+          channel: channelId,
+          mode: 'custom',
+          preset: ch.preset,
+          cookieStatus: allOk ? 'valid' : anyExpired ? 'expired' : 'error',
+          cookieUser,
+          latencyMs,
+          endpoints: endpointResults,
+          message: `${allOk ? '雪球短线热度源连通正常' : '雪球短线热度源探测失败'} [${cookieTag}]（${latencyMs}ms）：${summaryText}；涨跌停池/竞价/龙虎榜由东财官方免费源自动补位`,
+        };
+        recordChannelCheck(channelId, res);
+        return res;
+      }
       if (!ch.baseUrl) throw new Error('请先填写短线接口 Base URL');
       if (ch.spritePath) {
         probes.push({
@@ -2279,6 +3895,7 @@ module.exports = {
   routeCnQuotesBatch,
   routeCnIntraday,
   routeCnKlines,
+  fetchFreeTencentOrderBook,
   fetchStockOrderBookAndTicks,
   fetchSealFlowIntraday,
   fetchShortTermChips,
@@ -2291,4 +3908,10 @@ module.exports = {
   testChannelConnection,
   getAdapterContracts,
   computeCapabilities,
+  recordChannelOutcome,
+  getChannelHealthSnapshot,
+  resetChannelHealthMetrics,
+  parseCustomKlinesPayload,
+  inspectCustomReplayAdjustment,
+  validateCustomReplayKlineResolvedUrl,
 };

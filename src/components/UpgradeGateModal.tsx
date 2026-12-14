@@ -2,6 +2,7 @@ import React from 'react';
 import { Copy, KeyRound, Lock, ShieldCheck, Sparkles, X } from 'lucide-react';
 import type { UpgradeRequiredEventDetail } from '../types';
 import { useI18n } from '../i18n';
+import { IS_OPEN_SOURCE_EDITION } from '../config/edition';
 
 interface UpgradeGateModalProps {
   detail: UpgradeRequiredEventDetail | null;
@@ -21,9 +22,16 @@ export const UpgradeGateModal: React.FC<UpgradeGateModalProps> = ({
   const { t } = useI18n();
   if (!detail) return null;
 
+  const isOss = IS_OPEN_SOURCE_EDITION;
   const isMax = detail.requiredTier === 'max';
   const isPartner = detail.requiredTier === 'partner';
-  const tierName = isPartner ? t('Partner 机构合作版', 'Partner Edition') : isMax ? t('Max 量化专业版', 'Max Quant Edition') : t('Pro 专业版', 'Pro Edition');
+  const tierName = isOss
+    ? t('全功能商业版', 'Commercial Edition')
+    : isPartner
+    ? t('Partner 机构合作版', 'Partner Edition')
+    : isMax
+    ? t('Max 量化专业版', 'Max Quant Edition')
+    : t('Pro 专业版', 'Pro Edition');
   const effectiveMachine = detail.machineCode || machineCode || '';
 
   const copyMachine = () => {
@@ -43,7 +51,15 @@ export const UpgradeGateModal: React.FC<UpgradeGateModalProps> = ({
             <div>
               <div style={{ fontWeight: 800, fontSize: 15 }}>{t(`解锁 ${tierName} 高阶能力`, `Unlock ${tierName}`)}</div>
               <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                {t('Local-First 本地离线授权 · 含 JetBrains 模式永久回退权', 'Local-First Offline Licensing · JetBrains-Style Perpetual Fallback')}
+                {isOss
+                  ? t(
+                      '开源社区版（Free Core · Apache-2.0）不含此商业专享模块',
+                      'Open-Source Free Core (Apache-2.0) excludes this commercial module'
+                    )
+                  : t(
+                      'Local-First 本地离线授权 · 含 JetBrains 模式永久回退权',
+                      'Local-First Offline Licensing · JetBrains-Style Perpetual Fallback'
+                    )}
               </div>
             </div>
           </div>
@@ -84,10 +100,16 @@ export const UpgradeGateModal: React.FC<UpgradeGateModalProps> = ({
             <div style={{ fontWeight: 700, color: 'var(--navy)', display: 'flex', alignItems: 'center', gap: 6 }}>
               <Sparkles size={14} /> {tierName} 核心包含：
             </div>
-            {isMax ? (
+            {isOss ? (
+              <ul style={{ margin: 0, paddingLeft: 18, color: 'var(--text-secondary)', lineHeight: 1.65 }}>
+                <li>全自动 AI 复盘/对账、投委会红队辩论、PDF/语音/研究库批量提纯与同行财报估值导出</li>
+                <li>本地 Python + DuckDB 多市场策略回测实验室（WFO、多因子研究、历史成分选股）</li>
+                <li>多工作空间、K 线盲测/全局时间回溯、事后回验、定时巡检 Webhook、Open API / MCP / 飞书机器人与桌面安装包自动更新</li>
+              </ul>
+            ) : isMax ? (
               <ul style={{ margin: 0, paddingLeft: 18, color: 'var(--text-secondary)', lineHeight: 1.65 }}>
                 <li>包含全部 Pro 专业版能力（AI 复盘/对账、交割单归因、盲测、多图同屏、Webhook）</li>
-                <li>解锁 Python + DuckDB 本地策略回测实验室（A 股 T+1/涨跌停/多市场撮合内核）</li>
+                <li>解锁本地多市场策略回测实验室（A 股 T+1/涨跌停/多市场交易规则模拟）</li>
                 <li>支持方法论卡片 AI 转译策略 + 回测交易明细 B/S 联动 K 线复盘</li>
               </ul>
             ) : (
@@ -99,11 +121,16 @@ export const UpgradeGateModal: React.FC<UpgradeGateModalProps> = ({
             )}
             <div style={{ fontSize: 11.5, color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 5, marginTop: 2 }}>
               <ShieldCheck size={13} color="var(--emerald)" />
-              核心三库读写、基础盯盘、自定义合规数据源与本地 Webhook 接入在免费基础版永久开放。
+              {isOss
+                ? t(
+                    '开源基础版（Apache-2.0）永久开放：三库 Markdown 双模核心、市场温度与大盘仓位看板、自选/K 线看盘、A 股题材猎手与合规自定义数据源。',
+                    'Open-Source Free Core (Apache-2.0) stays permanently free: 3-Library Markdown core, Market Temperature Dashboard, Watchlist & K-line terminal, CN Theme Hunter & compliant custom feeds.'
+                  )
+                : '核心三库读写、市场温度看板、基础盯盘与合规自定义数据源在免费基础版永久开放。'}
             </div>
           </div>
 
-          {effectiveMachine && (
+          {!isOss && effectiveMachine && (
             <div
               style={{
                 padding: '8px 11px',
@@ -132,18 +159,20 @@ export const UpgradeGateModal: React.FC<UpgradeGateModalProps> = ({
 
         <div className="modal-footer">
           <button type="button" className="btn btn-sm" onClick={onClose}>
-            继续使用免费基础版
+            {isOss ? t('继续使用开源基础版', 'Continue with Open-Source Core') : t('继续使用免费基础版', 'Continue with Free Tier')}
           </button>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={() => {
-              onClose();
-              onOpenLicenseModal();
-            }}
-          >
-            <KeyRound size={14} /> 立即输入 SRW2 授权码激活
-          </button>
+          {!isOss && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => {
+                onClose();
+                onOpenLicenseModal();
+              }}
+            >
+              <KeyRound size={14} /> {t('立即输入 SRW2 授权码激活', 'Activate with SRW2 Key')}
+            </button>
+          )}
         </div>
       </div>
     </div>

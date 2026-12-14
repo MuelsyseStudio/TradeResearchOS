@@ -6,7 +6,7 @@
  * 严格遵循《三库格式契约》：所有结果先作为候选卡呈现，由用户审阅/一键填表并走确认门 Diff 落库。
  */
 
-const { invokeModel, parseJsonFromModelOutput } = require('./ai-provider.cjs');
+const { invokeModel, parseJsonFromModelOutput, compactJson } = require('./ai-provider.cjs');
 
 /**
  * 轻量本地语义/关键词召回（双字 n-gram + 英文/数字词元重叠打分）
@@ -218,7 +218,7 @@ function buildMethodologyIngestionPrompt(workspace, sourceText, meta = {}) {
 批次标注：${meta.batchNote || '日常文献转化批次'}
 额外关注指令：${meta.hint || '无'}
 
-=== 2. ${v2Search ? `KB v2 混合图谱召回最相关的既有方法论卡（Top-${topRelatedCount}，耗时 ${v2Search.elapsedMs}ms，核心论断重合时必须走 amendments 或 conflicts）` : `语义召回最相关的既有方法论卡正文（Top-${topRelatedCount}，核心论断重合时必须走 amendments 增订或 conflicts，严禁换说法重复建卡）`} ===
+=== 2. ${v2Search ? `KB v2 混合图谱召回最相关的既有方法论卡（Top-${topRelatedCount}，核心论断重合时必须走 amendments 或 conflicts）` : `语义召回最相关的既有方法论卡正文（Top-${topRelatedCount}，核心论断重合时必须走 amendments 增订或 conflicts，严禁换说法重复建卡）`} ===
 ${topRelatedDetail || '（当前库内暂无高相关卡片）'}${v2ExtrasBlock}
 
 === 3. 现行《方法论卡片库》全量标题索引（${activeMethodCards.length}张） ===
@@ -231,14 +231,14 @@ ${existingConflicts}
 ${sourceText}
 
 === 6. 输出 JSON Schema（严格仅输出单个 JSON 对象） ===
-${JSON.stringify(schemaExample, null, 2)}`;
+${compactJson(schemaExample)}`;
 
   return { systemPrompt, userPrompt };
 }
 
 function buildCognitionIngestionPrompt(workspace, sourceText, meta = {}) {
   const existingCogIndex = workspace.cognition.cards
-    .map((c) => `${c.id} | ${c.ingestedDate || '-'} | ${c.evidenceGrades.join('/')} | ${c.title}`)
+    .map((c) => `${c.id} | ${c.ingestedDate || '-'} | ${(c.evidenceGrades || []).join('/')} | ${c.title}`)
     .join('\n');
 
   const activeMethodCards = workspace.methodology.cards.filter((c) => !c.isRevoked);
@@ -311,7 +311,7 @@ function buildCognitionIngestionPrompt(workspace, sourceText, meta = {}) {
     topRelatedCogDetail = topRelatedCog
       .map(
         (c) =>
-          `[认知${c.id}·${c.evidenceGrades.join('/') || '-'}·${c.ingestedDate || '-'}] ${c.title}\n  事实摘要：${String(c.facts || '').slice(0, 150)}`
+          `[认知${c.id}·${(c.evidenceGrades || []).join('/') || '-'}·${c.ingestedDate || '-'}] ${c.title}\n  事实摘要：${String(c.facts || '').slice(0, 150)}`
       )
       .join('\n');
 
@@ -361,7 +361,10 @@ function buildCognitionIngestionPrompt(workspace, sourceText, meta = {}) {
         batchName: meta.batchNote || meta.sourceName || '日常产业研报批次',
         facts: '纯客观事实与核心量化数据（按①②③分点，标注原文页码或数据口径，不含主观映射）',
         source: '报告名/文章名 + 机构/作者 + 日期 + 页码或原始数据出处',
-        evidenceLevel: 'A/B/C 及定级理由（如：A（公司公告/财报）；B（券商行业模型））',
+        eventDate: '事件发生日 YYYY-MM-DD，未知留空',
+        publishedAt: '明确公开时间，带时区 ISO 时间或 YYYY-MM-DD，未知留空，禁止使用文件名、修改或导入日期',
+        topics: ['主题标签'],
+        evidenceLevel: 'A/B/C/D 或空，须保留原等级并说明定级理由（如：A（公司公告/财报）；B（券商行业模型））',
         industryImplications: '产业含义（分析）：产业链供需格局、技术路线与预期差解读',
         aShareMapping: 'A 股映射（分析）：具体相关 A 股标的、产业链卡位与映射逻辑（明确区分非事实）',
         confidence: '高 / 中高 / 中 / 低-中（附理由）',
@@ -394,7 +397,7 @@ function buildCognitionIngestionPrompt(workspace, sourceText, meta = {}) {
 批次标注：${meta.batchNote || '日常产业研报批次'}
 额外关注指令：${meta.hint || '无'}
 
-=== 2. ${v2Search ? `KB v2 混合图谱召回最相关的既有认知卡（Top-${topCogCount}，耗时 ${v2Search.elapsedMs}ms，同主题最新进展或跨源互证优先放 amendments）` : `语义召回最相关的既有认知卡正文（Top-${topCogCount}，同主题最新进展或跨源互证请优先放 amendments 增订）`} ===
+=== 2. ${v2Search ? `KB v2 混合图谱召回最相关的既有认知卡（Top-${topCogCount}，同主题最新进展或跨源互证优先放 amendments）` : `语义召回最相关的既有认知卡正文（Top-${topCogCount}，同主题最新进展或跨源互证请优先放 amendments 增订）`} ===
 ${topRelatedCogDetail || '（当前库内暂无高相关认知卡）'}${v2ExtrasBlock}
 
 === 3. 现行《行业前沿认知库》全部已有认知卡索引（${workspace.cognition.stats.totalCount}张，用于去重与互挂） ===
@@ -407,7 +410,7 @@ ${recentMethodIndex}
 ${sourceText}
 
 === 6. 输出 JSON Schema（严格仅输出单个 JSON 对象） ===
-${JSON.stringify(schemaExample, null, 2)}`;
+${compactJson(schemaExample)}`;
 
   return { systemPrompt, userPrompt };
 }
@@ -422,42 +425,31 @@ function buildIngestionPrompt(targetLibrary, workspace, sourceText, meta = {}) {
   throw new Error(`不支持的目标库类型：${targetLibrary}`);
 }
 
-function sanitizeV2OptionalFields(raw) {
-  const cleanList = (val) => {
-    if (Array.isArray(val)) {
-      return [...new Set(val.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 12);
-    }
-    if (typeof val === 'string' && val.trim()) {
-      return [...new Set(val.split(/[,，、;；|]+/).map((x) => x.trim()).filter(Boolean))].slice(0, 12);
-    }
-    return [];
-  };
-  const cleanIsoDate = (val) => {
-    const s = String(val || '').trim();
-    return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : '';
-  };
+const { normalizeCandidateFields, parseTargetId, explicitGrade, candidateScore } = require('./kb/kb-candidate.cjs');
+const { sourceIdentity, planRanges, coverageReport } = require('./source-coverage.cjs');
 
-  const out = {};
-  const domains = cleanList(raw?.domains);
-  const regimes = cleanList(raw?.regimes);
-  const chainNodes = cleanList(raw?.chainNodes || raw?.chain_nodes);
-  const tickers = cleanList(raw?.tickers);
-  const validUntil = cleanIsoDate(raw?.validUntil || raw?.valid_until);
-  const nextCheckDate = cleanIsoDate(raw?.nextCheckDate || raw?.next_check_date);
+const { candidateRelations } = require('./kb/kb-relations.cjs');
 
-  if (domains.length > 0) out.domains = domains;
-  if (regimes.length > 0) out.regimes = regimes;
-  if (chainNodes.length > 0) out.chainNodes = chainNodes;
-  if (tickers.length > 0) out.tickers = tickers;
-  if (validUntil) out.validUntil = validUntil;
-  if (nextCheckDate) out.nextCheckDate = nextCheckDate;
-  return out;
+function sanitizeV2OptionalFields(raw, meta = {}) {
+  const out = normalizeCandidateFields(raw);
+  // Trust ingestion receipts, never an LLM's invented hash, staging id or review.
+  for (const key of ['acquiredAt', 'sourceName', 'sourceSha256', 'sourceVersion', 'coverage', 'claims',
+    'suggestedGrade', 'evidenceBasis', 'hlgSourceId', 'hlgStagingId', 'support', 'datePrecision']) delete out[key];
+  const { sourceName, sourceSha256, sourceVersion, acquiredAt, coverage, publishedAt, publishDate, eventDate } = meta;
+  if (publishDate && !publishedAt) delete out.publishedAt;
+  if (out.publishedAt || out.publishDate) out.datePrecision = out.publishedAt?.includes('T') ? 'timestamp' : 'day';
+  return { ...out, ...candidateRelations(raw), ...normalizeCandidateFields({ sourceName, sourceSha256, sourceVersion, acquiredAt, coverage, publishedAt, publishDate, eventDate }) };
+}
+
+function isActiveTarget(card) {
+  return !card.isRevoked && !card.archived && !card.isArchived &&
+    !/^(revoked|archived|rejected|superseded|inactive|已撤销|已归档)$/i.test(card.status || card.v2Meta?.status || card.lifecycle || '');
 }
 
 function sanitizeIngestionResult(targetLibrary, rawObj, workspace, meta = {}) {
   const warnings = [];
-  const validMethodIds = new Set(workspace.methodology.cards.filter((c) => !c.isRevoked).map((c) => c.id));
-  const validCogIds = new Set(workspace.cognition.cards.map((c) => c.id));
+  const validMethodIds = new Set(workspace.methodology.cards.filter(isActiveTarget).map((c) => c.id));
+  const validCogIds = new Set(workspace.cognition.cards.filter(isActiveTarget).map((c) => c.id));
 
   if (targetLibrary === 'methodology') {
     const newCards = (Array.isArray(rawObj.newCards) ? rawObj.newCards : [])
@@ -476,34 +468,40 @@ function sanitizeIngestionResult(targetLibrary, rawObj, workspace, meta = {}) {
           applicableConditions: String(c.applicableConditions || '').trim(),
           invalidationSignals: String(c.invalidationSignals || '').trim(),
           historicalCases: String(c.historicalCases || '待实盘验证补充').trim(),
-          credibility: Number.isFinite(Number(c.credibility)) ? String(Number(c.credibility)) : '0.5',
-          source: String(c.source || meta.sourceName || '用户导入文献').trim(),
-          ...sanitizeV2OptionalFields(c),
+          credibility: String(candidateScore(c.credibility) ?? ''),
+          source: String(c.source || meta.sourceName || '').trim(),
+          ...sanitizeV2OptionalFields(c, meta),
         };
       });
 
     const amendments = (Array.isArray(rawObj.amendments) ? rawObj.amendments : [])
       .filter((a) => a && a.cardId && a.content)
       .map((a) => {
-        const cid = stripKbPrefixTo3Digits(a.cardId);
-        const exists = validMethodIds.has(cid);
-        if (!exists) warnings.push(`增订候选指向的卡片 ${cid} 不存在或已撤销，请核对。`);
+        const cid = parseTargetId(a.cardId, 'M');
+        const exists = Boolean(cid && validMethodIds.has(cid));
+        if (!exists) warnings.push(`增订候选指向的卡片 ${a.cardId} 库别不符、不存在或已停用，请核对。`);
         return {
-          cardId: cid,
+          cardId: cid || String(a.cardId), rawCardId: String(a.cardId),
           cardTitle: String(a.cardTitle || workspace.methodology.cards.find((x) => x.id === cid)?.title || '').trim(),
           batchNote: String(a.batchNote || meta.batchNote || '文献增订').trim(),
           content: String(a.content || '').trim(),
+          ...sanitizeV2OptionalFields(a, meta),
           valid: exists,
         };
       });
 
-    const conflicts = (Array.isArray(rawObj.conflicts) ? rawObj.conflicts : [])
+    if (rawObj.conflicts?.length && rawObj.newConflicts?.length) {
+      throw new Error('冲突候选同时含 conflicts 和 newConflicts，请先核对重复项。');
+    }
+    const conflictList = rawObj.conflicts?.length ? rawObj.conflicts : rawObj.newConflicts;
+    const conflicts = (Array.isArray(conflictList) ? conflictList : [])
       .filter((cf) => cf && cf.title && cf.resolution)
       .map((cf) => ({
         title: String(cf.title || '').trim(),
         sides: String(cf.sides || '').trim(),
         conflictPoint: String(cf.conflictPoint || '').trim(),
         resolution: String(cf.resolution || '').trim(),
+        ...sanitizeV2OptionalFields(cf, meta),
       }));
 
     const discarded = (Array.isArray(rawObj.discarded) ? rawObj.discarded : []).map((d) => ({
@@ -513,6 +511,7 @@ function sanitizeIngestionResult(targetLibrary, rawObj, workspace, meta = {}) {
 
     return {
       summary: String(rawObj.summary || '').trim(),
+      reviewSummary: require('./kb/kb-governance.cjs').summarizeImport({ newCards, amendments, conflicts, discarded }, workspace),
       newCards,
       amendments,
       conflicts,
@@ -526,7 +525,8 @@ function sanitizeIngestionResult(targetLibrary, rawObj, workspace, meta = {}) {
     .filter((c) => c && (c.title || c.facts))
     .map((c) => {
       const ev = String(c.evidenceLevel || '').trim();
-      if (!/[ABC]/.test(ev)) warnings.push(`认知候选卡「${c.title}」证据等级未明确含 A/B/C，请人工校核。`);
+      const grade = explicitGrade(ev);
+      if (!grade || grade === 'D') warnings.push(`认知候选卡「${c.title}」证据等级未明确含 A/B/C，请人工校核。`);
       if (!c.invalidationConditions || !String(c.invalidationConditions).trim()) {
         warnings.push(`认知候选卡「${c.title}」缺失失效/更新条件，请人工补全。`);
       }
@@ -536,29 +536,31 @@ function sanitizeIngestionResult(targetLibrary, rawObj, workspace, meta = {}) {
         batchName: String(c.batchName || meta.batchNote || meta.sourceName || '日常产业研报批次').trim(),
         newBatchTitle: '',
         facts: String(c.facts || '').trim(),
-        source: String(c.source || meta.sourceName || '用户导入文献').trim(),
-        evidenceLevel: ev || 'B（待核验定级）',
+        source: String(c.source || meta.sourceName || '').trim(),
+        evidenceLevel: grade ? ev : '',
+        suggestedGrade: grade || 'unknown',
         industryImplications: String(c.industryImplications || '').trim(),
         aShareMapping: String(c.aShareMapping || '').trim(),
-        confidence: String(c.confidence || '中').trim(),
+        confidence: String(c.confidence || '').trim(),
         invalidationConditions: String(c.invalidationConditions || '').trim(),
-        relatedMethodIds: String(c.relatedMethodIds || '').trim(),
-        relatedCognitionIds: String(c.relatedCognitionIds || '').trim(),
-        ...sanitizeV2OptionalFields(c),
+        relatedMethodIds: '',
+        relatedCognitionIds: '',
+        ...sanitizeV2OptionalFields(c, meta),
       };
     });
 
   const amendments = (Array.isArray(rawObj.amendments) ? rawObj.amendments : [])
     .filter((a) => a && a.cardId && a.content)
     .map((a) => {
-      const cid = stripKbPrefixTo3Digits(a.cardId);
-      const exists = validCogIds.has(cid);
-      if (!exists) warnings.push(`增订候选指向的认知卡 ${cid} 不存在，请核对。`);
+      const cid = parseTargetId(a.cardId, 'C');
+      const exists = Boolean(cid && validCogIds.has(cid));
+      if (!exists) warnings.push(`增订候选指向的认知卡 ${a.cardId} 库别不符、不存在或已停用，请核对。`);
       return {
-        cardId: cid,
+        cardId: cid || String(a.cardId), rawCardId: String(a.cardId),
         cardTitle: String(a.cardTitle || workspace.cognition.cards.find((x) => x.id === cid)?.title || '').trim(),
         batchNote: String(a.batchNote || meta.batchNote || '跨源互证增订').trim(),
         content: String(a.content || '').trim(),
+        ...sanitizeV2OptionalFields(a, meta),
         valid: exists,
       };
     });
@@ -570,6 +572,7 @@ function sanitizeIngestionResult(targetLibrary, rawObj, workspace, meta = {}) {
 
   return {
     summary: String(rawObj.summary || '').trim(),
+    reviewSummary: require('./kb/kb-governance.cjs').summarizeImport({ newCards, amendments, conflicts: [], discarded }, workspace),
     newCards,
     amendments,
     conflicts: [],
@@ -578,32 +581,83 @@ function sanitizeIngestionResult(targetLibrary, rawObj, workspace, meta = {}) {
   };
 }
 
-async function runAiIngestion({ targetLibrary, workspace, sourceText, meta = {}, providerOverride }) {
+const { beginProgress, digest } = require('./hlg-progress.cjs');
+
+async function runAiIngestion(options, model = invokeModel, vaultProgress = null) {
+  const { targetLibrary, sourceText, meta = {}, providerOverride } = options;
   if (!sourceText || sourceText.trim().length < 20) {
     throw new Error('待转化文本内容过短（至少 20 字），请上传文档或粘贴研报/纪要全文。');
   }
-  const { systemPrompt, userPrompt } = buildIngestionPrompt(targetLibrary, workspace, sourceText, meta);
-  const modelRes = await invokeModel({
-    providerOverride,
-    systemPrompt,
-    userPrompt,
-    expectJson: true,
-    timeoutMs: 240000,
-  });
+  const ranges = planRanges(sourceText);
+  const origin = /^[0-9a-f]{64}$/i.test(meta.sourceSha256 || '')
+    ? { ...meta, acquiredAt: meta.acquiredAt || new Date().toISOString() }
+    : sourceIdentity(sourceText, meta.sourceName, meta.acquiredAt || undefined);
+  const journal = vaultProgress || (ranges.length > 1 && beginProgress(
+    ['single', targetLibrary, origin.sourceSha256, origin.sourceVersion, digest(sourceText), meta.sourceName,
+      meta.hint, meta.batchNote, meta.eventDate, meta.publishedAt, meta.publishDate, providerOverride, ranges], origin.acquiredAt));
+  try {
+    if (journal) origin.acquiredAt = vaultProgress
+      ? journal.read('receipt:' + origin.sourceSha256) : journal.acquiredAt;
+    const answer = await runSegments(options, model, ranges, origin, journal);
+    if (journal && !vaultProgress && !ranges.some(r => r.failed)) journal.finish();
+    return answer;
+  } finally {
+    if (journal && !vaultProgress) journal.close();
+  }
+}
 
-  const parsed = parseJsonFromModelOutput(modelRes.rawText);
-  const sanitized = sanitizeIngestionResult(targetLibrary, parsed, workspace, meta);
-
+async function runSegments({ targetLibrary, workspace, sourceText, meta = {}, providerOverride }, model, ranges, origin, journal) {
+  const report = coverageReport(sourceText, ranges, meta.coverage ? { input: meta.coverage } : {});
+  const result = { summary: '', newCards: [], amendments: [], conflicts: [], discarded: [], warnings: [] };
+  const parts = [];
+  const summaries = [];
+  const sourceWarnings=new Set();
+  for (const range of ranges) {
+    const context = { ...meta, ...origin, coverage: report };
+    try {
+      const { systemPrompt, userPrompt } = buildIngestionPrompt(targetLibrary, workspace, sourceText.slice(range.start, range.end), context);
+      const partId = journal && digest([targetLibrary, origin.sourceName, origin.sourceSha256,
+        meta.coverage?.current?.start, range.start, range.end, digest(sourceText.slice(range.start, range.end)), systemPrompt]);
+      let response = journal && journal.read(partId);
+      const resumed = Boolean(response);
+      if (!response) {
+        const raw = await model({ providerOverride, systemPrompt, userPrompt, expectJson: true, timeoutMs: 240000 });
+        response = { parsed: parseJsonFromModelOutput(raw.rawText), provider: raw.provider,
+          model: raw.model, latencyMs: raw.latencyMs, usage: raw.usage };
+      }
+      // Revalidate against the current cards even when restoring from the journal.
+      let sanitized = sanitizeIngestionResult(targetLibrary, response.parsed, workspace, context);
+      if (journal && !resumed) {
+        response = journal.save(partId, response);
+        sanitized = sanitizeIngestionResult(targetLibrary, response.parsed, workspace, context);
+      }
+      const check=require('./kb/kb-source-check.cjs');
+      const segment={text:sourceText.slice(range.start,range.end),start:range.start};
+      for(const warning of check.importWarnings(sanitized,segment))sourceWarnings.add(warning);
+      for (const k of ['newCards', 'amendments', 'conflicts', 'discarded', 'warnings']) result[k].push(...sanitized[k]);
+      if (sanitized.summary) summaries.push(sanitized.summary);
+      parts.push({ provider: response.provider, model: response.model, latencyMs: resumed ? 0 : response.latencyMs,
+        usage: resumed ? undefined : response.usage, resumed, start: range.start, end: range.end });
+    } catch (err) {
+      if (ranges.length === 1 || err.name === 'AbortError' || err.code === 'CANCELLED') throw err;
+      range.failed = true;
+      range.reason = String(err.message || '模型返回失败').slice(0, 200);
+      result.warnings.push('区间 [' + range.start + ', ' + range.end + ') 处理失败，须重试。' + range.reason);
+    }
+  }
+  Object.assign(report, coverageReport(sourceText, ranges, { input: meta.coverage }));
+  report.resumedRanges = parts.filter(p => p.resumed).map(({ start, end }) => ({ start, end }));
+  if (report.resumedRanges.length) result.warnings.push('已从本地恢复 ' + report.resumedRanges.length + ' 个已完成区间，请复核候选。');
+  if (!parts.length) throw new Error(result.warnings.join('；'));
+  result.summary = summaries.join('\n');
+  result.reviewSummary = require('./kb/kb-governance.cjs').summarizeImport(result, workspace);
+  result.reviewSummary.gaps=[...new Set([...sourceWarnings,...result.reviewSummary.gaps])];
+  if (parts.length > 1) result.warnings.push('分批处理存在上下文重叠，入库前请核对重复候选。');
   return {
-    ok: true,
-    targetLibrary,
-    result: sanitized,
+    ok: true, targetLibrary, result,
     auditTrail: {
-      provider: modelRes.provider,
-      model: modelRes.model,
-      latencyMs: modelRes.latencyMs,
-      sourceChars: sourceText.length,
-      usage: modelRes.usage,
+      ...parts[0], sourceChars: sourceText.length, coverage: report, parts,
+      latencyMs: parts.reduce((sum, p) => sum + (p.latencyMs || 0), 0),
     },
   };
 }

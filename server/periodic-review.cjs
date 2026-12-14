@@ -11,6 +11,8 @@ const { loadSentimentChain } = require('./technical-engine.cjs');
 const { loadVetoLedger } = require('./judgment-tracker.cjs');
 const { computeTradeLedgerAnalytics } = require('./trade-ledger.cjs');
 const { PATHS } = require('./parser.cjs');
+const { verdictKind, hasAnchorEvidence, normalizeLegacyCheck } = require('./daily-review-anchors.cjs');
+const { managedId } = require('./daily-review-window-service.cjs');
 const { DISCLAIMER_TEXT, EXECUTION_BOUNDARY_TEXT } = require('./edition.cjs');
 
 function round2(v) {
@@ -54,14 +56,29 @@ async function buildPeriodicSummary(workspace, { periodType = 'week', startDate,
   let anchorTotal = 0;
   let anchorHit = 0;
   let anchorFail = 0;
+  let anchorPartial = 0;
   const cardMentions = new Map();
   const gapsAll = [];
 
+  // 多天补同一窗口时，区间内只统计最后一次原窗口判定。
+  const latestCheck = new Map();
   for (const d of dailyInRange) {
     for (const a of d.anchorChecks || []) {
+      const id = managedId(a);
+      if (id) latestCheck.set(id, a);
+    }
+  }
+  for (const d of dailyInRange) {
+    for (const a of d.anchorChecks || []) {
+      const id = managedId(a);
+      if (id && latestCheck.get(id) !== a) continue;
       anchorTotal += 1;
-      if (/^成立/.test(a.verdict || '')) anchorHit += 1;
-      else if (/证伪/.test(a.verdict || '')) anchorFail += 1;
+      const checked = a.windowEvidence ? a : normalizeLegacyCheck(a, d.date);
+      if (!hasAnchorEvidence(checked.windowEvidence || checked.evidence)) continue;
+      const verdict = verdictKind(checked.verdict);
+      if (verdict === 'hit') anchorHit += 1;
+      else if (verdict === 'partial') anchorPartial += 1;
+      else if (verdict === 'fail') anchorFail += 1;
     }
     for (const cid of d.references?.methodIds || []) {
       cardMentions.set(cid, (cardMentions.get(cid) || 0) + 1);
@@ -72,15 +89,31 @@ async function buildPeriodicSummary(workspace, { periodType = 'week', startDate,
   }
 
   const dailyScores = dailyInRange.map((d) => d.score).filter((v) => Number.isFinite(v));
+  const anchorVerified = anchorHit + anchorPartial + anchorFail;
   const avgDailyScore = dailyScores.length ? round2(dailyScores.reduce((a, b) => a + b, 0) / dailyScores.length) : null;
 
   // 聚合交易账本区间内表现（不强制网络拉价，秒出结果）
-  const tradeFull = await computeTradeLedgerAnalytics(workspace, { withMarketData: false });
-  const tradesInRange = (tradeFull.trades || []).filter((t) => t.date >= start && t.date <= end);
-  const closedInRange = tradesInRange.filter((t) => t.side === 'SELL' && t.realizedPnl != null);
-  const periodRealizedPnl = round2(closedInRange.reduce((s, t) => s + (t.realizedPnl || 0), 0)) || 0;
-  const periodWins = closedInRange.filter((t) => t.realizedPnl > 0).length;
-  const periodWinRate = closedInRange.length ? round2((periodWins / closedInRange.length) * 100) : null;
+  const accounts = await Promise.all(['real', 'sim'].map(async (accountType) => {
+    const report = await computeTradeLedgerAnalytics(workspace, {
+      withMarketData: false, accountFilter: accountType, attributionRange: { start, end },
+    });
+    const trades = report.trades.filter((t) => t.date >= start && t.date <= end);
+    const closed = trades.filter((t) => t.side === 'SELL' && Number.isFinite(t.realizedPnl));
+    const byCurrency = {};
+    for (const trade of closed) {
+      const currency = trade.currency || ({ CN: 'CNY', HK: 'HKD', US: 'USD' }[trade.marketKind]);
+      const key = currency || '未知币种';
+      byCurrency[key] = round2((byCurrency[key] || 0) + trade.realizedPnl);
+    }
+    const wins = closed.filter((t) => t.realizedPnl > 0).length;
+    return {
+      tradeCount: trades.length,
+      performance: { accountType, byCurrency, closedCount: closed.length, winRatePct: closed.length ? round2(100 * wins / closed.length) : null },
+      attribution: { accountType, cardAttribution: report.cardAttribution.slice(0, 8), mistakeAttribution: report.mistakeAttribution },
+    };
+  }));
+  const accountPerformance = accounts.map((a) => a.performance);
+  const real = accountPerformance[0];
 
   const cardTitleMap = new Map((workspace.methodology.cards || []).map((c) => [c.id, c.title]));
   const topCards = [...cardMentions.entries()]
@@ -102,13 +135,17 @@ async function buildPeriodicSummary(workspace, { periodType = 'week', startDate,
       anchorTotal,
       anchorHit,
       anchorFail,
-      anchorHitRatePct: anchorTotal ? round2((anchorHit / anchorTotal) * 100) : null,
+      anchorPartial,
+      anchorVerified,
+      anchorPending: anchorTotal - anchorVerified,
+      anchorHitRatePct: anchorVerified ? round2((anchorHit / anchorVerified) * 100) : null,
       judgmentCount: judgmentsInRange.length,
       vetoCount: vetoInRange.length,
-      tradeCount: tradesInRange.length,
-      closedTradeCount: closedInRange.length,
-      periodRealizedPnl,
-      periodWinRate,
+      tradeCount: accounts.reduce((sum, a) => sum + a.tradeCount, 0),
+      accountPerformance,
+      closedTradeCount: real.closedCount,
+      periodRealizedPnl: Object.keys(real.byCurrency).length === 1 ? Object.values(real.byCurrency)[0] : null,
+      periodWinRate: real.winRatePct,
       openGapCount: gapsAll.length,
     },
     dailySeries: dailyInRange.map((d) => ({
@@ -130,15 +167,14 @@ async function buildPeriodicSummary(workspace, { periodType = 'week', startDate,
     vetos: vetoInRange,
     sentimentHistory,
     topCards,
-    tradeAttribution: {
-      cardAttribution: tradeFull.cardAttribution.slice(0, 8),
-      mistakeAttribution: tradeFull.mistakeAttribution,
-    },
+    tradeAttribution: { ...accounts[0].attribution, simulated: accounts[1].attribution },
     gaps: gapsAll.slice(0, 12),
   };
 }
 
-async function runPeriodicAiSynthesis(workspace, summary, providerOverride) {
+async function runPeriodicAiSynthesis(workspace, summary, providerOverride, opts = {}) {
+  const { pinAnchorWorkspace } = require('./observation-anchor-service.cjs');
+  const context = opts.pushToAnchorInbox ? (opts.context || pinAnchorWorkspace(workspace)) : null;
   const systemPrompt = `你是二级投研客观复盘整理助手。请基于给定的周期聚合数据（${summary.periodLabel} ${summary.startDate} ~ ${summary.endDate}），输出一份深刻、坦诚、直指核心规律的周期总结 JSON（严禁空话套话，所有结论必须锚定给定数字或卡号；严格遵守去荐股化红线：严禁输出买卖评级、目标价或具体荐股操作建议，仅作公开信息与个人复盘统计整理、逻辑假设核验与风险暴露提示）：
 {
   "headline": "一句话周期定性标题",
@@ -159,20 +195,42 @@ async function runPeriodicAiSynthesis(workspace, summary, providerOverride) {
     timeoutMs: 180000,
   });
   const parsed = parseJsonFromModelOutput(res.rawText);
+  const report = {
+    headline: String(parsed.headline || `${summary.startDate} ~ ${summary.endDate} ${summary.periodLabel}`).trim(),
+    marketRegimeReview: String(parsed.marketRegimeReview || '').trim(),
+    researchAndExecutionReview: String(parsed.researchAndExecutionReview || '').trim(),
+    topLessons: Array.isArray(parsed.topLessons) ? parsed.topLessons.map(String) : [],
+    cardEvolutionProposals: Array.isArray(parsed.cardEvolutionProposals) ? parsed.cardEvolutionProposals : [],
+    nextPeriodFocus: Array.isArray(parsed.nextPeriodFocus) ? parsed.nextPeriodFocus.map(String) : [],
+  };
+
+  let inboxImport = null;
+  if (opts && opts.pushToAnchorInbox === true && report.cardEvolutionProposals.length > 0) {
+    inboxImport = convertPeriodicProposalsToAnchorInbox(report.cardEvolutionProposals, {
+      periodLabel: summary.periodLabel,
+      startDate: summary.startDate,
+      endDate: summary.endDate,
+      workspace,
+      context,
+    });
+  }
+
   return {
     ok: true,
     provider: res.provider,
     model: res.model,
     latencyMs: res.latencyMs,
-    report: {
-      headline: String(parsed.headline || `${summary.startDate} ~ ${summary.endDate} ${summary.periodLabel}`).trim(),
-      marketRegimeReview: String(parsed.marketRegimeReview || '').trim(),
-      researchAndExecutionReview: String(parsed.researchAndExecutionReview || '').trim(),
-      topLessons: Array.isArray(parsed.topLessons) ? parsed.topLessons.map(String) : [],
-      cardEvolutionProposals: Array.isArray(parsed.cardEvolutionProposals) ? parsed.cardEvolutionProposals : [],
-      nextPeriodFocus: Array.isArray(parsed.nextPeriodFocus) ? parsed.nextPeriodFocus.map(String) : [],
-    },
+    report,
+    ...(inboxImport ? { inboxImport } : {}),
   };
+}
+
+/**
+ * 将周期复盘 AI 产出的 cardEvolutionProposals 转为观察锚核验收件箱中的 pending 提案（经 DiffConfirmModal 人工确认入库）
+ */
+function convertPeriodicProposalsToAnchorInbox(cardEvolutionProposals, meta = {}) {
+  const { importPeriodicProposalsToInbox } = require('./observation-anchor-service.cjs');
+  return importPeriodicProposalsToInbox(cardEvolutionProposals, meta);
 }
 
 function renderPeriodicReviewHtml(summary, aiReport = null, { theme = 'light' } = {}) {
@@ -247,9 +305,8 @@ function renderPeriodicReviewHtml(summary, aiReport = null, { theme = 'light' } 
 
     <div class="kpis">
       <div class="kpi"><div class="kpi-label">区间日度复盘均分</div><div class="kpi-val">${st.avgDailyScore ?? '-'} <span style="font-size:12px;color:${muted}">(${st.minDailyScore ?? '-'}~${st.maxDailyScore ?? '-'})</span></div></div>
-      <div class="kpi"><div class="kpi-label">跟踪锚成立命中率</div><div class="kpi-val">${st.anchorHitRatePct != null ? st.anchorHitRatePct + '%' : '-'} <span style="font-size:12px;color:${muted}">(${st.anchorHit}/${st.anchorTotal})</span></div></div>
-      <div class="kpi"><div class="kpi-label">区间实盘已实现盈亏</div><div class="kpi-val" style="color:${st.periodRealizedPnl >= 0 ? '#dc2626' : '#16a34a'}">${st.periodRealizedPnl >= 0 ? '+' : ''}${st.periodRealizedPnl}</div></div>
-      <div class="kpi"><div class="kpi-label">平仓胜率 / 否决记录</div><div class="kpi-val">${st.periodWinRate != null ? st.periodWinRate + '%' : '-'} <span style="font-size:12px;color:${muted}">/ ${st.vetoCount}否决</span></div></div>
+      <div class="kpi"><div class="kpi-label">跟踪锚成立率（已核）</div><div class="kpi-val">${st.anchorHitRatePct != null ? st.anchorHitRatePct + '%' : '-'} <span style="font-size:12px;color:${muted}">成立 ${st.anchorHit} / 已核 ${st.anchorVerified} · 待核 ${st.anchorPending}</span></div></div>
+      ${(st.accountPerformance || []).map((a) => `<div class="kpi"><div class="kpi-label">${a.accountType === 'sim' ? '模拟盘' : '实盘'}区间已实现盈亏</div><div class="kpi-val">${Object.entries(a.byCurrency).map(([currency, value]) => `${escapeHtml(currency)} ${value > 0 ? '+' : ''}${Number(value).toLocaleString('zh-CN')}`).join('<br>') || '无已平仓成交'}</div><div class="meta">平仓 ${Number(a.closedCount)} 笔 · 胜率 ${a.winRatePct == null ? '—' : Number(a.winRatePct) + '%'}</div></div>`).join('')}${st.accountPerformance ? '' : '<div class="kpi">旧报告缺分账明细，请重新生成</div>'}
     </div>
 
     <div class="card">
@@ -316,6 +373,8 @@ function savePeriodicHtmlToDisk(summary, html) {
 module.exports = {
   buildPeriodicSummary,
   runPeriodicAiSynthesis,
+  convertPeriodicProposalsToAnchorInbox,
+  pushPeriodicProposalsToAnchorInbox: convertPeriodicProposalsToAnchorInbox,
   renderPeriodicReviewHtml,
   savePeriodicHtmlToDisk,
 };

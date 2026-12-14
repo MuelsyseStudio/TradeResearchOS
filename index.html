@@ -3,14 +3,45 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
     <title>二级投研 · 三库研究工作台</title>
     <script>
       (function () {
         try {
-          var t = localStorage.getItem('srw-theme') === 'dark' ? 'dark' : 'light';
+          var validThemes = {
+            paper_light: true,
+            tv_light: true,
+            tv_dark: true,
+            midnight_dark: true
+          };
+          var uiTheme = '';
+          var rawCustom = localStorage.getItem('srw_ui_customization_v1');
+          if (rawCustom) {
+            var parsed = JSON.parse(rawCustom);
+            if (parsed && typeof parsed.themeId === 'string' && validThemes[parsed.themeId]) {
+              uiTheme = parsed.themeId;
+            }
+          }
+          var isDark = uiTheme
+            ? uiTheme === 'tv_dark' || uiTheme === 'midnight_dark'
+            : localStorage.getItem('srw-theme') === 'dark';
+          var t = isDark ? 'dark' : 'light';
           document.documentElement.setAttribute('data-theme', t);
-          document.documentElement.style.backgroundColor = t === 'dark' ? '#0b1220' : '#f8f6f0';
-          document.documentElement.style.color = t === 'dark' ? '#e2e8f0' : '#1e293b';
+          if (uiTheme) document.documentElement.setAttribute('data-ui-theme', uiTheme);
+          var bgMap = {
+            paper_light: '#f6f5f0',
+            tv_light: '#ffffff',
+            tv_dark: '#131722',
+            midnight_dark: '#0d121a'
+          };
+          var fgMap = {
+            paper_light: '#16202a',
+            tv_light: '#131722',
+            tv_dark: '#d1d4dc',
+            midnight_dark: '#e6edf5'
+          };
+          document.documentElement.style.backgroundColor = bgMap[uiTheme] || (isDark ? '#0d121a' : '#f6f5f0');
+          document.documentElement.style.color = fgMap[uiTheme] || (isDark ? '#e6edf5' : '#16202a');
         } catch (e) {}
       })();
     </script>

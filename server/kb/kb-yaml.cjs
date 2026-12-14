@@ -211,6 +211,52 @@ function findFlowColon(str) {
   return -1;
 }
 
+/**
+ * YAML 1.2 block mapping key separator: `:` outside quotes/collections followed by whitespace or EOL.
+ * Prevents unquoted scalars such as `M:001` or `https://...` from being misread as mapping keys.
+ */
+function findBlockMappingColon(str) {
+  let inDouble = false;
+  let inSingle = false;
+  let escape = false;
+  let depthBracket = 0;
+  let depthBrace = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') escape = true;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '"') inDouble = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === '[') depthBracket++;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+    else if (ch === '{') depthBrace++;
+    else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
+    else if (ch === ':' && depthBracket === 0 && depthBrace === 0) {
+      if (i + 1 >= str.length || /\s/.test(str[i + 1])) return i;
+    }
+  }
+  return -1;
+}
+
+function normalizeYamlKey(rawKey) {
+  const trimmed = String(rawKey || '').trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    return String(parseFlowValue(trimmed));
+  }
+  return trimmed;
+}
+
 function stripInlineComment(line) {
   let inDouble = false;
   let inSingle = false;
@@ -270,7 +316,61 @@ function parseYamlLines(yamlText) {
             arr.push(null);
           }
         } else {
-          arr.push(parseFlowValue(rest));
+          const itemColon =
+            !rest.startsWith('{') && !rest.startsWith('[') && !rest.startsWith('"') && !rest.startsWith("'")
+              ? findBlockMappingColon(rest)
+              : -1;
+          if (itemColon !== -1) {
+            const itemObj = {};
+            const firstKey = normalizeYamlKey(rest.slice(0, itemColon));
+            const firstValStr = rest.slice(itemColon + 1).trim();
+            const propIndent = listIndent + 2;
+            if (firstValStr !== '') {
+              itemObj[firstKey] = parseFlowValue(firstValStr);
+            } else if (
+              idx < cleaned.length &&
+              (cleaned[idx].indent > propIndent ||
+                (cleaned[idx].indent === propIndent && (cleaned[idx].text.startsWith('- ') || cleaned[idx].text === '-')))
+            ) {
+              itemObj[firstKey] = parseBlock();
+            } else {
+              itemObj[firstKey] = null;
+            }
+            if (
+              idx < cleaned.length &&
+              cleaned[idx].indent > listIndent &&
+              !cleaned[idx].text.startsWith('- ') &&
+              cleaned[idx].text !== '-'
+            ) {
+              const sibIndent = cleaned[idx].indent;
+              while (idx < cleaned.length && cleaned[idx].indent === sibIndent) {
+                const sLine = cleaned[idx].text;
+                if (sLine.startsWith('- ') || sLine === '-') break;
+                const sColon = findBlockMappingColon(sLine);
+                if (sColon === -1) {
+                  idx++;
+                  continue;
+                }
+                const sKey = normalizeYamlKey(sLine.slice(0, sColon));
+                const sValStr = sLine.slice(sColon + 1).trim();
+                idx++;
+                if (sValStr !== '') {
+                  itemObj[sKey] = parseFlowValue(sValStr);
+                } else if (
+                  idx < cleaned.length &&
+                  (cleaned[idx].indent > sibIndent ||
+                    (cleaned[idx].indent === sibIndent && (cleaned[idx].text.startsWith('- ') || cleaned[idx].text === '-')))
+                ) {
+                  itemObj[sKey] = parseBlock();
+                } else {
+                  itemObj[sKey] = null;
+                }
+              }
+            }
+            arr.push(itemObj);
+          } else {
+            arr.push(parseFlowValue(rest));
+          }
         }
       }
       return arr;
@@ -280,18 +380,22 @@ function parseYamlLines(yamlText) {
     const mapIndent = cleaned[idx].indent;
     while (idx < cleaned.length && cleaned[idx].indent === mapIndent) {
       const line = cleaned[idx].text;
-      if (line.startsWith('- ')) break;
-      const colonIdx = findFlowColon(line);
+      if (line.startsWith('- ') || line === '-') break;
+      const colonIdx = findBlockMappingColon(line);
       if (colonIdx === -1) {
         idx++;
         continue;
       }
-      const key = line.slice(0, colonIdx).trim();
+      const key = normalizeYamlKey(line.slice(0, colonIdx));
       const valStr = line.slice(colonIdx + 1).trim();
       idx++;
       if (valStr !== '') {
         obj[key] = parseFlowValue(valStr);
-      } else if (idx < cleaned.length && cleaned[idx].indent > mapIndent) {
+      } else if (
+        idx < cleaned.length &&
+        (cleaned[idx].indent > mapIndent ||
+          (cleaned[idx].indent === mapIndent && (cleaned[idx].text.startsWith('- ') || cleaned[idx].text === '-')))
+      ) {
         obj[key] = parseBlock();
       } else {
         obj[key] = null;

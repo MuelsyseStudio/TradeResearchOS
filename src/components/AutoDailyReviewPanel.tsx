@@ -1,26 +1,43 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   Bot,
   CheckCircle2,
   ClipboardCopy,
+  Clock,
   DownloadCloud,
   FileJson,
+  Layers,
   Loader2,
+  Radio,
   RefreshCw,
   Settings2,
+  ShieldAlert,
   Sparkles,
   TrendingDown,
   TrendingUp,
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import type { AiProvider, AiSafeConfig, AutoReviewResult, BackgroundJobSummary, MarketPacket, ReconcileItem, ReconcileReport } from '../types';
+import { useEventStreamStatus, useSseEvent } from '../contexts/EventStreamContext';
+import { useI18n } from '../i18n';
+import type {
+  AiProvider,
+  AiSafeConfig,
+  AutoReviewResult,
+  BackgroundJobSummary,
+  CatalystPoolResponse,
+  DailyReviewStructuredSidecar,
+  MarketPacket,
+  ReconcileItem,
+  ReconcileReport,
+} from '../types';
 import { IntradaySparkline } from './IntradaySparkline';
 import { AiProviderPicker, getAiProviderModelLabel, isAiProviderReady } from './AiProviderPicker';
 import { ReconcileAuditBanner } from './ReconcileAuditBanner';
 import { ComplianceDisclaimerBanner } from './ComplianceDisclaimerBanner';
+import type { DailyReviewIntelRef } from '../utils/dailyReviewIntelStore';
 
 interface AutoDailyReviewPanelProps {
   aiConfig: AiSafeConfig | null;
@@ -28,8 +45,16 @@ interface AutoDailyReviewPanelProps {
   currentForm?: Record<string, any>;
   recentDailyJob?: BackgroundJobSummary | null;
   externalNotesAppend?: { text: string; nonce: number } | null;
+  importedIntelRef?: DailyReviewIntelRef | null;
+  includeIntelRefInAi?: boolean;
   onPacketFetched: (packet: MarketPacket) => void;
-  onDraftGenerated: (form: Record<string, any>, audit: AutoReviewResult['auditTrail'] | null, warnings?: string[]) => void;
+  onDraftGenerated: (
+    form: Record<string, any>,
+    audit: AutoReviewResult['auditTrail'] | null,
+    warnings?: string[],
+    structuredSidecar?: DailyReviewStructuredSidecar | null
+  ) => void;
+  draftSidecar?: DailyReviewStructuredSidecar | null;
   onJobStarted?: (job: BackgroundJobSummary) => void;
   onJobFinished?: () => void;
   onOpenAiSettings: () => void;
@@ -53,19 +78,56 @@ export function resolveDailyWatchStocksPayload(params: {
   return undefined;
 }
 
+const ALLOWED_CRED_DELTAS = [-0.1, -0.05, 0, 0.05, 0.1] as const;
+
+function clampReviewCredibilityDelta(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 0;
+  if (n <= -0.1) return -0.1;
+  if (n >= 0.1) return 0.1;
+  let best = 0;
+  let bestDist = Infinity;
+  for (const d of ALLOWED_CRED_DELTAS) {
+    const dist = Math.abs(n - d);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = d;
+    }
+  }
+  return best;
+}
+
+function sanitizeGeneratedReviewForm<T extends Record<string, any> | null | undefined>(form: T): T {
+  if (!form || typeof form !== 'object' || !Array.isArray(form.credibilityAdjustments)) return form;
+  return {
+    ...form,
+    credibilityAdjustments: form.credibilityAdjustments.map((adj: any) =>
+      adj && typeof adj === 'object' ? { ...adj, delta: clampReviewCredibilityDelta(adj.delta) } : adj
+    ),
+  };
+}
+
 export const AutoDailyReviewPanel: React.FC<AutoDailyReviewPanelProps> = ({
   aiConfig,
   packet,
   currentForm,
   recentDailyJob,
   externalNotesAppend,
+  importedIntelRef,
+  includeIntelRefInAi = true,
   onPacketFetched,
   onDraftGenerated,
+  draftSidecar,
   onJobStarted,
   onJobFinished,
   onOpenAiSettings,
   onToast,
 }) => {
+  const { colorConvention } = useI18n();
+  const upToken = colorConvention === 'global_green_up' ? 'var(--emerald)' : 'var(--crimson)';
+  const downToken = colorConvention === 'global_green_up' ? 'var(--crimson)' : 'var(--emerald)';
+  const breadth = packet?.marketSummary?.breadth;
+  const hasBreadth = Boolean(breadth?.ok && (breadth.total ?? 0) > 0 && breadth.redRatePct != null);
   // 分离保存默认预览值与用户手动编辑草稿，防止异步自选预填晚返回时覆盖用户输入
   const [defaultWatchPreview, setDefaultWatchPreview] = useState(
     aiConfig?.watchStocksConfigured ? (aiConfig.watchStocks || []).filter(Boolean).join(', ') : ''
@@ -74,6 +136,15 @@ export const AutoDailyReviewPanel: React.FC<AutoDailyReviewPanelProps> = ({
   const displayedWatchInput = userWatchDraft !== null ? userWatchDraft : defaultWatchPreview;
   const [fetchingMarket, setFetchingMarket] = useState(false);
   const [extraNotes, setExtraNotes] = useState('');
+  const [retrospectiveKey, setRetrospectiveKey] = useState('');
+  const [promptContextId, setPromptContextId] = useState<string>();
+  const chinaToday = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+  const historical = Boolean(packet?.actualTradeDate && packet.actualTradeDate < chinaToday);
+  const reviewKey = packet ? packet.actualTradeDate + '/' + packet.fetchedAt : '';
+  const forcedReplay = Boolean(packet && ('asOfDate' in packet || 'replayAsOfDate' in packet ||
+    ('replayActive' in packet && packet.replayActive)));
+  const reviewMode = historical && !forcedReplay && reviewKey === retrospectiveKey ? 'retrospective' :
+    historical ? 'replay' : undefined;
   const [selectedProvider, setSelectedProvider] = useState<AiProvider>(aiConfig?.provider || 'codex_cli');
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [activeJobStartedAt, setActiveJobStartedAt] = useState<number>(Date.now());
@@ -86,7 +157,27 @@ export const AutoDailyReviewPanel: React.FC<AutoDailyReviewPanelProps> = ({
   const [showImportModal, setShowImportModal] = useState(false);
   const [manualJsonText, setManualJsonText] = useState('');
   const [importingJson, setImportingJson] = useState(false);
+  const [catalystPool, setCatalystPool] = useState<CatalystPoolResponse | null>(null);
+  const [refreshingCatalyst, setRefreshingCatalyst] = useState(false);
+  const [catalystSseNotice, setCatalystSseNotice] = useState<{ date: string; stage: string; ts?: string } | null>(null);
+  const [localSidecar, setLocalSidecar] = useState<DailyReviewStructuredSidecar | null>(null);
+  const [showSidecarPreview, setShowSidecarPreview] = useState(true);
   const appliedJobIds = useRef<Set<string>>(new Set());
+
+  const activeTradeDateKey = String(packet?.actualTradeDate || currentForm?.date || '').trim();
+  const prevTradeDateKeyRef = useRef<string>(activeTradeDateKey);
+  useEffect(() => {
+    if (prevTradeDateKeyRef.current !== activeTradeDateKey) {
+      prevTradeDateKeyRef.current = activeTradeDateKey;
+      setLocalSidecar((prev) => {
+        if (!prev) return null;
+        const scDate = String(prev.tradeDate || (prev as any).date || '').trim();
+        return scDate && activeTradeDateKey && scDate === activeTradeDateKey ? prev : null;
+      });
+    }
+  }, [activeTradeDateKey]);
+
+  const activeSidecar = draftSidecar || localSidecar || (currentForm?.structuredSidecar as DailyReviewStructuredSidecar | null) || null;
 
   const onDraftGeneratedRef = useRef(onDraftGenerated);
   const onJobFinishedRef = useRef(onJobFinished);
@@ -170,61 +261,171 @@ export const AutoDailyReviewPanel: React.FC<AutoDailyReviewPanelProps> = ({
     }
   }, [activeJobId, recentDailyJob]);
 
-  // 轮询当前后台复盘任务（由于页面 Keep-Alive + 服务端异步执行，切到别的页面也能无缝跑完自动回填！）
+  const { connected: sseConnected } = useEventStreamStatus();
+  const sseConnectedRef = useRef(sseConnected);
+  sseConnectedRef.current = sseConnected;
+
+  const inspectActiveJob = useCallback(async (jobId: string) => {
+    try {
+      const res = await api.getJob(jobId);
+      const job = res.job;
+      if (job.status === 'completed') {
+        setActiveJobId(null);
+        onJobFinishedRef.current?.();
+        if (job.result && !appliedJobIds.current.has(job.id)) {
+          appliedJobIds.current.add(job.id);
+          setLastAudit(job.result.auditTrail || null);
+          setLastReconcile(job.result.reconcile || null);
+          const sc = (job.result.structuredSidecar || job.result.form?.structuredSidecar || null) as DailyReviewStructuredSidecar | null;
+          setLocalSidecar(sc || null);
+          onDraftGeneratedRef.current(
+            sanitizeGeneratedReviewForm(job.result.form),
+            job.result.auditTrail || null,
+            job.result.auditTrail?.warnings,
+            sc
+          );
+          onToastRef.current(
+            `后台复盘完成！${job.result.auditTrail?.provider || ''} 已基于 ${job.result.auditTrail?.intradayBarsGrounded || ''} 条真实 1m K线自动回填十节表单`
+          );
+        }
+      } else if (job.status === 'failed' || job.status === 'cancelled') {
+        appliedJobIds.current.add(job.id);
+        setActiveJobId(null);
+        onJobFinishedRef.current?.();
+        onToastRef.current(
+          job.status === 'cancelled'
+            ? '后台复盘任务已取消'
+            : `后台复盘失败：${job.error || '未知错误'}`
+        );
+      }
+    } catch {
+      // transient network hiccup, retry next tick
+    }
+  }, []);
+
+  useSseEvent(
+    'job_update',
+    (payload) => {
+      if (!activeJobId || !payload?.job || payload.job.id !== activeJobId) return;
+      if (payload.job.status === 'completed' || payload.job.status === 'failed' || payload.job.status === 'cancelled') {
+        void inspectActiveJob(activeJobId);
+      }
+    },
+    Boolean(activeJobId)
+  );
+
+  // 监听 SSE 催化池就绪通知（20:00 星球归档落盘或手动刷新完成）
+  useSseEvent(
+    'pipeline_update',
+    (payload) => {
+      const ready = (payload?.summary as any)?.catalystPoolReady;
+      if (!ready || !ready.date) return;
+      const targetDate = packet?.actualTradeDate || currentForm?.date || '';
+      if (!targetDate || ready.date === targetDate) {
+        setCatalystSseNotice({
+          date: String(ready.date),
+          stage: String(ready.stage || 'evening_complete'),
+          ts: String(ready.ts || ''),
+        });
+      }
+    },
+    true
+  );
+
+  // 随交易日变化自动读取催化池阶段摘要
+  const catalystTargetDate = packet?.actualTradeDate || currentForm?.date || '';
+  useEffect(() => {
+    if (!catalystTargetDate) {
+      setCatalystPool(null);
+      return;
+    }
+    let alive = true;
+    const ctrl = new AbortController();
+    api
+      .getCatalystPool(catalystTargetDate, undefined, ctrl.signal)
+      .then((res) => {
+        if (!alive) return;
+        if (res?.ok) setCatalystPool(res);
+      })
+      .catch(() => {
+        // non-fatal if catalyst pool not generated yet
+      });
+    return () => {
+      alive = false;
+      ctrl.abort();
+    };
+  }, [catalystTargetDate]);
+
+  const handleRefreshCatalystPool = async () => {
+    const targetDate = packet?.actualTradeDate || currentForm?.date || undefined;
+    setRefreshingCatalyst(true);
+    try {
+      const res = await api.refreshCatalystPool({ date: targetDate, force: true });
+      setCatalystPool(res);
+      setCatalystSseNotice(null);
+      if (packet && res?.ok) {
+        const nextSummary = res.summary || {
+          tradeDate: res.tradeDate || targetDate,
+          stage: res.stage,
+          zsxqTodayPending: res.zsxqTodayPending,
+          totalItems: Array.isArray(res.items) ? res.items.length : undefined,
+          clusterCount: Array.isArray(res.clusters) ? res.clusters.length : undefined,
+          generatedAt: res.generatedAt,
+          pitCutoff: res.pitCutoff,
+          filteredFutureCount: res.filteredFutureCount,
+        };
+        onPacketFetched({ ...packet, catalystPoolSummary: nextSummary });
+      }
+      const stageText = res.stage === 'evening_complete' ? '晚间完整版（含星球归档）' : '盘后初版（实时电报+公告）';
+      const clusterCnt = res.clusters?.length ?? res.summary?.clusterCount ?? 0;
+      onToast(`催化池已增量刷新：${res.tradeDate || targetDate || '当日'} · ${stageText} · ${clusterCnt} 个催化簇`, 'success');
+    } catch (err: any) {
+      onToast(`增量刷新催化池失败：${err.message}`, 'error');
+    } finally {
+      setRefreshingCatalyst(false);
+    }
+  };
+
+  // 追踪当前后台复盘任务：优先由 SSE job_update 推送，仅在 SSE 断开时启用降级轮询
   useEffect(() => {
     if (!activeJobId) {
       setElapsedSec(0);
       return;
     }
     const updateElapsed = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       setElapsedSec(Math.max(0, Math.floor((Date.now() - activeJobStartedAt) / 1000)));
     };
     updateElapsed();
     const tick = setInterval(updateElapsed, 1000);
-
-    const poll = setInterval(async () => {
-      try {
-        const res = await api.getJob(activeJobId);
-        const job = res.job;
-        if (job.status === 'completed') {
-          setActiveJobId(null);
-          onJobFinishedRef.current?.();
-          if (job.result && !appliedJobIds.current.has(job.id)) {
-            appliedJobIds.current.add(job.id);
-            setLastAudit(job.result.auditTrail || null);
-            setLastReconcile(job.result.reconcile || null);
-            onDraftGeneratedRef.current(job.result.form, job.result.auditTrail || null, job.result.auditTrail?.warnings);
-            onToastRef.current(
-              `后台复盘完成！${job.result.auditTrail?.provider || ''} 已基于 ${job.result.auditTrail?.intradayBarsGrounded || ''} 条真实 1m K线自动回填十节表单`
-            );
-          }
-        } else if (job.status === 'failed' || job.status === 'cancelled') {
-          appliedJobIds.current.add(job.id);
-          setActiveJobId(null);
-          onJobFinishedRef.current?.();
-          onToastRef.current(
-            job.status === 'cancelled'
-              ? '后台复盘任务已取消'
-              : `后台复盘失败：${job.error || '未知错误'}`
-          );
-        }
-      } catch {
-        // transient network hiccup, retry next tick
-      }
-    }, 1500);
+    void inspectActiveJob(activeJobId);
+    const poll = !sseConnected
+      ? setInterval(() => {
+          if (sseConnectedRef.current) return;
+          if (typeof document !== 'undefined' && document.hidden) return;
+          void inspectActiveJob(activeJobId);
+        }, 2000)
+      : null;
 
     return () => {
       clearInterval(tick);
-      clearInterval(poll);
+      if (poll) clearInterval(poll);
     };
-  }, [activeJobId, activeJobStartedAt]);
+  }, [activeJobId, activeJobStartedAt, sseConnected, inspectActiveJob]);
 
   const handleLoadCompletedJob = async (jobId: string) => {
     try {
       const res = await api.getJob(jobId);
       if (res.job.result?.form) {
         setLastAudit(res.job.result.auditTrail || null);
-        onDraftGenerated(res.job.result.form, res.job.result.auditTrail || null, res.job.result.auditTrail?.warnings);
+        const sc = (res.job.result.structuredSidecar || res.job.result.form?.structuredSidecar || null) as DailyReviewStructuredSidecar | null;
+        setLocalSidecar(sc || null);
+        onDraftGenerated(
+          sanitizeGeneratedReviewForm(res.job.result.form),
+          res.job.result.auditTrail || null,
+          res.job.result.auditTrail?.warnings,
+          sc
+        );
         onToast('已从本地后台任务缓存恢复上次生成的十节复盘草稿！');
       }
     } catch (err: any) {
@@ -270,6 +471,15 @@ export const AutoDailyReviewPanel: React.FC<AutoDailyReviewPanelProps> = ({
 
   const providerLabel = (p: AiProvider) => getAiProviderModelLabel(aiConfig, p);
 
+  const matchingIntelRef = includeIntelRefInAi && importedIntelRef?.reviewDate === packet?.actualTradeDate ? importedIntelRef : null;
+  const buildCombinedExtraNotes = () => {
+    const parts = [extraNotes.trim()];
+    if (matchingIntelRef?.formattedText) {
+      parts.push(matchingIntelRef.formattedText);
+    }
+    return parts.filter(Boolean).join('\n\n');
+  };
+
   const handleRunAi = async () => {
     if (!packet) {
       onToast('按防幻觉铁律，请先点击「拉取真实 1 分钟数据」后再执行 AI 自动复盘！');
@@ -283,7 +493,7 @@ export const AutoDailyReviewPanel: React.FC<AutoDailyReviewPanelProps> = ({
     }
     setManualWarnings([]);
     try {
-      const res = await api.startAutoDailyReviewJob(packet, extraNotes, provider);
+      const res = await api.startAutoDailyReviewJob(packet, buildCombinedExtraNotes(), provider, reviewMode);
       setActiveJobStartedAt(Date.now());
       setActiveJobId(res.job.id);
       onJobStarted?.(res.job);
@@ -299,8 +509,9 @@ export const AutoDailyReviewPanel: React.FC<AutoDailyReviewPanelProps> = ({
       return;
     }
     try {
-      const res = await api.buildReviewPrompt(packet, extraNotes);
+      const res = await api.buildReviewPrompt(packet, buildCombinedExtraNotes(), reviewMode);
       await navigator.clipboard.writeText(res.combinedPrompt);
+      setPromptContextId(res.promptContextId);
       onToast('已复制「防幻觉完整 Prompt + 真实分钟数据包」，可直接贴入 ChatGPT / Gemini 网页版运行！');
     } catch (err: any) {
       onToast(`生成或复制 Prompt 失败：${err.message}`);
@@ -311,11 +522,13 @@ export const AutoDailyReviewPanel: React.FC<AutoDailyReviewPanelProps> = ({
     if (!packet) return;
     setImportingJson(true);
     try {
-      const res = await api.parseManualReviewJson(packet, manualJsonText);
+      const res = await api.parseManualReviewJson(packet, manualJsonText, reviewMode, promptContextId);
       setManualWarnings(res.warnings || []);
       setLastAudit(null);
       setLastReconcile(res.reconcile || null);
-      onDraftGenerated(res.form, null, res.warnings);
+      const sc = ((res as any).structuredSidecar || res.form?.structuredSidecar || null) as DailyReviewStructuredSidecar | null;
+      setLocalSidecar(sc || null);
+      onDraftGenerated(sanitizeGeneratedReviewForm(res.form), null, res.warnings, sc);
       setShowImportModal(false);
       setManualJsonText('');
       onToast('已通过防幻觉与卡片编号校验，并自动填充十节复盘表单！');
@@ -328,8 +541,8 @@ export const AutoDailyReviewPanel: React.FC<AutoDailyReviewPanelProps> = ({
 
   const pctColor = (v: number | null | undefined) => {
     if (v == null) return 'var(--text-muted)';
-    if (v > 0) return '#dc2626';
-    if (v < 0) return '#16a34a';
+    if (v > 0) return upToken;
+    if (v < 0) return downToken;
     return 'var(--text-secondary)';
   };
 
@@ -343,7 +556,7 @@ export const AutoDailyReviewPanel: React.FC<AutoDailyReviewPanelProps> = ({
     setApplyingReconcile(true);
     try {
       const res = await api.applyReconcileFixes({ kind: 'daily', form: currentForm, items, packet });
-      onDraftGenerated(res.form, lastAudit, []);
+      onDraftGenerated(sanitizeGeneratedReviewForm(res.form), lastAudit, [], activeSidecar);
       setLastReconcile(res.reconcile);
       onToast(`数值对账门禁已自动修正 ${res.applied} 处数字为实盘权威口径！`);
     } catch (err: any) {
@@ -491,13 +704,96 @@ export const AutoDailyReviewPanel: React.FC<AutoDailyReviewPanelProps> = ({
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <CheckCircle2 size={15} color="var(--emerald)" />
                   <strong>交易日 {packet.actualTradeDate}</strong>
+                  {historical && (
+                    <label style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                      信息范围
+                      <select className="input" style={{ width: 'auto' }} value={reviewMode}
+                        disabled={forcedReplay || Boolean(activeJobId) || importingJson}
+                        onChange={e => setRetrospectiveKey(e.target.value === 'retrospective' ? reviewKey : '')}>
+                        <option value="replay">当时回放</option>
+                        <option value="retrospective">事后解释</option>
+                      </select>
+                      <span style={{ color: reviewMode === 'retrospective' ? 'var(--amber)' : 'var(--text-muted)' }}>
+                        {reviewMode === 'retrospective' ? '含后来信息，不能用于前瞻验证' : '仅使用截点内资料，未标时点的补充材料不发送'}
+                      </span>
+                    </label>
+                  )}
                   <span className="badge badge-navy mono">真实 1m K线 {packet.totalIntradayBars} 条</span>
                   <span className="badge badge-emerald">证据核验：{packet.evidenceCheck.status}</span>
+                  {(packet.dynamicCoreStocks?.length || 0) > 0 && (
+                    <span className="badge badge-muted mono">动态核心 +{packet.dynamicCoreStocks!.length}</span>
+                  )}
                 </div>
                 <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                   冻结时点 {packet.fetchedAt} · 已自动存档至 market_packets/
                 </span>
               </div>
+
+              {/* P0-1 全天候催化池阶段状态条 + 20:00 归档后一键增量刷新 */}
+              {(() => {
+                const cSum = catalystPool?.summary || packet.catalystPoolSummary || null;
+                const stage = catalystPool?.stage || cSum?.stage || 'post_close_preliminary';
+                const isComplete = stage === 'evening_complete';
+                const zsxqPending = catalystPool?.zsxqTodayPending ?? cSum?.zsxqTodayPending ?? !isComplete;
+                const clusterCount = catalystPool?.clusters?.length ?? cSum?.clusterCount ?? 0;
+                const totalItems = catalystPool?.items?.length ?? cSum?.totalItems ?? 0;
+                return (
+                  <div
+                    style={{
+                      padding: '8px 13px',
+                      borderRadius: 8,
+                      background: isComplete ? 'color-mix(in srgb, var(--navy) 8%, var(--bg-elev))' : 'var(--amber-soft)',
+                      border: `1px solid ${isComplete ? 'color-mix(in srgb, var(--navy) 30%, var(--border))' : 'color-mix(in srgb, var(--amber) 45%, var(--border))'}`,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: 8,
+                      fontSize: 12,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <Radio size={14} color={isComplete ? 'var(--navy)' : 'var(--amber)'} />
+                      <strong>全天候催化池：</strong>
+                      <span
+                        className={`badge ${isComplete ? 'badge-emerald' : 'badge-amber'}`}
+                        style={{ fontWeight: 700 }}
+                      >
+                        {isComplete ? '晚间完整版（含星球归档）' : '盘后初版（昨夜归档+实时电报/公告）'}
+                      </span>
+                      {clusterCount > 0 && (
+                        <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+                          {clusterCount} 簇 / {totalItems} 条
+                        </span>
+                      )}
+                      {zsxqPending && !isComplete && (
+                        <span style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>
+                          20:00 星球归档落盘后可一键增量刷新
+                        </span>
+                      )}
+                      {catalystSseNotice && (
+                        <span
+                          className="badge badge-crimson"
+                          style={{ fontSize: 11 }}
+                          title="SSE 实时检测到催化池更新"
+                        >
+                          SSE 最新催化可刷新 ({catalystSseNotice.stage === 'evening_complete' ? '完整版' : '已更新'})
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={refreshingCatalyst}
+                      onClick={handleRefreshCatalystPool}
+                      title="重新扫描当日 19:30 日切催化窗（含 20:00 星球归档与实时公告）"
+                    >
+                      <RefreshCw size={12} className={refreshingCatalyst ? 'spin' : ''} />
+                      {refreshingCatalyst ? '增量刷新中...' : '增量刷新催化'}
+                    </button>
+                  </div>
+                );
+              })()}
 
               {packet.dateMismatchWarning && (
                 <div className="field-block" style={{ marginBottom: 0, background: 'var(--amber-soft)', borderColor: 'var(--amber)', fontSize: 12.5 }}>
@@ -522,20 +818,21 @@ export const AutoDailyReviewPanel: React.FC<AutoDailyReviewPanelProps> = ({
 
                 <div className="panel panel-pad" style={{ padding: '11px 14px' }}>
                   <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>全市场广度与红盘率</div>
-                  <div className="num" style={{ fontSize: 20, fontWeight: 800, marginTop: 2, color: pctColor((packet.marketSummary.breadth.redRatePct || 50) - 50) }}>
-                    {packet.marketSummary.breadth.redRatePct != null ? `${packet.marketSummary.breadth.redRatePct}%` : '-'}
+                  <div className="num" style={{ fontSize: 20, fontWeight: 800, marginTop: 2, color: pctColor((hasBreadth ? breadth?.redRatePct ?? 50 : 50) - 50) }}>
+                    {hasBreadth && breadth?.redRatePct != null ? `${packet.marketSummary.breadth.redRatePct}%` : '-'}
                   </div>
                   <div className="num" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                    涨 {packet.marketSummary.breadth.up ?? '-'} / 跌 {packet.marketSummary.breadth.down ?? '-'} / 平 {packet.marketSummary.breadth.flat ?? '-'}
+                    {hasBreadth ? `涨 ${breadth?.up} / 跌 ${breadth?.down} / 平 ${breadth?.flat}` : '沪深京涨跌家数暂缺'}
+                    {hasBreadth && breadth?.fromArchive ? '（同日归档）' : ''}
                   </div>
                 </div>
 
                 <div className="panel panel-pad" style={{ padding: '11px 14px' }}>
                   <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>非ST涨停 / 跌停 / 炸板</div>
                   <div className="num" style={{ fontSize: 20, fontWeight: 800, marginTop: 2 }}>
-                    <span style={{ color: '#dc2626' }}>{packet.limitPools.ztCount ?? '-'}</span>
+                    <span style={{ color: upToken }}>{packet.limitPools.ztCount ?? '-'}</span>
                     <span style={{ color: 'var(--text-muted)', fontSize: 14 }}> / </span>
-                    <span style={{ color: '#16a34a' }}>{packet.limitPools.dtCount ?? '-'}</span>
+                    <span style={{ color: downToken }}>{packet.limitPools.dtCount ?? '-'}</span>
                     <span style={{ color: 'var(--text-muted)', fontSize: 14 }}> / </span>
                     <span>{packet.limitPools.zbCount ?? '-'}</span>
                   </div>
@@ -566,7 +863,7 @@ export const AutoDailyReviewPanel: React.FC<AutoDailyReviewPanelProps> = ({
                 <div style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--text-secondary)', marginBottom: 8 }}>
                   7 大核心指数权威日K + 1 分钟正式交易分时（241条 · 昨收基准虚线 + 黄色均价线）
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(235px, 1fr))', gap: 10 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(235px, 1fr))', gap: 10 }}>
                   {packet.indices.map((idx) => (
                     <div key={idx.code} className="panel" style={{ padding: '10px 12px' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 4 }}>
@@ -593,13 +890,13 @@ export const AutoDailyReviewPanel: React.FC<AutoDailyReviewPanelProps> = ({
                           </div>
                           {idx.intraday.maxUp10m && (
                             <div style={{ color: 'var(--text-secondary)' }}>
-                              <TrendingUp size={10} style={{ marginRight: 3, color: '#dc2626' }} />
+                              <TrendingUp size={10} style={{ marginRight: 3, color: upToken }} />
                               10m最强 {idx.intraday.maxUp10m.fromTime}→{idx.intraday.maxUp10m.toTime} ({fmtPct(idx.intraday.maxUp10m.deltaPct)})
                             </div>
                           )}
                           {idx.intraday.maxDown10m && idx.intraday.maxDown10m.deltaPct < -0.15 && (
                             <div style={{ color: 'var(--text-secondary)' }}>
-                              <TrendingDown size={10} style={{ marginRight: 3, color: '#16a34a' }} />
+                              <TrendingDown size={10} style={{ marginRight: 3, color: downToken }} />
                               10m最急杀 {idx.intraday.maxDown10m.fromTime}→{idx.intraday.maxDown10m.toTime} ({fmtPct(idx.intraday.maxDown10m.deltaPct)})
                             </div>
                           )}
@@ -771,6 +1068,32 @@ export const AutoDailyReviewPanel: React.FC<AutoDailyReviewPanelProps> = ({
         </div>
 
         <div className="panel-pad">
+          {matchingIntelRef && (
+            <div
+              style={{
+                marginBottom: 10,
+                padding: '7px 10px',
+                border: '1px solid color-mix(in srgb, var(--teal) 35%, var(--border))',
+                borderLeft: '2px solid var(--teal)',
+                background: 'var(--bg-subtle)',
+                fontSize: 12,
+                color: 'var(--text-secondary)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 7,
+                flexWrap: 'wrap',
+              }}
+            >
+              <CheckCircle2 size={13} color="var(--teal)" />
+              <span>
+                已挂载 {matchingIntelRef.reviewDate} 复盘参考材料（采集批次 {matchingIntelRef.date}
+                {matchingIntelRef.hotThemes.length > 0
+                  ? ` · 共识：${matchingIntelRef.hotThemes.slice(0, 5).map((x) => x.kw).join(' / ')}`
+                  : ''}
+                ），点击下方一键生成或复制 Prompt 时将自动带入。
+              </span>
+            </div>
+          )}
           <div className="field-group" style={{ marginBottom: 12 }}>
             <label className="field-label">
               可选补充硬材料（粘贴今日 DR001 / 央行逆回购 / 两融余额 / 龙虎榜 / 突发宏观公告，留空则缺失项自动记入缺口、绝不编造）
@@ -861,6 +1184,276 @@ export const AutoDailyReviewPanel: React.FC<AutoDailyReviewPanelProps> = ({
             applying={applyingReconcile}
             onApplyAutoFix={currentForm ? handleApplyReconcileFix : undefined}
           />
+
+          {/* Wave 2 结构化 Sidecar 审核预览（A/B/C定性 · 观察锚隔离 vs 候选席位 · 反后视镜样本 · 第十节 SOP） */}
+          {activeSidecar && (
+            <div
+              style={{
+                marginTop: 14,
+                border: '1px solid color-mix(in srgb, var(--navy) 30%, var(--border))',
+                borderRadius: 8,
+                overflow: 'hidden',
+                background: 'var(--bg-elev)',
+              }}
+            >
+              <div
+                style={{
+                  padding: '8px 12px',
+                  background: 'var(--bg-soft)',
+                  borderBottom: showSidecarPreview ? '1px solid var(--border)' : 'none',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }}>
+                  <Layers size={14} color="var(--navy)" />
+                  <strong>结构化 Sidecar 审核预览</strong>
+                  <span className="badge badge-navy mono">v{activeSidecar.schemaVersion || '2.0'}</span>
+                  <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                    落库提交时将自动旁挂写入 market_packets/{activeSidecar.tradeDate || currentForm?.date || 'YYYY-MM-DD'}_review_structured.json
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setShowSidecarPreview((v) => !v)}
+                >
+                  {showSidecarPreview ? '收起预览' : '展开结构化预览'}
+                </button>
+              </div>
+
+              {showSidecarPreview && (
+                <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 12, fontSize: 12 }}>
+                  {/* 1. A/B/C 三级催化定性与预期计入水位 */}
+                  {Array.isArray(activeSidecar.priceInMatrix) && activeSidecar.priceInMatrix.length > 0 && (
+                    <div>
+                      <div style={{ fontWeight: 700, color: 'var(--navy)', marginBottom: 6 }}>
+                        ① 板块集群 A/B/C 三级催化定性 & 预期计入水位（{activeSidecar.priceInMatrix.length} 条）
+                      </div>
+                      <div style={{ overflowX: 'auto', border: '1px solid var(--border)', borderRadius: 6 }}>
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>题材 / 主线</th>
+                              <th style={{ width: 96 }}>催化定性</th>
+                              <th style={{ width: 96 }}>预期计入水位</th>
+                              <th>待兑现差值 / 依据</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {activeSidecar.priceInMatrix.map((row, idx) => {
+                              const tier = String(row.tier || 'C').toUpperCase();
+                              const tierCls = tier.startsWith('A')
+                                ? 'badge-emerald'
+                                : tier.startsWith('B')
+                                ? 'badge-amber'
+                                : 'badge-muted';
+                              const tierText = tier.startsWith('A')
+                                ? 'A类·认知有根'
+                                : tier.startsWith('B')
+                                ? 'B类·当日实证'
+                                : 'C类·筹码博弈';
+                              return (
+                                <tr key={`${row.theme}-${idx}`}>
+                                  <td style={{ fontWeight: 600 }}>
+                                    {row.theme}
+                                    {(row.cognitionIds || []).length > 0 && (
+                                      <span className="mono" style={{ marginLeft: 5, fontSize: 11, color: 'var(--teal)' }}>
+                                        [{row.cognitionIds!.join(', ')}]
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td>
+                                    <span className={`badge ${tierCls}`} style={{ fontSize: 11 }}>{tierText}</span>
+                                  </td>
+                                  <td>
+                                    <span className="badge badge-navy" style={{ fontSize: 11 }}>
+                                      {row.level || (row as any).priceInLevel || '待评估'}
+                                    </span>
+                                  </td>
+                                  <td style={{ color: 'var(--text-secondary)' }}>{row.gap || '-'}</td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 2. 看 A 做 B：观察锚隔离 vs 可观察候选席位 */}
+                  {((activeSidecar.nextDaySop?.anchorOnlyStocks?.length || 0) > 0 ||
+                    (activeSidecar.nextDaySop?.watchCandidates?.length || 0) > 0) && (
+                    <div className="grid-2">
+                      <div
+                        style={{
+                          padding: '9px 11px',
+                          borderRadius: 6,
+                          border: '1px solid color-mix(in srgb, var(--amber) 45%, var(--border))',
+                          background: 'var(--amber-soft)',
+                        }}
+                      >
+                        <div style={{ fontWeight: 700, color: 'var(--amber)', marginBottom: 6, display: 'flex', alignItems: 'center', gap: 5 }}>
+                          <ShieldAlert size={13} />
+                          观察锚物理隔离（仅作定价观察锚·不入可交易候选席位）
+                        </div>
+                        {(activeSidecar.nextDaySop?.anchorOnlyStocks || []).length === 0 ? (
+                          <div style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>当日无触发强制隔离的观察锚标的</div>
+                        ) : (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                            {(activeSidecar.nextDaySop?.anchorOnlyStocks || []).map((st, idx) => (
+                              <div key={idx} style={{ fontSize: 11.5, lineHeight: 1.45 }}>
+                                <strong>{st.name}</strong>
+                                {st.code && <span className="mono" style={{ marginLeft: 4, color: 'var(--text-muted)' }}>{st.code}</span>}
+                                {st.reason && <span style={{ color: 'var(--text-secondary)', marginLeft: 6 }}>— {st.reason}</span>}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div
+                        style={{
+                          padding: '9px 11px',
+                          borderRadius: 6,
+                          border: '1px solid color-mix(in srgb, var(--navy) 35%, var(--border))',
+                          background: 'var(--bg-soft)',
+                        }}
+                      >
+                        <div style={{ fontWeight: 700, color: 'var(--navy)', marginBottom: 6 }}>
+                          可观察候选席位（TOP {(activeSidecar.nextDaySop?.watchCandidates || []).length} · 仅客观观察边界）
+                        </div>
+                        {(activeSidecar.nextDaySop?.watchCandidates || []).length === 0 ? (
+                          <div style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>当前无符合共振门槛的观察候选</div>
+                        ) : (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                            {(activeSidecar.nextDaySop?.watchCandidates || []).map((cand, idx) => (
+                              <div
+                                key={idx}
+                                style={{
+                                  padding: '5px 8px',
+                                  borderRadius: 5,
+                                  border: '1px solid var(--border)',
+                                  background: 'var(--bg-elev)',
+                                  fontSize: 11.5,
+                                  lineHeight: 1.45,
+                                }}
+                              >
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                  <strong>{cand.name}</strong>
+                                  {cand.code && <span className="mono" style={{ color: 'var(--text-muted)' }}>{cand.code}</span>}
+                                  {cand.role && <span className="badge badge-navy mono" style={{ fontSize: 10.5 }}>{cand.role}</span>}
+                                  {cand.theme && <span className="badge badge-muted" style={{ fontSize: 10.5 }}>{cand.theme}</span>}
+                                </div>
+                                {cand.resonanceLock && (
+                                  <div style={{ color: 'var(--teal)', marginTop: 2 }}>共振锁：{cand.resonanceLock}</div>
+                                )}
+                                {(cand.observationZone || (cand as any).observeZone || cand.defenseAnchor || (cand as any).existingDefense) && (
+                                  <div style={{ color: 'var(--text-secondary)', marginTop: 2 }}>
+                                    {(cand.observationZone || (cand as any).observeZone)
+                                      ? `观察价区：${cand.observationZone || (cand as any).observeZone}`
+                                      : ''}
+                                    {(cand.defenseAnchor || (cand as any).existingDefense)
+                                      ? ` ｜ 失效防守锚：${cand.defenseAnchor || (cand as any).existingDefense}`
+                                      : ''}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 3. 反后视镜盘中条件样本 & T+1 最佳不交易样本 */}
+                  {((activeSidecar.intradaySamples?.executable?.length || 0) > 0 || activeSidecar.intradaySamples?.bestNoTrade) && (
+                    <div className="grid-2">
+                      {(activeSidecar.intradaySamples?.executable?.length || 0) > 0 && (
+                        <div style={{ padding: '9px 11px', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg-soft)' }}>
+                          <div style={{ fontWeight: 700, color: 'var(--teal)', marginBottom: 6 }}>
+                            ③ 反后视镜 · 盘中可执行条件样本（仅引用 ≤ HH:MM 可见事实）
+                          </div>
+                          {activeSidecar.intradaySamples!.executable!.map((s, idx) => (
+                            <div key={idx} style={{ marginBottom: 6, fontSize: 11.5, lineHeight: 1.5 }}>
+                              <span className="badge badge-navy mono" style={{ marginRight: 6 }}>{s.time || '--:--'}</span>
+                              <strong>{s.stock || s.name || s.code}</strong>
+                              {s.visibleFacts && <div style={{ color: 'var(--text-secondary)', marginTop: 2 }}>可见事实：{s.visibleFacts}</div>}
+                              {(s.triggerCondition || (s as any).trigger) && (
+                                <div style={{ color: 'var(--navy)' }}>条件锚：{s.triggerCondition || (s as any).trigger}</div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {activeSidecar.intradaySamples?.bestNoTrade && (
+                        <div style={{ padding: '9px 11px', borderRadius: 6, border: '1px solid color-mix(in srgb, var(--crimson) 35%, var(--border))', background: 'var(--crimson-soft)' }}>
+                          <div style={{ fontWeight: 700, color: 'var(--crimson)', marginBottom: 6 }}>
+                            最佳不交易样本（管住手 · A股 T+1 锁仓约束）
+                          </div>
+                          <div style={{ fontSize: 11.5, lineHeight: 1.5 }}>
+                            {activeSidecar.intradaySamples.bestNoTrade.time && (
+                              <span className="badge badge-crimson mono" style={{ marginRight: 6 }}>
+                                {activeSidecar.intradaySamples.bestNoTrade.time}
+                              </span>
+                            )}
+                            <strong>
+                              {activeSidecar.intradaySamples.bestNoTrade.stock ||
+                                activeSidecar.intradaySamples.bestNoTrade.name ||
+                                activeSidecar.intradaySamples.bestNoTrade.code}
+                            </strong>
+                            {activeSidecar.intradaySamples.bestNoTrade.trapReason && (
+                              <div style={{ color: 'var(--text-secondary)', marginTop: 2 }}>
+                                陷阱识别：{activeSidecar.intradaySamples.bestNoTrade.trapReason}
+                              </div>
+                            )}
+                            {(activeSidecar.intradaySamples.bestNoTrade.tPlusOneConstraint ||
+                              (activeSidecar.intradaySamples.bestNoTrade as any).tPlus1Constraint) && (
+                              <div style={{ color: 'var(--crimson)', marginTop: 2 }}>
+                                T+1 约束：
+                                {activeSidecar.intradaySamples.bestNoTrade.tPlusOneConstraint ||
+                                  (activeSidecar.intradaySamples.bestNoTrade as any).tPlus1Constraint}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 4. 第十节开盘时间轴 SOP 预览 */}
+                  {Array.isArray(activeSidecar.nextDaySop?.timeline) && activeSidecar.nextDaySop!.timeline!.length > 0 && (
+                    <div>
+                      <div style={{ fontWeight: 700, color: 'var(--amber)', marginBottom: 6, display: 'flex', alignItems: 'center', gap: 5 }}>
+                        <Clock size={13} />
+                        ④ 第十节 · 次日开盘时间轴 SOP（09:25–11:00）
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 6 }}>
+                        {activeSidecar.nextDaySop!.timeline!.map((slot, idx) => (
+                          <div key={idx} style={{ padding: '7px 9px', borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg-soft)' }}>
+                            <div className="mono" style={{ fontWeight: 700, color: 'var(--amber)', fontSize: 11.5 }}>
+                              {slot.window || slot.timeWindow || slot.title || `时段 ${idx + 1}`}
+                            </div>
+                            <div style={{ color: 'var(--text-secondary)', marginTop: 2, fontSize: 11.5 }}>
+                              {slot.check || slot.signal || slot.detail || ''}
+                            </div>
+                            {slot.action && (
+                              <div style={{ color: 'var(--navy)', fontWeight: 600, marginTop: 2, fontSize: 11.5 }}>
+                                预案：{slot.action}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

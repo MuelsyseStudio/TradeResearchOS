@@ -239,6 +239,7 @@ function collectSanitizedDiagnostics(port = 3721) {
       hasGlmKey: Boolean(cfg.zhipu?.hasApiKey),
       hasCustomKey: Boolean(cfg.custom?.hasApiKey),
       codexCliReady: Boolean(cfg.codex_cli?.installed),
+      agyCliReady: Boolean(cfg.agy_cli?.installed),
       geminiCliReady: Boolean(cfg.gemini_cli?.installed),
     };
   } catch {
@@ -317,6 +318,7 @@ function collectSanitizedDiagnostics(port = 3721) {
       id: ed.edition,
       label: ed.editionLabel,
       buildDate: ed.buildDate,
+      buildInfo: require('./build-info.cjs').buildInfo,
       features: ed.features,
     },
     license: {

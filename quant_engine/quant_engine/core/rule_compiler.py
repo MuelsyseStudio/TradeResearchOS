@@ -94,7 +94,9 @@ def _eval_condition(cond: dict[str, Any], df_close: np.ndarray, df_high: np.ndar
 
 
 def compile_visual_rule(rule_json: dict[str, Any]) -> tuple[Callable[[BacktestContext], None], Callable[[BacktestContext, str], None]]:
-    """Compile a structured visual JSON rule config into (init_fn, on_bar_fn)."""
+    """Compile a structured visual JSON rule config into (init_fn, on_bar_fn) with O(1) causal caching."""
+    import math as _math
+
     entry_logic = str(rule_json.get("entryLogic") or "AND").upper()
     exit_logic = str(rule_json.get("exitLogic") or "OR").upper()
     entry_conds: list[dict[str, Any]] = list(rule_json.get("entryConditions") or [])
@@ -103,6 +105,65 @@ def compile_visual_rule(rule_json: dict[str, Any]) -> tuple[Callable[[BacktestCo
     fixed_weight = float(rule_json.get("targetWeight") or 0.30)
     lookback = int(rule_json.get("lookback") or 120)
 
+    _FAST_OPS = frozenset({
+        "CONST", "CLOSE", "MA", "EMA", "RSI", "BIAS",
+        "MACD_HIST", "MACD_DIF", "MACD_DEA",
+        "BOLL_UPPER", "BOLL_LOWER", "VOL_RATIO", "PCT_CHG",
+    })
+
+    def _compile_conds(conds: list[dict[str, Any]]) -> list[tuple[str, int, float, str, int, float, str]]:
+        compiled = []
+        for c in conds:
+            l_spec, r_spec = _normalize_condition_operands(c)
+            lk = str(l_spec.get("type") or "CONST").upper()
+            lp = int(l_spec.get("period") or 20)
+            lv = float(l_spec.get("value") or 0.0)
+            rk = str(r_spec.get("type") or "CONST").upper()
+            rp = int(r_spec.get("period") or 20)
+            rv = float(r_spec.get("value") or 0.0)
+            op = str(c.get("op") or ">").strip().lower()
+            compiled.append((lk, lp, lv, rk, rp, rv, op))
+        return compiled
+
+    entry_compiled = _compile_conds(entry_conds)
+    exit_compiled = _compile_conds(exit_conds)
+    all_fast = all(
+        lk in _FAST_OPS and rk in _FAST_OPS
+        for lk, _, _, rk, _, _, _ in (*entry_compiled, *exit_compiled)
+    )
+
+    def _eval_compiled_fast(ctx: BacktestContext, sym: str, item: tuple[str, int, float, str, int, float, str]) -> bool:
+        lk, lp, lv, rk, rp, rv, op = item
+        if lk == "CONST":
+            a1, a0 = lv, lv
+        else:
+            _, a1, a0 = ctx.causal_indicator_at(sym, lk, lp, min_bars=5)
+        if rk == "CONST":
+            b1, b0 = rv, rv
+        else:
+            _, b1, b0 = ctx.causal_indicator_at(sym, rk, rp, min_bars=5)
+        if op == "cross_above":
+            if _math.isnan(a0) or _math.isnan(a1) or _math.isnan(b0) or _math.isnan(b1):
+                return False
+            return a0 <= b0 and a1 > b1
+        if op == "cross_below":
+            if _math.isnan(a0) or _math.isnan(a1) or _math.isnan(b0) or _math.isnan(b1):
+                return False
+            return a0 >= b0 and a1 < b1
+        if _math.isnan(a1) or _math.isnan(b1):
+            return False
+        if op == ">":
+            return a1 > b1
+        if op == ">=":
+            return a1 >= b1
+        if op == "<":
+            return a1 < b1
+        if op == "<=":
+            return a1 <= b1
+        if op in ("==", "="):
+            return abs(a1 - b1) < 1e-6
+        return False
+
     def init_fn(ctx: BacktestContext) -> None:
         ctx.params["rule_name"] = rule_json.get("name", "可视化规则策略")
 
@@ -110,6 +171,32 @@ def compile_visual_rule(rule_json: dict[str, Any]) -> tuple[Callable[[BacktestCo
         del bar_dt
         n_syms = max(1, len(ctx.symbols))
         target_w = min(0.95 / n_syms, fixed_weight) if pos_mode == "equal_weight" else min(0.95, fixed_weight)
+        use_fast = all_fast and hasattr(ctx, "causal_indicator_at")
+
+        if use_fast:
+            for sym in ctx.symbols:
+                if ctx.bar_count(sym) < 5:
+                    continue
+                pos = ctx.position(sym)
+                has_pos = pos is not None and pos.quantity > 1e-9
+
+                if has_pos and exit_compiled:
+                    if exit_logic == "AND":
+                        should_exit = all(_eval_compiled_fast(ctx, sym, c) for c in exit_compiled)
+                    else:
+                        should_exit = any(_eval_compiled_fast(ctx, sym, c) for c in exit_compiled)
+                    if should_exit:
+                        ctx.close_position(sym, reason="满足可视化离场条件")
+                        continue
+
+                if not has_pos and entry_compiled:
+                    if entry_logic == "AND":
+                        should_enter = all(_eval_compiled_fast(ctx, sym, c) for c in entry_compiled)
+                    else:
+                        should_enter = any(_eval_compiled_fast(ctx, sym, c) for c in entry_compiled)
+                    if should_enter:
+                        ctx.order_target_percent(sym, target_w, reason="满足可视化入场条件")
+            return
 
         for sym in ctx.symbols:
             hist = ctx.history(sym, lookback)

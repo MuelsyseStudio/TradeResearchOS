@@ -8,7 +8,7 @@
 
 const fs = require('node:fs');
 const crypto = require('node:crypto');
-const { workspaceStateFile } = require('./app-paths.cjs');
+const { workspaceStateFile, workspaceStateFileReadOnly } = require('./app-paths.cjs');
 const { atomicWriteFileSync } = require('./lru-cache.cjs');
 
 function getNotesPath() {
@@ -17,7 +17,7 @@ function getNotesPath() {
 
 function loadStore() {
   try {
-    const p = getNotesPath();
+    const p = workspaceStateFileReadOnly('quick-notes.local.json');
     if (fs.existsSync(p)) {
       const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
       if (parsed && Array.isArray(parsed.items)) return parsed;
@@ -29,6 +29,7 @@ function loadStore() {
 }
 
 function saveStore(store) {
+  require('./backup-zip-service.cjs').assertRestoreRecoveryClean('quick-notes.save');
   atomicWriteFileSync(getNotesPath(), JSON.stringify(store, null, 2) + '\n', 'utf8');
 }
 

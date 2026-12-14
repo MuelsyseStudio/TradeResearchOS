@@ -9,7 +9,7 @@ const { encryptSecret, decryptSecret } = require('./secret-vault.cjs');
 const CONFIG_PATH = stateFile('ai-config.local.json');
 
 const OPENAI_COMPAT_PROVIDERS = ['deepseek', 'qwen', 'moonshot', 'zhipu', 'openai', 'custom'];
-const VALID_PROVIDERS = ['codex_cli', 'gemini_cli', 'deepseek', 'qwen', 'moonshot', 'zhipu', 'gemini', 'openai', 'custom'];
+const VALID_PROVIDERS = ['codex_cli', 'agy_cli', 'gemini_cli', 'deepseek', 'qwen', 'moonshot', 'zhipu', 'gemini', 'openai', 'custom'];
 
 // 旧版本在仅保存 AI 引擎时曾自动写入过固定的 6 只示例观察股，升级后按来源字段识别并待一次性确认
 const LEGACY_HARDCODED_WATCH_STOCKS = ['300308', '002384', '300502', '300394', '601398', '600519'];
@@ -23,6 +23,7 @@ function isExactLegacyDefaultWatchStocks(arr) {
 
 const PROVIDER_META = {
   codex_cli: { label: 'Codex 官方套餐', group: 'cli' },
+  agy_cli: { label: 'Antigravity CLI', group: 'cli' },
   gemini_cli: { label: 'Gemini CLI', group: 'cli' },
   deepseek: { label: 'DeepSeek', group: 'cn_api' },
   qwen: { label: '通义千问 Qwen', group: 'cn_api' },
@@ -39,6 +40,11 @@ const DEFAULT_CONFIG = {
     command: 'codex',
     model: '',
     reasoningEffort: 'medium',
+  },
+  agy_cli: {
+    command: 'agy',
+    model: 'gemini-4-neon-xhigh',
+    reasoningEffort: '',
   },
   gemini_cli: {
     command: 'gemini',
@@ -90,7 +96,7 @@ function maskKey(key) {
   return `${key.slice(0, 4)}...${key.slice(-4)}`;
 }
 
-const SAFE_CLI_BASENAMES = new Set(['codex', 'codex.exe', 'codex.cmd', 'gemini', 'gemini.exe', 'gemini.cmd']);
+const SAFE_CLI_BASENAMES = new Set(['codex', 'codex.exe', 'codex.cmd', 'agy', 'agy.exe', 'agy.cmd', 'gemini', 'gemini.exe', 'gemini.cmd']);
 
 function sanitizeCliCommand(rawCmd, fallback) {
   const s = String(rawCmd || '').trim();
@@ -99,6 +105,17 @@ function sanitizeCliCommand(rawCmd, fallback) {
   if (SAFE_CLI_BASENAMES.has(s.toLowerCase())) return s;
   if (path.isAbsolute(s) && SAFE_CLI_BASENAMES.has(base) && fs.existsSync(s)) return s;
   return fallback;
+}
+
+// 指定的桌面版可能在升级后迁移。路径失效时不可悄悄改用 PATH 上的另一版。
+function getCodexCommand(rawCmd) {
+  const cmd = sanitizeCliCommand(String(rawCmd ?? '').trim() || 'codex', '');
+  return /^codex(?:\.exe|\.cmd)?$/i.test(path.basename(cmd)) ? cmd : '';
+}
+
+function getAgyCommand(rawCmd) {
+  const cmd = sanitizeCliCommand(String(rawCmd ?? '').trim() || 'agy', '');
+  return /^agy(?:\.exe|\.cmd)?$/i.test(path.basename(cmd)) ? cmd : '';
 }
 
 /**
@@ -170,6 +187,7 @@ function runProbeAsync(cmd, args, timeoutMs = 4500) {
 let cachedCliStatus = {
   checkedAt: null,
   codex_cli: { installed: false, version: '', loggedIn: false, authStatus: '后台检测中...', command: 'codex' },
+  agy_cli: { installed: false, version: '', loggedIn: false, authStatus: '后台检测中...', command: 'agy' },
   gemini_cli: { installed: false, version: '', loggedIn: false, authStatus: '后台检测中...', command: 'gemini' },
 };
 let cachedCliAt = 0;
@@ -178,27 +196,30 @@ let cliProbeInFlight = null;
 function refreshLocalClisAsync() {
   if (cliProbeInFlight) return cliProbeInFlight;
   const cfg = loadRawConfig();
-  const codexCmd = sanitizeCliCommand(cfg.codex_cli.command, 'codex');
+  const codexCmd = getCodexCommand(cfg.codex_cli.command);
+  const agyCmd = getAgyCommand(cfg.agy_cli.command);
   const geminiCmd = sanitizeCliCommand(cfg.gemini_cli.command, 'gemini');
 
   cliProbeInFlight = (async () => {
     try {
-      const [codexVer, geminiVer] = await Promise.all([
+      const [codexVer, agyVer, geminiVer] = await Promise.all([
         runProbeAsync(codexCmd, ['--version']),
+        runProbeAsync(agyCmd, ['--version']),
         runProbeAsync(geminiCmd, ['--version']),
       ]);
-      const codexInstalled = codexVer.status === 0 && /codex/i.test(codexVer.output);
+      const codexVersion = codexVer.output.match(/^codex(?:-cli)? v?(\d+\.\d+\.\d+)\b/im)?.[1];
+      const codexInstalled = codexVer.status === 0 && Boolean(codexVersion);
       let codexLoggedIn = false;
       let codexAuthText = codexInstalled ? '未登录（请在终端运行 codex login）' : '未检测到本机 codex 命令';
       if (codexInstalled) {
         const loginProbe = await runProbeAsync(codexCmd, ['login', 'status']);
-        if (/logged in/i.test(loginProbe.output)) {
+        if (loginProbe.status === 0 && /^Logged in\b/im.test(loginProbe.output)) {
           codexLoggedIn = true;
-          codexAuthText = loginProbe.output.split(/\r?\n/).find((l) => /logged in/i.test(l)) || 'Logged in';
-        } else if (loginProbe.output) {
-          codexAuthText = loginProbe.output.split(/\r?\n/)[0];
+          codexAuthText = /^Logged in using ChatGPT\b/im.test(loginProbe.output) ? 'Logged in using ChatGPT' : 'Logged in';
         }
       }
+      const agyVersion = agyVer.output.match(/^(?:agy(?:\s+version)?\s+)?v?(\d+\.\d+\.\d+(?:[-+.\w]*)?)\b/im)?.[1];
+      const agyInstalled = agyVer.status === 0 && Boolean(agyVersion);
       const geminiInstalled =
         geminiVer.status === 0 &&
         geminiVer.output.length > 0 &&
@@ -208,10 +229,17 @@ function refreshLocalClisAsync() {
         checkedAt: new Date().toISOString(),
         codex_cli: {
           installed: codexInstalled,
-          version: codexInstalled ? codexVer.output.split(/\r?\n/)[0].trim() : '',
+          version: codexInstalled ? 'codex-cli ' + codexVersion : '',
           loggedIn: codexLoggedIn,
           authStatus: codexAuthText,
-          command: codexCmd,
+          command: cfg.codex_cli.command,
+        },
+        agy_cli: {
+          installed: agyInstalled,
+          version: agyInstalled ? 'agy ' + agyVersion : '',
+          loggedIn: agyInstalled,
+          authStatus: agyInstalled ? '已检测到本机 Antigravity CLI（将沿用当前登录态）' : '未检测到本机 agy 命令',
+          command: cfg.agy_cli.command,
         },
         gemini_cli: {
           installed: geminiInstalled,
@@ -314,6 +342,11 @@ function loadRawConfig() {
       model: stored.codex_cli?.model ?? DEFAULT_CONFIG.codex_cli.model,
       reasoningEffort: stored.codex_cli?.reasoningEffort ?? DEFAULT_CONFIG.codex_cli.reasoningEffort,
     },
+    agy_cli: {
+      command: stored.agy_cli?.command || DEFAULT_CONFIG.agy_cli.command,
+      model: stored.agy_cli?.model ?? DEFAULT_CONFIG.agy_cli.model,
+      reasoningEffort: stored.agy_cli?.reasoningEffort ?? DEFAULT_CONFIG.agy_cli.reasoningEffort,
+    },
     gemini_cli: {
       command: stored.gemini_cli?.command || DEFAULT_CONFIG.gemini_cli.command,
       model: stored.gemini_cli?.model ?? DEFAULT_CONFIG.gemini_cli.model,
@@ -337,6 +370,8 @@ function loadRawConfig() {
 function getSafeConfigForClient(forceCliRefresh = false) {
   const cfg = loadRawConfig();
   const localClis = detectLocalClis(forceCliRefresh);
+  const codexPending = localClis.codex_cli.command !== cfg.codex_cli.command;
+  const agyPending = localClis.agy_cli.command !== cfg.agy_cli.command;
 
   let effectiveProvider = cfg.provider;
   if (!cfg.hasSavedConfig) {
@@ -360,6 +395,7 @@ function getSafeConfigForClient(forceCliRefresh = false) {
 
   return {
     hasSavedConfig: cfg.hasSavedConfig,
+    cliProbePending: !localClis.checkedAt || codexPending || agyPending,
     watchStocksConfigured: cfg.watchStocksConfigured,
     watchStocksSource: cfg.watchStocksSource,
     watchStocksLegacyPendingConfirm: cfg.watchStocksLegacyPendingConfirm,
@@ -368,8 +404,12 @@ function getSafeConfigForClient(forceCliRefresh = false) {
     temperature: cfg.temperature,
     watchStocks: cfg.watchStocks,
     codex_cli: {
+      ...(codexPending ? { installed: false, loggedIn: false, version: '', authStatus: '后台检测中...' } : localClis.codex_cli),
       ...cfg.codex_cli,
-      ...localClis.codex_cli,
+    },
+    agy_cli: {
+      ...(agyPending ? { installed: false, loggedIn: false, version: '', authStatus: '后台检测中...' } : localClis.agy_cli),
+      ...cfg.agy_cli,
     },
     gemini_cli: {
       ...cfg.gemini_cli,
@@ -388,8 +428,7 @@ function getSafeConfigForClient(forceCliRefresh = false) {
   };
 }
 
-function saveConfig(patch) {
-  const current = loadRawConfig();
+function buildConfigPatch(patch, current) {
 
   const patchApi = (key) => ({
     ...(current[key].label !== undefined ? { label: (patch[key]?.label ?? current[key].label).trim() } : {}),
@@ -439,15 +478,28 @@ function saveConfig(patch) {
     nextWatchStocksSource = current.watchStocksSource === 'unset' ? 'unset' : undefined;
   }
 
+  const codexCommand = String(patch.codex_cli?.command ?? current.codex_cli.command).trim() || 'codex';
+  if (!getCodexCommand(codexCommand) && ((patch.provider ?? current.provider) === 'codex_cli' || codexCommand !== current.codex_cli.command)) {
+    throw Object.assign(new Error('Codex CLI 命令或路径无效，请填写 codex 或有效的 Codex CLI 绝对路径。原配置已保留。'), { statusCode: 400 });
+  }
+  const agyCommand = String(patch.agy_cli?.command ?? current.agy_cli.command).trim() || 'agy';
+  if (!getAgyCommand(agyCommand) && ((patch.provider ?? current.provider) === 'agy_cli' || agyCommand !== current.agy_cli.command)) {
+    throw Object.assign(new Error('Antigravity CLI 命令或路径无效，请填写 agy 或有效的 agy 可执行文件绝对路径。原配置已保留。'), { statusCode: 400 });
+  }
   const next = {
     provider: VALID_PROVIDERS.includes(patch.provider) ? patch.provider : current.provider,
     temperature: Number.isFinite(Number(patch.temperature)) ? Number(patch.temperature) : current.temperature,
     ...(nextWatchStocks !== undefined ? { watchStocks: nextWatchStocks } : {}),
     ...(nextWatchStocksSource !== undefined ? { watchStocksSource: nextWatchStocksSource } : {}),
     codex_cli: {
-      command: sanitizeCliCommand(patch.codex_cli?.command ?? current.codex_cli.command, 'codex'),
+      command: codexCommand,
       model: (patch.codex_cli?.model ?? current.codex_cli.model).trim(),
       reasoningEffort: (patch.codex_cli?.reasoningEffort ?? current.codex_cli.reasoningEffort).trim(),
+    },
+    agy_cli: {
+      command: agyCommand,
+      model: (patch.agy_cli?.model ?? current.agy_cli.model).trim(),
+      reasoningEffort: (patch.agy_cli?.reasoningEffort ?? current.agy_cli.reasoningEffort).trim(),
     },
     gemini_cli: {
       command: sanitizeCliCommand(patch.gemini_cli?.command ?? current.gemini_cli.command, 'gemini'),
@@ -468,6 +520,31 @@ function saveConfig(patch) {
     custom: patchApi('custom'),
   };
 
+  return next;
+}
+
+function saveConfig(patch) {
+  return persistConfig(buildConfigPatch(patch, loadRawConfig()));
+}
+
+async function testAndSaveConfig(patch, testConnection) {
+  const before = loadRawConfig();
+  const candidate = buildConfigPatch(patch, before);
+  const provider = candidate.provider;
+  const settings = candidate[provider];
+  if (settings.apiKey && !patch[provider]?.apiKey?.trim() &&
+      new URL(settings.baseUrl).origin !== new URL(before[provider].baseUrl).origin) {
+    throw Object.assign(new Error('服务地址已变更，请填写与新地址匹配的密钥。'), { statusCode: 400 });
+  }
+  const result = await testConnection(provider, candidate);
+  if (!result?.ok) throw Object.assign(new Error('连通测试失败，原配置已保留。'), { statusCode: 502 });
+  if (JSON.stringify(before) !== JSON.stringify(loadRawConfig())) {
+    throw Object.assign(new Error('测试期间配置已被其他窗口修改，请重新测试。'), { statusCode: 409 });
+  }
+  return { ...result, config: persistConfig(candidate) };
+}
+
+function persistConfig(next) {
   const encryptedNext = { ...next };
   for (const k of ['deepseek', 'qwen', 'moonshot', 'zhipu', 'gemini', 'openai', 'custom']) {
     if (encryptedNext[k] && encryptedNext[k].apiKey) {
@@ -485,9 +562,12 @@ module.exports = {
   PROVIDER_META,
   detectLocalClis,
   refreshLocalClisAsync,
+  getCodexCommand,
+  getAgyCommand,
   sanitizeCliCommand,
   resolveExecutableSpec,
   loadRawConfig,
   getSafeConfigForClient,
   saveConfig,
+  testAndSaveConfig,
 };

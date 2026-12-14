@@ -1,27 +1,25 @@
 {
   "name": "traderesearch-os",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": false,
   "license": "Apache-2.0",
-  "description": "Local-first global-market trading & research OS uniting discretionary Markdown KB v2 (SQLite FTS5), interactive K-line terminal, and Python/DuckDB quant backtesting.",
+  "description": "Local-first research OS (Research-Only Edition) uniting discretionary Markdown KB v2 (SQLite FTS5), interactive K-line terminal, DuckDB quant backtesting & AI Agent signal/RSS news push.",
   "homepage": "https://github.com/MuelsyseStudio/TradeResearchOS",
   "repository": {
     "type": "git",
     "url": "https://github.com/MuelsyseStudio/TradeResearchOS.git"
   },
   "keywords": [
-    "global-markets",
-    "discretionary-trading",
-    "quantitative-finance",
     "equity-research",
-    "trading-journal",
-    "markdown",
     "local-first",
+    "markdown",
     "kb-v2",
     "sqlite-fts5",
     "klinecharts",
     "duckdb",
-    "backtesting"
+    "backtesting",
+    "ai-agent",
+    "rss-alerts"
   ],
   "engines": {
     "node": ">=20.11.0"
@@ -31,10 +29,11 @@
     "server": "node server/index.cjs",
     "server:dev": "node -e \"process.env.SRW_DEV_ORIGIN='1'; require('./server/index.cjs')\"",
     "typecheck": "tsc --noEmit",
-    "build": "node scripts/build-edition.cjs open_source",
+    "build": "node scripts/build-edition.cjs open_source --research-only",
     "start": "node server/index.cjs",
-    "test": "node server/oss-smoke.test.cjs",
-    "test:kb": "node server/kb-v2.test.cjs"
+    "test": "node --test server/oss-research-lite.test.cjs server/bot-news-stream-push.test.cjs",
+    "test:kb": "node server/kb-v2.test.cjs",
+    "test:memory": "node server/agent-memory.test.cjs"
   },
   "dependencies": {
     "klinecharts": "^10.1.1",

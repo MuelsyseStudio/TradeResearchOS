@@ -1,0 +1,122 @@
+.module-help-trigger,
+.module-help-close {
+  box-sizing: border-box;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm, 4px);
+  background: transparent;
+  color: var(--text-secondary);
+  vertical-align: middle;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.module-help-trigger:hover,
+.module-help-close:hover {
+  background: var(--bg-hover);
+  color: var(--navy);
+}
+
+.module-help-trigger:focus-visible,
+.module-help-close:focus-visible,
+.module-help-body:focus-visible {
+  outline: 2px solid var(--navy);
+  outline-offset: -2px;
+}
+
+.module-help-dialog {
+  box-sizing: border-box;
+  position: fixed;
+  inset: 0;
+  width: min(34rem, calc(100% - 24px));
+  max-width: none;
+  max-height: calc(100% - 24px);
+  max-height: calc(100dvh - 24px);
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md, 6px);
+  background: var(--bg-elev);
+  color: var(--text);
+  font-family: var(--font-sans);
+  text-align: start;
+}
+
+.module-help-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.module-help-dialog::backdrop {
+  background: rgb(12 18 27 / 42%);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.module-help-header {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px 10px 20px;
+  border-bottom: 1px solid var(--border);
+}
+
+.module-help-header h2 {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.module-help-body {
+  min-height: 0;
+  padding: 16px 20px 21px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  line-height: 1.7;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.module-help-body p {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.module-help-body p:first-child {
+  color: var(--text);
+}
+
+.module-help-body h3 {
+  margin: 16px 0 3px;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+/* On narrow terminals the existing action strip can consume the whole title row. */
+@media (max-width: 900px) {
+  .topbar-left:has(> .module-help-trigger) { min-width: 44px !important; }
+  .topbar-left > .module-help-trigger { order: -1; }
+}
+
+@media (pointer: coarse) {
+  .module-help-trigger,
+  .module-help-close { width: 44px; height: 44px; }
+}
+
+@media print {
+  .module-help-trigger,
+  .module-help-dialog[open] { display: none; }
+  .module-help-dialog::backdrop { background: transparent; }
+}

@@ -27,7 +27,8 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { APP_ROOT, IS_PORTABLE_MODE, stateFile } = require('./app-paths.cjs');
-const { getEditionInfo } = require('./edition.cjs');
+const { getEditionInfo, isResearchInstaller } = require('./edition.cjs');
+const { PRO_FEATURES, MAX_FEATURES, PARTNER_FEATURES } = require('./entitlement-catalog.cjs');
 
 const PUBLIC_KEY_FILE = path.join(__dirname, 'license-public-key.pem');
 const RELEASE_CONFIG_FILE = path.join(APP_ROOT, 'release-config.json');
@@ -42,7 +43,8 @@ const BAKED_PUBLIC_KEY_PEM =
 
 const TIER_LABELS = {
   developer: '主理人开发者版（全功能）',
-  community_oss: '开源社区版（全功能开放）',
+  community_oss: '开源社区版（Free Core · Apache-2.0）',
+  commercial_email: '全功能商业版（邮箱授权已激活）',
   friend_trial: '朋友尊享体验授权（全功能）',
   pro_lifetime: 'Pro 创世买断版（v2.x 永久有效）',
   pro_annual: 'Pro 年度专业版（含永久回退权）',
@@ -51,23 +53,6 @@ const TIER_LABELS = {
   partner: '机构合作白标版（Partner）',
   free: '免费基础版（Free）',
 };
-
-const PRO_FEATURES = [
-  'multi_workspace',
-  'ai_daily_review',
-  'ic_adversarial_debate',
-  'ai_batch_ingest',
-  'trade_ledger_ai_import',
-  'custom_chart_drawings',
-  'scheduler_webhooks',
-  'periodic_meta_review',
-  'slime_bot_autonomous',
-  'brand_custom',
-  'bar_replay_trainer',
-  'multi_chart',
-];
-
-const MAX_FEATURES = ['quant_backtest'];
 
 let cachedMachineCode = null;
 
@@ -193,6 +178,8 @@ function decodeBase64Url(str) {
 }
 
 function getClockWatermarkPath() {
+  const researchInstaller = typeof isResearchInstaller === 'function' ? Boolean(isResearchInstaller()) : Boolean(isResearchInstaller);
+  if (researchInstaller) return stateFile('.clock-watermark.json');
   try {
     if (process.platform === 'win32') {
       const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
@@ -252,11 +239,26 @@ function todayLocalISO() {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+function parseIsoDateUtcMs(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || '').trim());
+  if (!m) return NaN;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const ms = Date.UTC(y, mo - 1, d);
+  const dt = new Date(ms);
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) {
+    return NaN;
+  }
+  return ms;
+}
+
 function daysBetweenISO(fromISO, toISO) {
-  const a = new Date(`${String(fromISO).slice(0, 10)}T00:00:00+08:00`).getTime();
-  const b = new Date(`${String(toISO).slice(0, 10)}T23:59:59+08:00`).getTime();
+  const a = parseIsoDateUtcMs(fromISO);
+  const b = parseIsoDateUtcMs(toISO);
   if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
-  return Math.ceil((b - a) / 86400000);
+  const diff = Math.round((b - a) / 86400000);
+  return diff === 0 ? 0 : diff;
 }
 
 function verifyLicenseKeyString(rawKey, options = {}) {
@@ -479,13 +481,14 @@ function getLicenseStatus(options = {}) {
   const relCfg = options.releaseConfig || loadReleaseConfig();
   const machineCode = String(options.machineCode || getMachineCode());
   if (relCfg.edition === 'open_source') {
+    const isFullOssResearch = relCfg.distribution === 'oss_research_lite';
     return {
       ok: true,
       activated: true,
       valid: true,
       schemaVersion: 2,
       tier: 'community_oss',
-      tierLabel: TIER_LABELS.community_oss,
+      tierLabel: isFullOssResearch ? '开源投研版 (Apache-2.0)' : TIER_LABELS.community_oss,
       holder: '开源社区用户',
       licenseId: 'OSS-APACHE-2.0',
       issuedAt: relCfg.buildDate || todayLocalISO(),
@@ -499,17 +502,20 @@ function getLicenseStatus(options = {}) {
       machineCode,
       buildDate: relCfg.buildDate,
       daysRemaining: null,
-      note: 'Apache-2.0 Open-Source Community Edition',
+      note: isFullOssResearch
+        ? 'Apache-2.0 Open-Source Research Edition (Full 12 Research Modules)'
+        : 'Apache-2.0 Open-Source Free Core Edition',
       activatedAt: null,
       keyPreview: '',
-      enforcementMode: 'open_source',
+      enforcementMode: isFullOssResearch ? 'permissive' : 'open_source',
       edition: 'open_source',
-      features: ['*'],
-      proUnlocked: true,
-      maxUnlocked: true,
+      features: isFullOssResearch ? ['*'] : [],
+      proUnlocked: isFullOssResearch,
+      maxUnlocked: isFullOssResearch,
       partnerUnlocked: false,
       proFeatures: PRO_FEATURES,
       maxFeatures: MAX_FEATURES,
+      partnerFeatures: PARTNER_FEATURES,
     };
   }
   const filePath = options.storagePath || getLicenseStoragePath();
@@ -573,26 +579,33 @@ function getLicenseStatus(options = {}) {
         partnerUnlocked: isPartner,
         proFeatures: PRO_FEATURES,
         maxFeatures: MAX_FEATURES,
+        partnerFeatures: PARTNER_FEATURES,
       };
     }
   }
 
-  // 未激活或授权失效状态
+  // 未激活或授权失效状态（邮箱授权商业版在通过在线审批后即为全功能商业版）
   const isDev = relCfg.edition === 'personal' && !IS_PORTABLE_MODE && relCfg.enforcementMode !== 'enforced';
-  const fallbackTier = isDev ? 'developer' : 'free';
+  const isEmailCommercial =
+    relCfg.enforcementMode === 'permissive' &&
+    (relCfg.authMode === 'email-approval' ||
+      (typeof __SRW_BAKED_ONLINE_APPROVAL__ !== 'undefined' && __SRW_BAKED_ONLINE_APPROVAL__));
+  const fallbackTier = isDev ? 'developer' : isEmailCommercial ? 'commercial_email' : 'free';
   const permissiveOpen = relCfg.enforcementMode === 'permissive' || isDev;
   return {
     ok: true,
-    activated: false,
-    valid: false,
+    activated: isEmailCommercial,
+    valid: isEmailCommercial,
     schemaVersion: 2,
     tier: fallbackTier,
     tierLabel: isDev
       ? TIER_LABELS.developer
+      : isEmailCommercial
+      ? TIER_LABELS.commercial_email
       : relCfg.enforcementMode === 'permissive'
       ? '体验预览模式（全功能暂开放）'
       : TIER_LABELS.free,
-    holder: isDev ? '本机主理人' : '未激活用户',
+    holder: isDev ? '本机主理人' : isEmailCommercial ? '邮箱授权商业用户' : '未激活用户',
     licenseId: '',
     issuedAt: '',
     expiresAt: null,
@@ -616,6 +629,7 @@ function getLicenseStatus(options = {}) {
     partnerUnlocked: false,
     proFeatures: PRO_FEATURES,
     maxFeatures: MAX_FEATURES,
+    partnerFeatures: PARTNER_FEATURES,
   };
 }
 
@@ -651,8 +665,10 @@ module.exports = {
   PUBLIC_KEY_FILE,
   PRO_FEATURES,
   MAX_FEATURES,
+  PARTNER_FEATURES,
   TIER_LABELS,
   getMachineCode,
+  daysBetweenISO,
   loadReleaseConfig,
   verifyLicenseKeyString,
   getLicenseStatus,

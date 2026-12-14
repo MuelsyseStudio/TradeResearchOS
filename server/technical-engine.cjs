@@ -13,9 +13,11 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { loadWatchlistConfig, fetchDailyKlinesRobust, fetchMultiTimeframeKlines } = require('./watchlist-service.cjs');
+const { loadWatchlistConfig, fetchDailyKlinesRobust, fetchMultiTimeframeKlines, SUPPORTED_KLINE_TIMEFRAMES } = require('./watchlist-service.cjs');
 const { resolveStockQuery } = require('./stock-researcher.cjs');
 const { invokeModel, parseJsonFromModelOutput } = require('./ai-provider.cjs');
+const { fetchEastmoneyJson, isEastmoneyUrl } = require('./eastmoney-rate-limiter.cjs');
+const { getLocalClockParts, isMarketTradingDay } = require('./equity-session-calendar.cjs');
 
 const { stateFile } = require('./app-paths.cjs');
 const RULES_PATH = stateFile('technical-alerts.local.json');
@@ -49,24 +51,27 @@ function stdDev(arr) {
   return Math.sqrt(variance);
 }
 
-function nowOffsetISO() {
-  const d = new Date();
-  const pad = (n) => String(n).padStart(2, '0');
-  const offsetMin = -d.getTimezoneOffset();
-  const sign = offsetMin >= 0 ? '+' : '-';
-  const abs = Math.abs(offsetMin);
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+function todayCnIso(now = new Date()) {
+  return getLocalClockParts(now, 'CN').dateStr;
+}
+
+function nowOffsetISO(now = new Date()) {
+  const parts = getLocalClockParts(now, 'CN');
+  return `${parts.dateStr}T${parts.hhmmss}+08:00`;
 }
 
 async function fetchJson(url, timeoutMs = 8000) {
+  if (isEastmoneyUrl(url)) {
+    return fetchEastmoneyJson(url, { headers: HEADERS, timeoutMs });
+  }
   const res = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
+fetchJson._routesEastmoneyThroughLimiter = true;
 
-function todayYMD() {
-  const d = new Date();
-  return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+function todayYMD(now = new Date()) {
+  return todayCnIso(now).replace(/-/g, '');
 }
 
 // ============================================================================
@@ -104,19 +109,22 @@ const METRIC_CATALOG = [
   { key: 'regChannelPosPct', label: '线性回归通道位置 (%)', scope: 'stock_peak', unit: '%', desc: 'OLS回归±2σ通道位置：>=96%触及上轨超买高点，<=4%触及下轨超卖支撑' },
 ];
 
+const VALID_SIGNAL_ROLES = ['overheat_no_chase', 'exit_defense', 'opportunity'];
+
 const DEFAULT_ALERT_RULES = [
   {
     id: 'rule-mkt-burst',
-    name: '高位炸板率攀升（情绪分歧见顶预警）',
+    name: '高位炸板率攀升（情绪分歧降温预警）',
     scope: 'market_sentiment',
     metric: 'burstRatePct',
     operator: '>=',
     threshold: 35,
     severity: 'high',
+    signalRole: 'exit_defense',
     enabled: true,
     sourceCardId: '067',
     sourceCardTitle: '短线体系（情绪周期）',
-    actionAdvice: '短线筹码剧烈松动，停止追高接力，仅保留核心龙头低吸或降仓防御。',
+    actionAdvice: '炸板率触及客观降温阈值，短线筹码松动：已有持仓优先去弱留强防守，新仓停止追高接力（仅供参考，非投资建议）。',
   },
   {
     id: 'rule-mkt-height',
@@ -126,23 +134,25 @@ const DEFAULT_ALERT_RULES = [
     operator: '>=',
     threshold: 6,
     severity: 'medium',
+    signalRole: 'overheat_no_chase',
     enabled: true,
     sourceCardId: '174',
     sourceCardTitle: '连板高度与监管天花板',
-    actionAdvice: '短线进入高标监管/兑现敏感区，关注高位断板负反馈风险（卡片067/174）。',
+    actionAdvice: '短线进入高标监管/兑现敏感区：主线趋势持仓在未见客观降温/破位前沿移动止盈线持有，新仓严控追高后排杂毛（卡片067/174，仅供参考）。',
   },
   {
     id: 'rule-mkt-red-euphoria',
-    name: '全市场红盘率极端一致高潮',
+    name: '全市场红盘率极端一致高潮（加速过热·禁追新仓）',
     scope: 'market_sentiment',
     metric: 'redRatePct',
     operator: '>=',
     threshold: 80,
     severity: 'medium',
+    signalRole: 'overheat_no_chase',
     enabled: true,
     sourceCardId: '071',
     sourceCardTitle: '短线体系（情绪极致一致）',
-    actionAdvice: '全市场红盘率处于历史高分位一致区，触发情绪过热观察阈值（仅供参考，非投资建议）。',
+    actionAdvice: '全市场红盘率处于历史高分位一致区：已有持仓在未出现炸板/跌停/溢价转负等客观降温信号前可沿 MA5/移动止盈线持有，新仓禁追高（仅供参考，非投资建议）。',
   },
   {
     id: 'rule-mkt-dt-spread',
@@ -152,10 +162,11 @@ const DEFAULT_ALERT_RULES = [
     operator: '>=',
     threshold: 18,
     severity: 'high',
+    signalRole: 'exit_defense',
     enabled: true,
     sourceCardId: '067',
     sourceCardTitle: '短线体系（情绪周期退潮）',
-    actionAdvice: '跌停家数突破观察阈值，市场进入弱势负反馈风险统计区（仅供参考，请按个人风控纪律独立决策）。',
+    actionAdvice: '跌停家数突破观察阈值，市场进入客观退潮负反馈防守区（仅供参考，请按个人风控纪律独立决策）。',
   },
   {
     id: 'rule-mkt-ice',
@@ -165,23 +176,25 @@ const DEFAULT_ALERT_RULES = [
     operator: '<=',
     threshold: 22,
     severity: 'info',
+    signalRole: 'opportunity',
     enabled: true,
     sourceCardId: '181',
     sourceCardTitle: '情绪判定（趋势/情绪二元冰点）',
-    actionAdvice: '红盘率处于历史低分位区间，仅作市场情绪温度统计观察（非操作建议）。',
+    actionAdvice: '红盘率处于历史低分位冰点观察区，适合跟踪先于大盘企稳的主线核心修复信号（仅供参考，非操作建议）。',
   },
   {
     id: 'rule-stk-ma5-bias',
-    name: 'MA5 正乖离超限（>8% 短线加速过热）',
+    name: 'MA5 正乖离超限（>8% 加速过热·禁追新仓）',
     scope: 'stock_peak',
     metric: 'ma5BiasPct',
     operator: '>=',
     threshold: 8,
-    severity: 'high',
+    severity: 'medium',
+    signalRole: 'overheat_no_chase',
     enabled: true,
     sourceCardId: '178',
     sourceCardTitle: '框架增订④ & 卡片178（乖离兑现检验）',
-    actionAdvice: '当前价格偏离 MA5 超过设定阈值，属于短期高乖离统计区，提示关注波动放大风险（非操作建议）。',
+    actionAdvice: '当前价格偏离 MA5 超过设定阈值，属于短期加速过热统计区：已有持仓未现破位/滞涨时可沿 MA5/移动止盈线继续持有，新仓禁追高、等待分歧回踩（仅供参考，非投资建议）。',
   },
   {
     id: 'rule-stk-macd-div',
@@ -191,10 +204,11 @@ const DEFAULT_ALERT_RULES = [
     operator: '==',
     threshold: 1,
     severity: 'high',
+    signalRole: 'exit_defense',
     enabled: true,
     sourceCardId: '055',
     sourceCardTitle: '技术分析（缠论背驰）',
-    actionAdvice: '价格创新高但 MACD 动能柱面积回落，触发动量背离统计标记，请结合个人规则复核风险。',
+    actionAdvice: '价格创新高但 MACD 动能柱面积回落，触发动量背离防守标记，请结合移动止盈/破位规则复核风控。',
   },
   {
     id: 'rule-stk-2b-top',
@@ -204,10 +218,11 @@ const DEFAULT_ALERT_RULES = [
     operator: '==',
     threshold: 1,
     severity: 'high',
+    signalRole: 'exit_defense',
     enabled: true,
     sourceCardId: '061',
     sourceCardTitle: '投机经典（2B 法则与 1-2-3）',
-    actionAdvice: '价格突破 20 日前高后回落至前高下方，触发 2B 结构形态统计标记（仅供参考，非投资建议）。',
+    actionAdvice: '价格突破 20 日前高后回落至前高下方，触发 2B 结构破位防守统计标记（仅供参考，非投资建议）。',
   },
   {
     id: 'rule-stk-wyckoff-stall',
@@ -217,36 +232,39 @@ const DEFAULT_ALERT_RULES = [
     operator: '==',
     threshold: 1,
     severity: 'high',
+    signalRole: 'exit_defense',
     enabled: true,
     sourceCardId: '054',
     sourceCardTitle: '技术分析（量价/威科夫）& 卡片196',
-    actionAdvice: '成交量显著放大而收盘涨幅受阻，触发量价背离风险观察标记（非投资建议）。',
+    actionAdvice: '成交量显著放大而收盘涨幅受阻，触发客观量价背离/滞涨防守观察标记（非投资建议）。',
   },
   {
     id: 'rule-stk-rsi6',
-    name: 'RSI(6) 极端超买过热区',
+    name: 'RSI(6) 极端超买过热区（禁追新仓）',
     scope: 'stock_peak',
     metric: 'rsi6',
     operator: '>=',
     threshold: 82,
     severity: 'medium',
+    signalRole: 'overheat_no_chase',
     enabled: true,
     sourceCardId: '058',
     sourceCardTitle: '技术分析（超买动量与位置互证）',
-    actionAdvice: 'RSI(6) 进入高位统计区，短期动量偏热，请结合支撑阻力位独立评估风险。',
+    actionAdvice: 'RSI(6) 进入短期超买过热统计区：主升趋势已有持仓可沿 MA5/移动止盈线继续持有观察，新仓禁追高、等待分歧回踩（仅供参考，非投资建议）。',
   },
   {
     id: 'rule-stk-ret5d',
-    name: '5日短期急涨加速赶顶（拥挤度警报）',
+    name: '5日短期急涨加速区（拥挤度·禁追新仓）',
     scope: 'stock_peak',
     metric: 'ret5dPct',
     operator: '>=',
     threshold: 20,
     severity: 'medium',
+    signalRole: 'overheat_no_chase',
     enabled: true,
     sourceCardId: '071',
     sourceCardTitle: '获利盘拥挤与短线兑现风险',
-    actionAdvice: '近 5 个交易日累计涨幅突破观察阈值，短期获利盘密集度升高（仅供参考）。',
+    actionAdvice: '近 5 个交易日累计涨幅突破观察阈值，短期获利盘拥挤度升高：已有持仓未现破位或放量滞涨前可沿 MA5/移动止盈线持有，新仓禁追高（仅供参考，非投资建议）。',
   },
   {
     id: 'rule-stk-ma20-break',
@@ -256,10 +274,11 @@ const DEFAULT_ALERT_RULES = [
     operator: '<=',
     threshold: -1.5,
     severity: 'high',
+    signalRole: 'exit_defense',
     enabled: true,
     sourceCardId: '053',
     sourceCardTitle: '技术分析（支撑阻力互换与止损）',
-    actionAdvice: '收盘价低于 MA20 超过设定阈值，触发趋势走弱统计提醒（非投资建议）。',
+    actionAdvice: '收盘价低于 MA20 超过设定阈值，触发趋势破位防守统计提醒（非投资建议）。',
   },
   {
     id: 'rule-stk-vic-down',
@@ -269,10 +288,11 @@ const DEFAULT_ALERT_RULES = [
     operator: '==',
     threshold: 1,
     severity: 'high',
+    signalRole: 'exit_defense',
     enabled: true,
     sourceCardId: '061',
     sourceCardTitle: '投机经典（维克多 1-2-3 趋势线法则）',
-    actionAdvice: '收盘有效跌破严格上升趋势线，1-2-3 反转第一步已触发，高度警惕反抽不创新高后的主跌段。',
+    actionAdvice: '收盘有效跌破严格上升趋势线，1-2-3 反转第一步已触发，进入破位防守观察，高度警惕反抽不创新高后的主跌段。',
   },
   {
     id: 'rule-stk-td-demand-break',
@@ -282,23 +302,25 @@ const DEFAULT_ALERT_RULES = [
     operator: '==',
     threshold: 1,
     severity: 'high',
+    signalRole: 'exit_defense',
     enabled: true,
     sourceCardId: '052',
     sourceCardTitle: 'Tom DeMark TD 客观切线 & 卡片052趋势确认',
-    actionAdvice: '跌破右侧最新两个需求低点连线，短期多头承接斜率失效，防守下看下一共振支撑或减仓。',
+    actionAdvice: '跌破右侧最新两个需求低点连线，短期多头承接斜率失效，进入客观破位防守观察，下看下一共振支撑。',
   },
   {
     id: 'rule-stk-reg-upper',
-    name: '触及线性回归 +2σ 通道上轨（超买见顶警戒）',
+    name: '触及线性回归 +2σ 通道上轨（加速过热·禁追新仓）',
     scope: 'stock_peak',
     metric: 'regChannelPosPct',
     operator: '>=',
     threshold: 96,
     severity: 'medium',
+    signalRole: 'overheat_no_chase',
     enabled: true,
     sourceCardId: '065',
     sourceCardTitle: '线性回归标准差通道 & 卡片065通道边界',
-    actionAdvice: '价格进入统计 +2σ 通道上轨极值区，均值回归概率大增，持仓宜逢高锁盈而非追高。',
+    actionAdvice: '价格进入统计 +2σ 通道上轨过热区：已有持仓未现放量滞涨或破位前可沿 MA5/移动止盈线持有观察，新仓禁追高（仅供参考，非投资建议）。',
   },
   {
     id: 'rule-stk-vic-breakout',
@@ -308,12 +330,84 @@ const DEFAULT_ALERT_RULES = [
     operator: '==',
     threshold: 1,
     severity: 'info',
+    signalRole: 'opportunity',
     enabled: true,
     sourceCardId: '061',
     sourceCardTitle: '投机经典（维克多 1-2-3 趋势线反转）',
-    actionAdvice: '放量突破下降压制线，观察回踩不破与放量站稳（卡片054/061）以确认空转多。',
+    actionAdvice: '放量突破下降压制线，观察回踩不破与放量站稳（卡片054/061）以确认右侧转强。',
   },
 ];
+
+function inferSignalRole(raw) {
+  if (raw && VALID_SIGNAL_ROLES.includes(raw.signalRole)) {
+    return raw.signalRole;
+  }
+  const id = String(raw?.id || '');
+  const defMatch = DEFAULT_ALERT_RULES.find((d) => d.id === id);
+  if (defMatch?.signalRole) return defMatch.signalRole;
+  if (id === 'rule-mkt-climax') return 'overheat_no_chase';
+
+  const metric = String(raw?.metric || '');
+  const op = String(raw?.operator || '>=');
+  const sev = String(raw?.severity || '');
+
+  // 右侧突破与冰点超卖机会类
+  if (metric === 'vicDownBreakout' || metric === 'tdSupplyBreakout') return 'opportunity';
+  if (
+    ['redRatePct', 'rsi6', 'rsi14', 'bollPosPct', 'regChannelPosPct'].includes(metric) &&
+    (op === '<=' || op === '<')
+  ) {
+    return 'opportunity';
+  }
+
+  // 真实破位、顶背驰、放量滞涨、跌停扩散、炸板率攀升等客观转弱防守类
+  if (
+    [
+      'macdTopDivergence',
+      'is2BTopSignal',
+      'isHighVolStall',
+      'vicUpBreakdown',
+      'tdDemandBreakdown',
+      'dtCount',
+      'burstRatePct',
+      'upperShadowPct',
+    ].includes(metric)
+  ) {
+    return 'exit_defense';
+  }
+  if (
+    ['ma20BiasPct', 'ma5BiasPct', 'sealRatePct', 'twoMarketAmtYi', 'sentimentScore'].includes(metric) &&
+    (op === '<=' || op === '<')
+  ) {
+    return 'exit_defense';
+  }
+
+  // 短期加速、高乖离、超买、一致高潮等「加速过热·禁追新仓」类
+  if (
+    [
+      'ma5BiasPct',
+      'ma20BiasPct',
+      'rsi6',
+      'rsi14',
+      'bollPosPct',
+      'ret5dPct',
+      'ret20dPct',
+      'regChannelPosPct',
+      'maxBoard',
+      'ztCount',
+      'redRatePct',
+      'sentimentScore',
+      'turnoverPct',
+      'volRatio5d',
+    ].includes(metric)
+  ) {
+    return 'overheat_no_chase';
+  }
+
+  if (sev === 'info') return 'opportunity';
+  if (sev === 'high') return 'exit_defense';
+  return 'overheat_no_chase';
+}
 
 function sanitizeRule(raw, idx = 0) {
   if (!raw || !raw.metric) return null;
@@ -324,6 +418,8 @@ function sanitizeRule(raw, idx = 0) {
   const op = ['>=', '<=', '>', '<', '=='].includes(raw.operator) ? raw.operator : '>=';
   const threshold = Number(raw.threshold);
   if (!Number.isFinite(threshold)) return null;
+  const severity = ['high', 'medium', 'info'].includes(raw.severity) ? raw.severity : 'medium';
+  const signalRole = inferSignalRole({ ...raw, operator: op, severity });
   return {
     id: String(raw.id || `rule-custom-${Date.now()}-${idx}`),
     name: String(raw.name || metricInfo?.label || raw.metric).trim(),
@@ -331,7 +427,8 @@ function sanitizeRule(raw, idx = 0) {
     metric: String(raw.metric),
     operator: op,
     threshold,
-    severity: ['high', 'medium', 'info'].includes(raw.severity) ? raw.severity : 'medium',
+    severity,
+    signalRole,
     enabled: raw.enabled !== false,
     sourceCardId: String(raw.sourceCardId || '').replace(/[^\d]/g, '').slice(0, 3),
     sourceCardTitle: String(raw.sourceCardTitle || '').trim(),
@@ -414,7 +511,11 @@ const MARKET_NODE_CHANNELS = {
     maxPositionPct: 25,
     colorTone: 'navy',
     boundCards: ['067', '181'],
-    actionNote: '情绪进入短线冰点（卡片181），禁止追高杂毛，仅可小仓布局错杀核心趋势或等待次日回暖反核。',
+    holdAction: 'trial_left',
+    holdLabel: '持仓：左侧轻仓观察，仅留抗跌主线核心',
+    entryAction: 'trial_only',
+    entryLabel: '开仓：仅小仓左侧试错错杀核心或等次日回暖反核',
+    actionNote: '情绪进入短线冰点（卡片181），禁止追高杂毛，仅可小仓观察错杀核心趋势或等待次日回暖反核。',
   },
   连续冰点: {
     channel: 'trial_only',
@@ -422,6 +523,10 @@ const MARKET_NODE_CHANNELS = {
     maxPositionPct: 35,
     colorTone: 'navy',
     boundCards: ['067', '181'],
+    holdAction: 'trial_left',
+    holdLabel: '持仓：左侧分批观察，优先守先企稳主线核心',
+    entryAction: 'trial_only',
+    entryLabel: '开仓：左侧小仓试错先于大盘企稳的核心标的',
     actionNote: '连续冰点杀跌动能衰减，盈亏比逐步转向有利，紧盯先于大盘企稳的主线核心。',
   },
   冰点回暖: {
@@ -430,6 +535,10 @@ const MARKET_NODE_CHANNELS = {
     maxPositionPct: 60,
     colorTone: 'emerald',
     boundCards: ['067', '181'],
+    holdAction: 'hold_trend',
+    holdLabel: '持仓：顺势持有回暖先手筹码，沿趋势线跟踪',
+    entryAction: 'attack_ok',
+    entryLabel: '开仓：胜率赔率共振进攻窗口，聚焦放量领涨主线',
     actionNote: '情绪由冰点转暖修复，属于胜率与赔率共振的黄金试错/进攻阶段，聚焦放量领涨主线。',
   },
   升温: {
@@ -438,39 +547,59 @@ const MARKET_NODE_CHANNELS = {
     maxPositionPct: 75,
     colorTone: 'emerald',
     boundCards: ['067', '071'],
-    actionNote: '赚钱效应扩散，允许围绕核心主线顺势进攻；仍须严守 MA5 乖离 <8% 纪律（框架增订④）。',
+    holdAction: 'hold_trend',
+    holdLabel: '持仓：主升顺势持股，沿 MA5/移动止盈线防守',
+    entryAction: 'attack_ok',
+    entryLabel: '开仓：允许围绕核心主线顺势进攻（控 MA5 乖离 <8%）',
+    actionNote: '赚钱效应扩散，已有持仓顺势持股；新开仓可围绕核心主线推进，仍须严守 MA5 乖离 <8% 纪律（框架增订④）。',
   },
   连续升温: {
     channel: 'attack_ok',
-    channelLabel: '连续升温 · 持有主升防加速过热',
-    maxPositionPct: 70,
+    channelLabel: '连续升温 · 持仓顺势拿 / 新仓提门槛',
+    maxPositionPct: 80,
     colorTone: 'emerald',
     boundCards: ['067', '071', '178'],
-    actionNote: '情绪连续走强，持仓享受主升溢价，但新开仓提高赔率门槛，警惕加速段一致见顶。',
+    holdAction: 'hold_trend',
+    holdLabel: '持仓：顺势持股享受主升溢价（未见降温不机械减仓）',
+    entryAction: 'attack_ok',
+    entryLabel: '开仓：聚焦主线核心分歧低吸，提高追高赔率门槛',
+    actionNote: '情绪连续走强，已有持仓顺势享受主升溢价，新开仓提高赔率门槛、避免盲目追高后排杂毛。',
   },
   高潮: {
-    channel: 'realize_only',
-    channelLabel: '一致高潮 · 逢高兑现 / 禁追新仓',
-    maxPositionPct: 40,
-    colorTone: 'crimson',
+    channel: 'hold_no_chase',
+    channelLabel: '高潮延续 · 持仓顺势拿 / 新仓不追高',
+    maxPositionPct: 75,
+    colorTone: 'amber',
     boundCards: ['071', '174', '178'],
-    actionNote: '全市场情绪进入一致高潮（卡片071），严防次日高开无人接力兑现，以高抛锁盈为主、禁追高开新仓！',
+    holdAction: 'hold_trend',
+    holdLabel: '持仓：顺势持股（未见降温不机械减仓）',
+    entryAction: 'no_chase_wait_pullback',
+    entryLabel: '开仓：控追高，等分歧回踩或核心换手',
+    actionNote: '市场进入一致高潮区（卡片071/178），执行双轨拆治：已有主线持仓在未触发客观降温/破位信号前顺势持有、沿移动止盈线防守；新开仓控追高，等待分歧回踩或核心换手确认。',
   },
   连续高潮: {
-    channel: 'forbidden_new',
-    channelLabel: '连续高潮 · 只卖不买红灯区',
-    maxPositionPct: 25,
-    colorTone: 'crimson',
+    channel: 'hold_no_chase',
+    channelLabel: '主升连续高潮 · 持股观察降温 / 禁盲目追杂毛',
+    maxPositionPct: 70,
+    colorTone: 'amber',
     boundCards: ['071', '174', '178'],
-    actionNote: '极端过热与高标监管天花板共振（卡片174），强制切换「只兑现不开新仓」模式，防范踩踏退潮！',
+    holdAction: 'hold_trend',
+    holdLabel: '持仓：主升顺势持有，紧盯客观降温信号',
+    entryAction: 'no_chase_wait_pullback',
+    entryLabel: '开仓：严控追高杂毛，仅看核心分歧换手',
+    actionNote: '主升连续高潮延续（卡片071/174/178）：只要尚未触发炸板攀升、跌停扩散、情绪拐头或昨日涨停溢价转负等客观降温信号，核心持仓仍顺势移动止盈持有；新开仓严控追高杂毛，仅看核心分歧换手。',
   },
   高潮降温: {
     channel: 'realize_only',
     channelLabel: '高潮降温 · 去弱留强防守兑现',
-    maxPositionPct: 35,
+    maxPositionPct: 40,
     colorTone: 'amber',
     boundCards: ['067', '071'],
-    actionNote: '高位分歧初现（炸板/回落增多），优先兑现后排跟风与高位破位票，切忌在分歧首日盲目重仓接飞刀。',
+    holdAction: 'trim_weak',
+    holdLabel: '持仓：客观降温触发，去弱留强并收缩仓位',
+    entryAction: 'trial_only',
+    entryLabel: '开仓：大幅收缩新仓，仅保留核心强承接轻仓观察',
+    actionNote: '高潮后触发客观降温/分歧信号（炸板攀升、跌停扩散、情绪拐头或溢价转负），持仓优先去弱留强兑现后排跟风与破位票，切忌分歧首日盲目重仓接飞刀。',
   },
   降温: {
     channel: 'trial_only',
@@ -478,7 +607,11 @@ const MARKET_NODE_CHANNELS = {
     maxPositionPct: 30,
     colorTone: 'amber',
     boundCards: ['067', '181'],
-    actionNote: '情绪处于退潮降温通道，停止接力中位股，保留现金等待新一轮冰点或主线切换确认。',
+    holdAction: 'trim_weak',
+    holdLabel: '持仓：去弱留强收缩防守，严守止损控回撤',
+    entryAction: 'trial_only',
+    entryLabel: '开仓：停止接力中位杂毛，仅轻仓试错或持币等待',
+    actionNote: '情绪处于退潮降温通道，停止接力中位股，持仓去弱留强控回撤，保留现金等待新一轮冰点或主线切换确认。',
   },
   连续降温: {
     channel: 'forbidden_new',
@@ -486,32 +619,75 @@ const MARKET_NODE_CHANNELS = {
     maxPositionPct: 20,
     colorTone: 'crimson',
     boundCards: ['067', '181'],
+    holdAction: 'defend',
+    holdLabel: '持仓：全面防守控回撤，绝不逆势补仓亏损筹码',
+    entryAction: 'forbidden_new',
+    entryLabel: '开仓：禁止开新仓，耐心等待情绪彻底出清至冰点',
     actionNote: '亏钱效应持续外溢，严守防守红线，绝不逆势补仓亏损筹码，耐心等待情绪彻底出清至冰点。',
   },
 };
 
+function parseOptionalFiniteNum(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
 function deriveMarketNodeState(sentiment, prevEntry = null) {
-  const score = Number(sentiment?.sentimentScore ?? 50);
-  const red = Number(sentiment?.redRatePct ?? 50);
-  const burst = Number(sentiment?.burstRatePct ?? 20);
-  const dt = Number(sentiment?.dtCount ?? 0);
+  const score = parseOptionalFiniteNum(sentiment?.sentimentScore) ?? 50;
+  const red = parseOptionalFiniteNum(sentiment?.redRatePct) ?? 50;
+  const burstVal = parseOptionalFiniteNum(sentiment?.burstRatePct);
+  const burst = burstVal ?? 20;
+  const dtVal = parseOptionalFiniteNum(sentiment?.dtCount);
+  const dt = dtVal ?? 0;
   const prevNode = prevEntry?.node || null;
-  const prevScore = Number.isFinite(Number(prevEntry?.sentimentScore)) ? Number(prevEntry.sentimentScore) : null;
+  const prevScore = parseOptionalFiniteNum(prevEntry?.sentimentScore);
   const delta = prevScore != null ? round2(score - prevScore) : 0;
+  const wasIce = prevNode === '冰点' || prevNode === '连续冰点';
+  const wasClimax = prevNode === '高潮' || prevNode === '连续高潮';
+
+  // 客观降温/亏钱效应触发器（主升顺趋势持股 vs 高潮转降温的客观分水岭）
+  const coolingTriggers = [];
+  if (burstVal != null && burstVal >= 35) {
+    coolingTriggers.push(`炸板率 ${round2(burstVal)}% ≥ 35%`);
+  }
+  if (dtVal != null && dtVal >= 15) {
+    coolingTriggers.push(`跌停扩散 ${dtVal}家 ≥ 15`);
+  }
+  if (prevScore != null && delta <= -10) {
+    coolingTriggers.push(`情绪温度单日回落 ${delta}分 ≤ -10`);
+  }
+  if (wasClimax && score < 68) {
+    coolingTriggers.push(`高位情绪回落至 ${round2(score)}分 < 68`);
+  }
+  const yestZt = parseOptionalFiniteNum(sentiment?.yestZtMedianPct ?? sentiment?.yestZtPremiumPct);
+  if (yestZt != null && yestZt < -0.5) {
+    coolingTriggers.push(`昨日涨停溢价转负 ${round2(yestZt)}% < -0.5%`);
+  }
+  const yestLianban = parseOptionalFiniteNum(sentiment?.yestLianbanMedianPct ?? sentiment?.yestLianbanPremiumPct);
+  if (yestLianban != null && yestLianban < -1.5) {
+    coolingTriggers.push(`昨日连板溢价转负 ${round2(yestLianban)}% < -1.5%`);
+  }
+  const coolingTriggered = coolingTriggers.length > 0;
 
   let node = '升温';
   const isIce = score <= 30 || red <= 22 || dt >= 28;
   const isClimax = score >= 76 || red >= 80;
-  const isCooling = delta <= -8 || burst >= 38 || (score < 48 && delta < 0);
+  const isCooling = coolingTriggered || delta <= -8 || burst >= 38 || (score < 48 && delta < 0);
 
   if (isIce) {
-    node = prevNode === '冰点' || prevNode === '连续冰点' ? '连续冰点' : '冰点';
+    node = wasIce ? '连续冰点' : '冰点';
+  } else if (wasClimax) {
+    // 已处于高潮/连续高潮：仅当命中客观降温信号或情绪明显跌破 68 才进入高潮降温；未见降温信号保持连续高潮顺势持股态
+    if (coolingTriggered || score < 68) {
+      node = '高潮降温';
+    } else {
+      node = '连续高潮';
+    }
   } else if (isClimax) {
-    node = prevNode === '高潮' || prevNode === '连续高潮' ? '连续高潮' : '高潮';
-  } else if ((prevNode === '冰点' || prevNode === '连续冰点') && score > 30) {
+    node = coolingTriggered ? '高潮降温' : '高潮';
+  } else if (wasIce && score > 30) {
     node = '冰点回暖';
-  } else if ((prevNode === '高潮' || prevNode === '连续高潮') && score < 76) {
-    node = '高潮降温';
   } else if (isCooling || score < 46) {
     node = prevNode === '降温' || prevNode === '连续降温' || prevNode === '高潮降温' ? '连续降温' : '降温';
   } else if (prevNode === '升温' || prevNode === '连续升温' || prevNode === '冰点回暖') {
@@ -525,8 +701,38 @@ function deriveMarketNodeState(sentiment, prevEntry = null) {
     node,
     prevNode,
     scoreDelta: delta,
+    coolingTriggers,
+    coolingTriggered,
     ...meta,
   };
+}
+
+function hydrateSentimentNodeEntry(raw) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const meta = MARKET_NODE_CHANNELS[raw.node];
+  const baseCooling = {
+    coolingTriggers: Array.isArray(raw.coolingTriggers) ? raw.coolingTriggers : [],
+    coolingTriggered: Boolean(raw.coolingTriggered),
+  };
+  if (!meta) return { ...raw, ...baseCooling };
+  // 兼容旧版落盘记录（缺少双轨字段 holdAction/entryAction）：纯内存补全双轨口径，不写盘
+  if (!raw.holdAction || !raw.entryAction) {
+    return {
+      ...raw,
+      channel: meta.channel,
+      channelLabel: meta.channelLabel,
+      maxPositionPct: meta.maxPositionPct,
+      colorTone: meta.colorTone,
+      boundCards: meta.boundCards,
+      actionNote: meta.actionNote,
+      holdAction: meta.holdAction,
+      holdLabel: meta.holdLabel,
+      entryAction: meta.entryAction,
+      entryLabel: meta.entryLabel,
+      ...baseCooling,
+    };
+  }
+  return { ...raw, ...baseCooling };
 }
 
 function loadSentimentChain() {
@@ -534,7 +740,7 @@ function loadSentimentChain() {
     if (fs.existsSync(SENTIMENT_CHAIN_PATH)) {
       const raw = JSON.parse(fs.readFileSync(SENTIMENT_CHAIN_PATH, 'utf8'));
       if (Array.isArray(raw.history)) {
-        return { history: raw.history, updatedAt: raw.updatedAt || null };
+        return { history: raw.history.map(hydrateSentimentNodeEntry), updatedAt: raw.updatedAt || null };
       }
     }
   } catch {
@@ -543,10 +749,73 @@ function loadSentimentChain() {
   return { history: [], updatedAt: null };
 }
 
-function recordSentimentNodeSnapshot(sentiment, dateOverride = null) {
+function recordSentimentNodeSnapshot(sentiment, dateOverride = null, opts = {}) {
   const chain = loadSentimentChain();
-  const today = dateOverride || new Date().toISOString().slice(0, 10);
+  const now = opts?.now instanceof Date ? opts.now : opts?.now ? new Date(opts.now) : new Date();
+  const cnClock = getLocalClockParts(now, 'CN');
+  const todayCn = cnClock.dateStr;
+  const normalizedOverride =
+    typeof dateOverride === 'string' && /^\d{4}-\d{2}-\d{2}/.test(dateOverride.trim())
+      ? dateOverride.trim().slice(0, 10)
+      : null;
+  const today = normalizedOverride || todayCn;
+
+  const skipResult = (skipReason) => ({
+    current: chain.history.length > 0 ? chain.history[chain.history.length - 1] : null,
+    history: chain.history,
+    updatedAt: chain.updatedAt,
+    skipped: true,
+    skipReason,
+  });
+
+  if (!sentiment || typeof sentiment !== 'object' || sentiment.valid === false) {
+    return skipResult('invalid_sentiment');
+  }
+
+  // 非交易日（周末或法定节假日）严禁写入伪情绪节点
+  const tradingDayInfo = isMarketTradingDay({ market: 'CN', date: today });
+  if (tradingDayInfo.isTradingDay === false) {
+    return skipResult('non_trading_day');
+  }
+
   const existingIdx = chain.history.findIndex((h) => h.date === today);
+
+  // 北京时间早 8 点前严禁写入今日伪情绪节点或覆写既有已定格节点
+  if (cnClock.hour < 8) {
+    if (today === todayCn) {
+      return skipResult('before_0800_cn');
+    }
+    if (existingIdx >= 0) {
+      return skipResult('frozen_node_protected_before_0800');
+    }
+  }
+
+  // 空涨跌停/炸板池严禁覆写既有已定格节点，亦严禁在盘前/零成交额时写入伪节点
+  const ztNum = parseOptionalFiniteNum(sentiment.ztCount);
+  const dtNum = parseOptionalFiniteNum(sentiment.dtCount);
+  const zbNum = parseOptionalFiniteNum(sentiment.zbCount);
+  const amtNum = parseOptionalFiniteNum(sentiment.twoMarketAmtYi);
+  const poolAllEmpty =
+    (ztNum == null || ztNum <= 0) &&
+    (dtNum == null || dtNum <= 0) &&
+    (zbNum == null || zbNum <= 0);
+  if (poolAllEmpty) {
+    if (existingIdx >= 0) {
+      const existing = chain.history[existingIdx];
+      const existingHasRealData =
+        (parseOptionalFiniteNum(existing?.ztCount) || 0) > 0 ||
+        (parseOptionalFiniteNum(existing?.dtCount) || 0) > 0 ||
+        (parseOptionalFiniteNum(existing?.zbCount) || 0) > 0 ||
+        (parseOptionalFiniteNum(existing?.twoMarketAmtYi) || 0) > 0;
+      if (existingHasRealData) {
+        return skipResult('empty_pool_protect_existing');
+      }
+    }
+    if (amtNum == null || amtNum <= 0 || (today === todayCn && cnClock.minutesOfDay < 9 * 60 + 25)) {
+      return skipResult('empty_pool_phantom_blocked');
+    }
+  }
+
   const prevEntry =
     existingIdx > 0
       ? chain.history[existingIdx - 1]
@@ -555,9 +824,10 @@ function recordSentimentNodeSnapshot(sentiment, dateOverride = null) {
       : null;
 
   const derived = deriveMarketNodeState(sentiment, prevEntry);
+  const stampedAt = nowOffsetISO(now);
   const entry = {
     date: today,
-    recordedAt: nowOffsetISO(),
+    recordedAt: stampedAt,
     sentimentScore: sentiment.sentimentScore,
     redRatePct: sentiment.redRatePct,
     ztCount: sentiment.ztCount,
@@ -574,6 +844,12 @@ function recordSentimentNodeSnapshot(sentiment, dateOverride = null) {
     colorTone: derived.colorTone,
     boundCards: derived.boundCards,
     actionNote: derived.actionNote,
+    holdAction: derived.holdAction,
+    holdLabel: derived.holdLabel,
+    entryAction: derived.entryAction,
+    entryLabel: derived.entryLabel,
+    coolingTriggers: derived.coolingTriggers,
+    coolingTriggered: derived.coolingTriggered,
   };
 
   if (existingIdx >= 0) {
@@ -583,7 +859,7 @@ function recordSentimentNodeSnapshot(sentiment, dateOverride = null) {
   }
   chain.history.sort((a, b) => a.date.localeCompare(b.date));
   const trimmed = chain.history.slice(-60);
-  const payload = { updatedAt: nowOffsetISO(), history: trimmed };
+  const payload = { updatedAt: stampedAt, history: trimmed };
   try {
     fs.writeFileSync(SENTIMENT_CHAIN_PATH, JSON.stringify(payload, null, 2) + '\n', 'utf8');
   } catch {
@@ -598,7 +874,31 @@ function loadAlertRules() {
   }
   try {
     const raw = JSON.parse(fs.readFileSync(RULES_PATH, 'utf8'));
-    const rules = Array.isArray(raw.rules) ? raw.rules.map(sanitizeRule).filter(Boolean) : DEFAULT_ALERT_RULES;
+    const rules = Array.isArray(raw.rules)
+      ? raw.rules
+          .map((item, idx) => {
+            if (
+              item &&
+              !item.signalRole &&
+              item.id === 'rule-stk-ma5-bias' &&
+              item.severity === 'high' &&
+              Number(item.threshold) === 8
+            ) {
+              const def = DEFAULT_ALERT_RULES.find((d) => d.id === 'rule-stk-ma5-bias');
+              return sanitizeRule(
+                {
+                  ...item,
+                  severity: 'medium',
+                  signalRole: 'overheat_no_chase',
+                  actionAdvice: def?.actionAdvice || item.actionAdvice,
+                },
+                idx
+              );
+            }
+            return sanitizeRule(item, idx);
+          })
+          .filter(Boolean)
+      : DEFAULT_ALERT_RULES;
     return { rules, updatedAt: raw.updatedAt || null, isDefault: false };
   } catch {
     return { rules: DEFAULT_ALERT_RULES, updatedAt: null, isDefault: true };
@@ -669,7 +969,7 @@ function computeRSI(closes, period = 14) {
     avgGain = (avgGain * (period - 1) + gain) / period;
     avgLoss = (avgLoss * (period - 1) + loss) / period;
   }
-  if (avgLoss === 0) return 100;
+  if (avgLoss === 0) return avgGain === 0 ? 50 : 100;
   const rs = avgGain / avgLoss;
   return round2(100 - 100 / (1 + rs));
 }
@@ -687,18 +987,78 @@ function computeATR(klines, period = 14) {
   return round2(avg(recent));
 }
 
-function computeIndicatorsFromKlines(klines, liveQuote = null) {
-  if (!klines || klines.length < 5) return null;
-
-  // 若盘中实时价存在且不同于最后一日收盘，用实时价更新末根K线视图
-  const bars = klines.map((k) => ({ ...k }));
-  const last = bars[bars.length - 1];
-  if (liveQuote && liveQuote.price != null) {
-    last.close = liveQuote.price;
-    if (liveQuote.high != null && liveQuote.high > last.high) last.high = liveQuote.high;
-    if (liveQuote.low != null && liveQuote.low < last.low) last.low = liveQuote.low;
+function exchangeQuoteClock(epochSeconds, market) {
+  const zone = { CN: 'Asia/Shanghai', HK: 'Asia/Hong_Kong', US: 'America/New_York', CRYPTO: 'UTC' }[market];
+  if (!zone || !/^[1-9]\d{0,9}$/.test(String(epochSeconds ?? '').trim())) {
+    return { tradeDate: null, quoteTime: null };
   }
+  const instant = new Date(Number(epochSeconds) * 1000);
+  const tradeDate = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(instant);
+  return { tradeDate, quoteTime: instant.toISOString() };
+}
 
+function exchangeQuoteDate(epochSeconds, market) {
+  return exchangeQuoteClock(epochSeconds, market).tradeDate;
+}
+
+function normalizeQuoteVolumeToBarsUnit(klines, quote) {
+  if (!quote || !Number.isFinite(quote.volume) || quote.volume <= 0 || !Array.isArray(klines) || klines.length === 0) {
+    return quote;
+  }
+  // 判定历史 K 线的成交量单位：若近几根 K 线 amt/(close*vol) ≈ 1 说明是「股」，≈ 100 说明是「手」
+  const barRatios = [];
+  for (const b of klines.slice(-10)) {
+    const amt = Number(b?.amt);
+    const close = Number(b?.close);
+    const vol = Number(b?.vol);
+    if (Number.isFinite(amt) && amt > 0 && Number.isFinite(close) && close > 0 && Number.isFinite(vol) && vol > 0) {
+      barRatios.push(amt / (close * vol));
+    }
+  }
+  if (!barRatios.length) return quote;
+  barRatios.sort((a, b) => a - b);
+  const barUnitFactor = barRatios[Math.floor(barRatios.length / 2)];
+  const quoteAmt = Number(quote.amount);
+  const quotePrice = Number(quote.price);
+  if (Number.isFinite(quoteAmt) && quoteAmt > 0 && Number.isFinite(quotePrice) && quotePrice > 0) {
+    const quoteUnitFactor = quoteAmt / (quotePrice * quote.volume);
+    // 历史为股(~1)而实时为手(~100) -> 实时 volume × 100；反之 ÷ 100
+    if (barUnitFactor < 10 && quoteUnitFactor > 25 && quoteUnitFactor < 400) {
+      return { ...quote, volume: Math.round(quote.volume * 100) };
+    }
+    if (barUnitFactor > 25 && barUnitFactor < 400 && quoteUnitFactor < 10) {
+      return { ...quote, volume: Math.round(quote.volume / 100) };
+    }
+  }
+  return quote;
+}
+
+function mergeDailyQuote(klines, quote) {
+  const last = klines?.at(-1);
+  const date = quote?.tradeDate;
+  const price = quote?.price;
+  const lastDate = last?.date?.slice(0, 10);
+  if (!lastDate || !/^\d{4}-\d{2}-\d{2}$/.test(date || '') || date < lastDate || !Number.isFinite(price) || price <= 0) {
+    return { bars: klines, quote: null };
+  }
+  const alignedQuote = normalizeQuoteVolumeToBarsUnit(klines, quote);
+  const sameDay = lastDate === date;
+  const existing = sameDay ? last : {};
+  const positive = value => Number.isFinite(value) && value > 0;
+  const open = positive(existing.open) ? existing.open : positive(alignedQuote.open) ? alignedQuote.open : price;
+  const high = Math.max(...[price, open, alignedQuote.high, existing.high].filter(positive));
+  const low = Math.min(...[price, open, alignedQuote.low, existing.low].filter(positive));
+  const updated = { ...existing, date, open, high, low, close: price, vol: alignedQuote.volume ?? existing.vol ?? 0,
+    amt: positive(alignedQuote.amount) ? alignedQuote.amount : existing.amt,
+    turnoverPct: alignedQuote.turnoverPct ?? existing.turnoverPct ?? null };
+  return { bars: [...(sameDay ? klines.slice(0, -1) : klines), updated], quote: alignedQuote };
+}
+
+function computeIndicatorsFromKlines(bars, liveQuote = null) {
+  if (!bars || bars.length < 5) return null;
+  const last = bars[bars.length - 1];
   const closes = bars.map((b) => b.close);
   const vols = bars.map((b) => b.vol || 0);
   const price = closes[closes.length - 1];
@@ -708,7 +1068,7 @@ function computeIndicatorsFromKlines(klines, liveQuote = null) {
   const ma5 = closes.length >= 5 ? round2(avg(closes.slice(-5))) : null;
   const ma10 = closes.length >= 10 ? round2(avg(closes.slice(-10))) : null;
   const ma20 = closes.length >= 20 ? round2(avg(closes.slice(-20))) : null;
-  const ma60 = closes.length >= 60 ? round2(avg(closes.slice(-60))) : closes.length >= 30 ? round2(avg(closes)) : null;
+  const ma60 = closes.length >= 60 ? round2(avg(closes.slice(-60))) : null;
 
   const ma5BiasPct = ma5 ? round2(((price - ma5) / ma5) * 100) : null;
   const ma20BiasPct = ma20 ? round2(((price - ma20) / ma20) * 100) : null;
@@ -1538,17 +1898,83 @@ function generateSupportResistance(bars, indicators, currencySymbol = '¥') {
 // 4. 全市场实时阶段性情绪快照（供市场情绪高点预警使用）
 // ============================================================================
 
+async function fetchFullTopicPool(endpoint, ymd, sort, doFetchJson, { pageSize = 500, maxPages = 10, timeoutMs = 7000 } = {}) {
+  const pool = [];
+  const seen = new Set();
+  let tc = null;
+  let qdate = '';
+  let ok = false;
+
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+    const url = `https://push2ex.eastmoney.com/${endpoint}?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt&Pageindex=${pageIndex}&pagesize=${pageSize}&sort=${encodeURIComponent(sort)}&date=${ymd}`;
+    let json;
+    try {
+      json = await doFetchJson(url, timeoutMs);
+    } catch {
+      if (pageIndex === 0) return { ok: false, pool: [], tc: null, count: null, qdate: '' };
+      break;
+    }
+    const data = json?.data;
+    if (!data || !Array.isArray(data.pool)) {
+      if (pageIndex === 0) return { ok: false, pool: [], tc: null, count: null, qdate: '' };
+      break;
+    }
+    ok = true;
+    if (!qdate && data.qdate) qdate = String(data.qdate);
+    if (tc == null && data.tc !== null && data.tc !== undefined && data.tc !== '') {
+      const parsedTc = Number(data.tc);
+      if (Number.isFinite(parsedTc) && parsedTc >= 0) tc = Math.trunc(parsedTc);
+    }
+    const rows = data.pool;
+    let added = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row || typeof row !== 'object') continue;
+      const codeKey = row.c !== undefined && row.c !== null && String(row.c).trim() ? String(row.c).trim() : `__idx_${pageIndex}_${i}`;
+      if (seen.has(codeKey)) continue;
+      seen.add(codeKey);
+      pool.push(row);
+      added += 1;
+    }
+    if (rows.length === 0 || added === 0) break;
+    if (tc != null) {
+      if (pool.length >= tc) break;
+    } else if (rows.length < pageSize) {
+      break;
+    }
+  }
+
+  const count = ok ? (tc != null ? Math.max(tc, pool.length) : pool.length) : null;
+  return { ok, pool, tc, count, qdate };
+}
+
 async function fetchMarketSentimentSnapshot(opts = {}) {
-  const ymd = todayYMD();
-  const doFetchJson = typeof opts.fetchJsonImpl === 'function' ? opts.fetchJsonImpl : fetchJson;
-  const [breadthRes, ztRes, dtRes, zbRes] = await Promise.allSettled([
+  const now = opts?.now instanceof Date ? opts.now : opts?.now ? new Date(opts.now) : new Date();
+  const ymd = opts?.date ? String(opts.date).replace(/-/g, '').slice(0, 8) : todayYMD(now);
+  const rawFetchJson = typeof opts.fetchJsonImpl === 'function' ? opts.fetchJsonImpl : fetchJson;
+  const doFetchJson = (url, timeoutMs = 7000) => {
+    if (isEastmoneyUrl(url) && !rawFetchJson._routesEastmoneyThroughLimiter) {
+      return fetchEastmoneyJson(url, {
+        headers: HEADERS,
+        timeoutMs,
+        retries: 0,
+        fetchFn: async (targetUrl) => {
+          const payload = await rawFetchJson(targetUrl, timeoutMs);
+          return { ok: true, status: 200, json: async () => payload };
+        },
+      });
+    }
+    return rawFetchJson(url, timeoutMs);
+  };
+  const pageSize = Math.max(100, Math.min(1000, Number(opts.pageSize) || 500));
+  const [breadthRes, ztPoolRes, dtPoolRes, zbPoolRes] = await Promise.allSettled([
     doFetchJson(
       'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&fields=f6,f12,f14,f104,f105,f106&secids=1.000001,0.399001',
       7000
     ),
-    doFetchJson(`https://push2ex.eastmoney.com/getTopicZTPool?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt&Pageindex=0&pagesize=300&sort=fbt:asc&date=${ymd}`, 7000),
-    doFetchJson(`https://push2ex.eastmoney.com/getTopicDTPool?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt&Pageindex=0&pagesize=150&sort=fund:desc&date=${ymd}`, 7000),
-    doFetchJson(`https://push2ex.eastmoney.com/getTopicZBPool?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt&Pageindex=0&pagesize=200&sort=fbt:asc&date=${ymd}`, 7000),
+    fetchFullTopicPool('getTopicZTPool', ymd, 'lbc:desc', doFetchJson, { pageSize, timeoutMs: 7000 }),
+    fetchFullTopicPool('getTopicDTPool', ymd, 'fund:desc', doFetchJson, { pageSize, timeoutMs: 7000 }),
+    fetchFullTopicPool('getTopicZBPool', ymd, 'fbt:asc', doFetchJson, { pageSize, timeoutMs: 7000 }),
   ]);
 
   let up = null;
@@ -1579,17 +2005,21 @@ async function fetchMarketSentimentSnapshot(opts = {}) {
     if (sumAmt > 0) twoMarketAmtYi = round2(sumAmt / 1e8);
   }
 
-  const ztOk = ztRes.status === 'fulfilled' && ztRes.value?.data != null && Array.isArray(ztRes.value?.data?.pool);
-  const dtOk = dtRes.status === 'fulfilled' && dtRes.value?.data != null && Array.isArray(dtRes.value?.data?.pool);
-  const zbOk = zbRes.status === 'fulfilled' && zbRes.value?.data != null && Array.isArray(zbRes.value?.data?.pool);
+  const ztObj = ztPoolRes.status === 'fulfilled' ? ztPoolRes.value : null;
+  const dtObj = dtPoolRes.status === 'fulfilled' ? dtPoolRes.value : null;
+  const zbObj = zbPoolRes.status === 'fulfilled' ? zbPoolRes.value : null;
 
-  const ztPool = ztOk ? ztRes.value.data.pool : [];
-  const dtPool = dtOk ? dtRes.value.data.pool : [];
-  const zbPool = zbOk ? zbRes.value.data.pool : [];
+  const ztOk = Boolean(ztObj?.ok);
+  const dtOk = Boolean(dtObj?.ok);
+  const zbOk = Boolean(zbObj?.ok);
 
-  const ztCount = ztOk ? ztPool.length : null;
-  const dtCount = dtOk ? dtPool.length : null;
-  const zbCount = zbOk ? zbPool.length : null;
+  const ztPool = ztOk ? ztObj.pool : [];
+  const dtPool = dtOk ? dtObj.pool : [];
+  const zbPool = zbOk ? zbObj.pool : [];
+
+  const ztCount = ztOk ? ztObj.count : null;
+  const dtCount = dtOk ? dtObj.count : null;
+  const zbCount = zbOk ? zbObj.count : null;
 
   const totalAttempt = ztCount != null && zbCount != null ? ztCount + zbCount : null;
   const sealRatePct = totalAttempt != null && totalAttempt > 0 ? round2((ztCount / totalAttempt) * 100) : null;
@@ -1622,9 +2052,9 @@ async function fetchMarketSentimentSnapshot(opts = {}) {
 
     stage =
       sentimentScore >= 78
-        ? '情绪高潮过热（警惕一致兑现）'
+        ? '情绪高潮（持仓顺势拿 / 新仓控追高）'
         : sentimentScore >= 60
-        ? '主升偏强（留意高位分歧）'
+        ? '主升偏强（顺趋势持有 · 留意分歧）'
         : sentimentScore >= 40
         ? '结构震荡分化'
         : sentimentScore >= 25
@@ -1632,15 +2062,16 @@ async function fetchMarketSentimentSnapshot(opts = {}) {
         : '短线冰点观察区';
   }
 
-  const rawQDate = String(ztRes.value?.data?.qdate || dtRes.value?.data?.qdate || zbRes.value?.data?.qdate || '');
+  const rawQDate = String(ztObj?.qdate || dtObj?.qdate || zbObj?.qdate || '');
   const formattedQDate =
     rawQDate.length === 8 ? `${rawQDate.slice(0, 4)}-${rawQDate.slice(4, 6)}-${rawQDate.slice(6, 8)}` : null;
-  const sourceAsOf = hasEssentialInputs ? formattedQDate || nowOffsetISO() : null;
+  const stampedAt = nowOffsetISO(now);
+  const sourceAsOf = hasEssentialInputs ? formattedQDate || stampedAt : null;
 
   return {
     valid: hasEssentialInputs,
     upstreamOkCount,
-    fetchedAt: nowOffsetISO(),
+    fetchedAt: stampedAt,
     sourceAsOf,
     up,
     down,
@@ -1679,13 +2110,17 @@ async function analyzeSecurityTechnicals(rawQueryOrSecid, timeframe = 'day') {
   if (isUnsupportedAssetSecid(input)) {
     throw new Error('当前版本不支持该资产类型');
   }
-  const tf = ['day', 'week', '60m', '15m', '1m'].includes(timeframe) ? timeframe : 'day';
+  const tf = String(timeframe).trim().toLowerCase();
+  if (!SUPPORTED_KLINE_TIMEFRAMES.includes(tf)) {
+    throw Object.assign(new Error(`不支持的 K 线周期：${timeframe}`), { statusCode: 400 });
+  }
   const cryptoEnabled = getEditionInfo().features.crypto;
 
   let secid = '';
   let targetMeta = null;
 
-  if (/^(?:\d+|crypto)\.[A-Za-z0-9._-]+$/i.test(input)) {
+  const exchangeTicker = /^\d+\.(?:SH|SZ|BJ|HK|TW|KS|T)$/i.test(input);
+  if (!exchangeTicker && /^(?:\d+|crypto)\.[A-Za-z0-9._-]+$/i.test(input)) {
     secid = input;
     const inferred = inferMarketMetaFromSecid(secid);
     if (!cryptoEnabled && inferred.marketKind === 'CRYPTO') {
@@ -1701,7 +2136,7 @@ async function analyzeSecurityTechnicals(rawQueryOrSecid, timeframe = 'day') {
       exchange: inferred.exchange,
     };
   } else {
-    const resolved = await resolveStockQuery(input);
+    const resolved = await resolveStockQuery(input, { requireQuoteSecid: true });
     if (!resolved.resolved || !resolved.secid) {
       throw new Error(
         cryptoEnabled
@@ -1724,8 +2159,8 @@ async function analyzeSecurityTechnicals(rawQueryOrSecid, timeframe = 'day') {
     };
   }
 
-  const quoteFields = 'f2,f3,f4,f5,f6,f7,f8,f9,f10,f12,f13,f14,f15,f16,f17,f18,f20,f23';
-  const [qRes, cryptoMap, klines] = await Promise.all([
+  const quoteFields = 'f2,f3,f4,f5,f6,f7,f8,f9,f10,f12,f13,f14,f15,f16,f17,f18,f20,f23,f124';
+  const [qRes, cryptoMap, history] = await Promise.all([
     isCryptoSecid(secid)
       ? Promise.resolve(null)
       : fetchJson(
@@ -1736,16 +2171,28 @@ async function analyzeSecurityTechnicals(rawQueryOrSecid, timeframe = 'day') {
     fetchMultiTimeframeKlines(secid, targetMeta.marketKind, tf),
   ]);
 
-  if (!klines || klines.length < 5) {
+  if (!history || history.length < 5) {
     throw new Error(`未能获取 ${targetMeta.name} (${targetMeta.secuCode}) 的 ${tf} 周期历史 K 线数据`);
   }
 
-  const qRow = qRes?.data?.diff?.[0] || null;
+  const rawQRows = Array.isArray(qRes?.data?.diff) ? qRes.data.diff : [];
+  const expectedSecidPrefix = String(secid || '').includes('.') ? String(secid).split('.')[0] : null;
+  const expectedCodeUpper = String(targetMeta.code || '').trim().toUpperCase();
+  const qRow =
+    rawQRows.find((r) => {
+      if (!r || typeof r !== 'object') return false;
+      const rowCode = String(r.f12 || '').trim().toUpperCase();
+      if (!rowCode || rowCode !== expectedCodeUpper) return false;
+      if (expectedSecidPrefix != null && r.f13 != null && String(r.f13) !== expectedSecidPrefix) return false;
+      return true;
+    }) || null;
   const cLive = isCryptoSecid(secid) ? cryptoMap.get(cryptoPairFromSecid(secid)) || null : null;
   if (qRow?.f14) targetMeta.name = qRow.f14;
 
-  const liveQuote = cLive
+  const observedQuote = cLive
     ? {
+        tradeDate: cLive.tradeDate || null,
+        quoteTime: cLive.quoteTime || null,
         price: cLive.price,
         pct: cLive.pct,
         high: cLive.high,
@@ -1758,6 +2205,7 @@ async function analyzeSecurityTechnicals(rawQueryOrSecid, timeframe = 'day') {
       }
     : qRow
     ? {
+        ...exchangeQuoteClock(qRow.f124, targetMeta.marketKind),
         price: qRow.f2 !== '-' ? round2(qRow.f2) : null,
         pct: qRow.f3 !== '-' ? round2(qRow.f3) : null,
         high: qRow.f15 !== '-' ? round2(qRow.f15) : null,
@@ -1765,12 +2213,16 @@ async function analyzeSecurityTechnicals(rawQueryOrSecid, timeframe = 'day') {
         open: qRow.f17 !== '-' ? round2(qRow.f17) : null,
         preClose: qRow.f18 !== '-' ? round2(qRow.f18) : null,
         volume: qRow.f5 !== '-' ? Number(qRow.f5) : null,
+        amount: qRow.f6 !== '-' ? Number(qRow.f6) : null,
         turnoverPct: qRow.f8 !== '-' ? round2(qRow.f8) : null,
         volumeRatio: qRow.f10 !== '-' ? round2(qRow.f10) : null,
       }
     : null;
 
   // 在日K下用实时报价更新末根K线；分钟级保留精确K线收盘避免跨分钟失真
+  const daily = mergeDailyQuote(history, observedQuote);
+  const klines = tf === 'day' ? daily.bars : history;
+  const liveQuote = daily.quote;
   const indicators = computeIndicatorsFromKlines(klines, tf === 'day' ? liveQuote : null);
   if (liveQuote && tf !== 'day') {
     indicators.pct = liveQuote.pct ?? indicators.pct;
@@ -1822,6 +2274,7 @@ async function analyzeSecurityTechnicals(rawQueryOrSecid, timeframe = 'day') {
         operator: rule.operator,
         threshold: rule.threshold,
         severity: rule.severity,
+        signalRole: rule.signalRole || inferSignalRole(rule),
         sourceCardId: rule.sourceCardId,
         sourceCardTitle: rule.sourceCardTitle,
         actionAdvice: rule.actionAdvice,
@@ -1829,12 +2282,28 @@ async function analyzeSecurityTechnicals(rawQueryOrSecid, timeframe = 'day') {
     }
   }
 
+  const hasVerifiedLiveQuote = Boolean(liveQuote && liveQuote.price != null && Number.isFinite(Number(liveQuote.price)) && Number(liveQuote.price) > 0);
+  const quoteMeta = {
+    verified: hasVerifiedLiveQuote,
+    isFallbackKline: !hasVerifiedLiveQuote,
+    livePrice: hasVerifiedLiveQuote ? round2(liveQuote.price) : null,
+    source: hasVerifiedLiveQuote ? (cLive ? 'crypto_live' : 'live_quote') : 'kline_close_fallback',
+    tradeDate: liveQuote?.tradeDate ?? null,
+    quoteTime: liveQuote?.quoteTime ?? null,
+    // Rolling 24h tickers are separately timestamped, never treated as session OHLCV.
+    ...(cLive?.quoteTime ? { supplementalTicker: {
+      price: cLive.price, quoteTime: cLive.quoteTime, timeBasis: cLive.quoteTimeBasis,
+    } } : {}),
+    observedAt: nowOffsetISO(),
+  };
+
   return {
     ok: true,
     analyzedAt: nowOffsetISO(),
     timeframe: tf,
     totalBars: klines.length,
     target: targetMeta,
+    quoteMeta,
     indicators,
     levels,
     trendlines,
@@ -1880,7 +2349,7 @@ async function scanTechnicalRadar(force = false) {
   const activeMarketRules = rules.filter((r) => r.enabled && r.scope === 'market_sentiment');
   const activeStockRules = rules.filter((r) => r.enabled && r.scope === 'stock_peak');
 
-  const quoteFields = 'f2,f3,f4,f5,f6,f7,f8,f9,f10,f12,f13,f14,f15,f16,f17,f18';
+  const quoteFields = 'f2,f3,f4,f5,f6,f7,f8,f9,f10,f12,f13,f14,f15,f16,f17,f18,f124';
   const secidsStr = items.map((x) => x.secid).join(',');
 
   const [sentiment, quotesRes] = await Promise.all([
@@ -1912,6 +2381,7 @@ async function scanTechnicalRadar(force = false) {
         operator: rule.operator,
         threshold: rule.threshold,
         severity: rule.severity,
+        signalRole: rule.signalRole || inferSignalRole(rule),
         sourceCardId: rule.sourceCardId,
         sourceCardTitle: rule.sourceCardTitle,
         actionAdvice: rule.actionAdvice,
@@ -1922,20 +2392,24 @@ async function scanTechnicalRadar(force = false) {
   // 2. 限流并发（最多 4 路并发）拉取每只自选股 60 日 K 线并评估股价高点/破位预警
   const stockScans = await mapWithConcurrencyLimit(items, 4, async (item) => {
       try {
-        const klines = await fetchDailyKlinesRobust(item.secid, item.marketKind, 95);
+        const history = await fetchDailyKlinesRobust(item.secid, item.marketKind, 95);
         const qRow = quoteBySecid.get(item.secid);
         const liveQuote = qRow
           ? {
+              tradeDate: exchangeQuoteDate(qRow.f124, item.marketKind),
+              open: qRow.f17 !== '-' ? round2(qRow.f17) : null,
               price: qRow.f2 !== '-' ? round2(qRow.f2) : null,
               pct: qRow.f3 !== '-' ? round2(qRow.f3) : null,
               high: qRow.f15 !== '-' ? round2(qRow.f15) : null,
               low: qRow.f16 !== '-' ? round2(qRow.f16) : null,
               preClose: qRow.f18 !== '-' ? round2(qRow.f18) : null,
               volume: qRow.f5 !== '-' ? Number(qRow.f5) : null,
+              amount: qRow.f6 !== '-' ? Number(qRow.f6) : null,
               turnoverPct: qRow.f8 !== '-' ? round2(qRow.f8) : null,
             }
           : null;
-        const ind = computeIndicatorsFromKlines(klines, liveQuote);
+        const { bars: klines, quote } = mergeDailyQuote(history, liveQuote);
+        const ind = computeIndicatorsFromKlines(klines, quote);
         if (!ind) return null;
         const tl = computeTrendlines(klines, 90);
         Object.assign(ind, tl.signals);
@@ -1953,6 +2427,7 @@ async function scanTechnicalRadar(force = false) {
               operator: rule.operator,
               threshold: rule.threshold,
               severity: rule.severity,
+              signalRole: rule.signalRole || inferSignalRole(rule),
               sourceCardId: rule.sourceCardId,
               sourceCardTitle: rule.sourceCardTitle,
               actionAdvice: rule.actionAdvice,
@@ -2002,10 +2477,14 @@ async function scanTechnicalRadar(force = false) {
     }
   }
 
-  // 高危优先排序
+  // 高危防守优先排序（exit_defense 优先于 overheat_no_chase 与 opportunity）
   const sevRank = { high: 0, medium: 1, info: 2 };
-  marketAlerts.sort((a, b) => (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9));
-  stockAlerts.sort((a, b) => (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9));
+  const roleRank = { exit_defense: 0, overheat_no_chase: 1, opportunity: 2 };
+  const cmpAlert = (a, b) =>
+    (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9) ||
+    (roleRank[a.signalRole] ?? 9) - (roleRank[b.signalRole] ?? 9);
+  marketAlerts.sort(cmpAlert);
+  stockAlerts.sort(cmpAlert);
 
   // 自动更新跨日 10 态市场情绪节点状态机快照（仅在真实获取到有效原始市场宽度/涨跌停数据时记录）
   const sentimentChain = sentiment && sentiment.valid !== false ? recordSentimentNodeSnapshot(sentiment) : { current: null, ...loadSentimentChain() };
@@ -2117,12 +2596,13 @@ function deterministicExtractRulesFromCards(cards) {
       candidates.push({
         ...base,
         id: `ext-${card.id}-ma5bias`,
-        name: `卡片${card.id}｜MA5 正乖离超限（>=${th}%）`,
+        name: `卡片${card.id}｜MA5 正乖离超限（>=${th}% 加速过热·禁追新仓）`,
         scope: 'stock_peak',
         metric: 'ma5BiasPct',
         operator: '>=',
         threshold: th,
-        severity: 'high',
+        severity: 'medium',
+        signalRole: 'overheat_no_chase',
         actionAdvice: card.coreThesis.slice(0, 110),
       });
     }
@@ -2236,7 +2716,7 @@ async function extractRulesFromMethodologyCards({ workspace, cardIds, useAi = fa
 1. 每条规则的 metric 字段**只能**从以下系统已实时采集的指标 key 中选择：
 ${METRIC_CATALOG.map((m) => `- ${m.key} (${m.scope}): ${m.label} — ${m.desc}`).join('\n')}
 2. operator 只能是 ">=", "<=", ">", "<", "=="；若选用布尔信号类指标（macdTopDivergence / is2BTopSignal / isHighVolStall），operator 必须为 "==" 且 threshold 为 1。
-3. 每条规则必须忠实保留 sourceCardId（3位卡号）与贴合卡片原意的 actionAdvice（≤100字可执行交易纪律）。
+3. 每条规则必须忠实保留 sourceCardId（3位卡号）、signalRole（"overheat_no_chase" 加速过热禁追新仓 | "exit_defense" 客观破位/滞涨/降温防守 | "opportunity" 冰点/右侧机会）与贴合卡片原意的 actionAdvice（≤100字客观观察纪律，区分已有持仓与新开仓）。
 4. 仅输出单个合法 JSON 对象：{"rules": [ ... ]}。`;
 
   const userPrompt = `请从以下 ${cards.length} 张方法论卡片中提炼 1–6 条高价值的阶段性情绪高点或股价高点预警规则：
@@ -2289,6 +2769,9 @@ ${cards
 module.exports = {
   METRIC_CATALOG,
   DEFAULT_ALERT_RULES,
+  MARKET_NODE_CHANNELS,
+  inferSignalRole,
+  sanitizeRule,
   loadAlertRules,
   saveAlertRules,
   resetAlertRules,
@@ -2297,8 +2780,14 @@ module.exports = {
   syncRuleCardHashes,
   loadSentimentChain,
   recordSentimentNodeSnapshot,
+  todayCnIso,
+  todayYMD,
   deriveMarketNodeState,
   computeTrendlines,
+  mergeDailyQuote,
+  exchangeQuoteDate,
+  exchangeQuoteClock,
+  computeIndicatorsFromKlines,
   fetchMarketSentimentSnapshot,
   clearTechnicalRadarCache,
   analyzeSecurityTechnicals,

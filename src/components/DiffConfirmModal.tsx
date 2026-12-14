@@ -2,6 +2,7 @@ import React from 'react';
 import { AlertTriangle, CheckCircle2, FileDiff, ShieldCheck, X } from 'lucide-react';
 import type { MutationPreview } from '../types';
 import { useI18n } from '../i18n';
+import { sanitizeDisplayText } from '../utils/sanitizeDisplayText';
 
 interface DiffConfirmModalProps {
   preview: MutationPreview | null;
@@ -55,7 +56,7 @@ export const DiffConfirmModal: React.FC<DiffConfirmModalProps> = ({
               </div>
               <ul style={{ margin: '4px 0 0', paddingLeft: 18, color: 'var(--crimson)', fontSize: 13 }}>
                 {preview.validationErrors.map((err, i) => (
-                  <li key={i}>{err}</li>
+                  <li key={i}>{sanitizeDisplayText(err)}</li>
                 ))}
               </ul>
             </div>
@@ -75,7 +76,7 @@ export const DiffConfirmModal: React.FC<DiffConfirmModalProps> = ({
               </div>
               <ul style={{ margin: '4px 0 0', paddingLeft: 18, fontSize: 13, color: 'var(--text)' }}>
                 {preview.summaryBullets.map((b, i) => (
-                  <li key={i}>{b}</li>
+                  <li key={i}>{sanitizeDisplayText(b)}</li>
                 ))}
               </ul>
             </div>
@@ -88,7 +89,7 @@ export const DiffConfirmModal: React.FC<DiffConfirmModalProps> = ({
               <div key={item.key} className="diff-box">
                 <div className="diff-header">
                   <span>
-                    {item.label}{' '}
+                    {sanitizeDisplayText(item.label)}{' '}
                     <span className="badge badge-navy mono" style={{ marginLeft: 6 }}>
                       {item.versionBefore} → {item.versionAfter}
                     </span>
@@ -126,7 +127,7 @@ export const DiffConfirmModal: React.FC<DiffConfirmModalProps> = ({
                           <span style={{ width: 12, flexShrink: 0, userSelect: 'none' }}>
                             {line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' '}
                           </span>
-                          <span>{line.text || ' '}</span>
+                          <span>{sanitizeDisplayText(line.text) || ' '}</span>
                         </div>
                       ))}
                       {hunk.truncated > 0 && (

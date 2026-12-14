@@ -34,6 +34,19 @@ export const ShortcutHelpModal: React.FC<ShortcutHelpModalProps> = ({ open, onCl
       ],
     },
     {
+      title: t('外观主题 · 多布局 · K 线看盘快捷键', 'Theme, Layout & K-Line Terminal Shortcuts'),
+      items: [
+        { keys: 'Alt + M', desc: t('打开「外观风格 · 页面布局 · 增删模块」定制抽屉', 'Open Theme, Layout & Module Customization Studio') },
+        { keys: 'Alt + T', desc: t('快速循环切换 4 套视觉主题（TradingView 暗黑 / 亮白 / 羊皮纸 / 深海）', 'Cycle through all 4 visual themes (TV Dark / TV Light / Paper / Midnight)') },
+        { keys: 'Alt + L', desc: t('快速切换全局页面布局（经典侧栏 / TradingView 终端 / 顶部宽屏 / 禅模式）', 'Cycle workspace shell layout (Sidebar / TV Terminal / TopNav / Zen)') },
+        { keys: 'Alt + Z', desc: t('一键进入 / 退出专注禅模式（隐藏侧栏与顶栏最大化画布）', 'Toggle Zen Canvas Focus Mode') },
+        { keys: 'Alt + B', desc: t('折叠 / 展开左侧导航栏', 'Collapse / expand left sidebar') },
+        { keys: 'Shift + 点击画布', desc: t('在 K 线主图上快速拉起区间测距尺（测涨跌幅% / 价差 / K 线数）', 'Activate TradingView-style range ruler on K-line chart') },
+        { keys: '1 / 2 / 3 / 4 / 5', desc: t('光标悬停或聚焦 K 线图时秒切周期（周K / 日K / 60分 / 15分 / 1分）', 'Switch K-line timeframe while hovering chart (W / D / 60m / 15m / 1m)') },
+        { keys: 'Alt + H', desc: t('在 K 线十字星当前价位一键落下水平支撑 / 压力预警线', 'Drop horizontal S/R alert line at crosshair price') },
+      ],
+    },
+    {
       title: t('多屏与盘中效率技巧', 'Multi-Screen & Intraday Tips'),
       items: [
         { keys: t('新窗口弹出', 'Pop-Out Window'), desc: t('全屏研股顶栏点击「新窗口」即可独立弹出纯 K 线窗口拖至副屏', 'Click Pop-Out in Fullscreen K-Line to drag chart onto a second monitor') },

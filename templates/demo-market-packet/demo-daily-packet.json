@@ -24,6 +24,7 @@
   },
   "indices": [
     {
+      "secid": "1.000001",
       "code": "000001",
       "name": "上证指数(演示)",
       "dailyAuth": { "open": 3348.2, "high": 3392.6, "low": 3341.5, "close": 3386.4, "preClose": 3352.1, "pct": 1.02, "amountYi": 7215.3 },
@@ -58,6 +59,39 @@
       }
     },
     {
+      "secid": "0.399001",
+      "code": "399001",
+      "name": "深证成指(演示)",
+      "dailyAuth": { "open": 10724.6, "high": 10912.8, "low": 10695.2, "close": 10886.5, "preClose": 10738.9, "pct": 1.37, "amountYi": 9627.2 },
+      "intraday": {
+        "available": true,
+        "barCount": 241,
+        "openPct": -0.13,
+        "closePct": 1.37,
+        "amplitudePct": 2.03,
+        "closePosPct": 87.9,
+        "firstMinAmtYi": 168.4,
+        "dayHigh": { "price": 10912.8, "time": "14:25" },
+        "dayLow": { "price": 10695.2, "time": "09:40" },
+        "amSession": { "closePct": 0.78 },
+        "pmEarlyHigh": { "price": 10855.0, "time": "13:22" },
+        "maxUp10m": { "fromTime": "10:10", "toTime": "10:20", "deltaPct": 0.54 },
+        "maxDown10m": { "fromTime": "09:32", "toTime": "09:42", "deltaPct": -0.25 },
+        "aboveAvgRatioPct": 80.1,
+        "tail30mPct": 0.18,
+        "tailDirection": "午后稳步走强",
+        "sparkline": [
+          { "t": "09:30", "p": -0.13, "a": -0.13 },
+          { "t": "09:40", "p": -0.41, "a": -0.27 },
+          { "t": "10:20", "p": 0.62, "a": 0.14 },
+          { "t": "11:30", "p": 0.78, "a": 0.48 },
+          { "t": "14:25", "p": 1.62, "a": 0.96 },
+          { "t": "15:00", "p": 1.37, "a": 1.05 }
+        ]
+      }
+    },
+    {
+      "secid": "0.399006",
       "code": "399006",
       "name": "创业板指(演示)",
       "dailyAuth": { "open": 2185.4, "high": 2248.1, "low": 2178.2, "close": 2236.8, "preClose": 2189.0, "pct": 2.18, "amountYi": 4380.6 },
@@ -90,6 +124,7 @@
       }
     },
     {
+      "secid": "1.000688",
       "code": "000688",
       "name": "科创50(演示)",
       "dailyAuth": { "open": 982.5, "high": 1018.4, "low": 979.1, "close": 1012.6, "preClose": 984.8, "pct": 2.82, "amountYi": 1368.4 },
@@ -117,6 +152,37 @@
           { "t": "11:30", "p": 1.74, "a": 1.02 },
           { "t": "14:22", "p": 3.41, "a": 1.96 },
           { "t": "15:00", "p": 2.82, "a": 2.15 }
+        ]
+      }
+    },
+    {
+      "secid": "0.899050",
+      "code": "899050",
+      "name": "北证50(演示)",
+      "dailyAuth": { "open": 1205.2, "high": 1236.8, "low": 1198.4, "close": 1228.9, "preClose": 1208.1, "pct": 1.72, "amountYi": 215.8 },
+      "intraday": {
+        "available": true,
+        "barCount": 241,
+        "openPct": -0.24,
+        "closePct": 1.72,
+        "amplitudePct": 3.18,
+        "closePosPct": 79.4,
+        "firstMinAmtYi": 7.6,
+        "dayHigh": { "price": 1236.8, "time": "14:12" },
+        "dayLow": { "price": 1198.4, "time": "09:44" },
+        "amSession": { "closePct": 0.96 },
+        "pmEarlyHigh": { "price": 1226.4, "time": "13:26" },
+        "maxUp10m": { "fromTime": "10:18", "toTime": "10:28", "deltaPct": 0.72 },
+        "maxDown10m": { "fromTime": "14:22", "toTime": "14:32", "deltaPct": -0.31 },
+        "aboveAvgRatioPct": 76.8,
+        "tail30mPct": 0.11,
+        "tailDirection": "小盘活跃轮动收红",
+        "sparkline": [
+          { "t": "09:30", "p": -0.24, "a": -0.24 },
+          { "t": "09:44", "p": -0.80, "a": -0.51 },
+          { "t": "11:30", "p": 0.96, "a": 0.34 },
+          { "t": "14:12", "p": 2.38, "a": 1.24 },
+          { "t": "15:00", "p": 1.72, "a": 1.38 }
         ]
       }
     }

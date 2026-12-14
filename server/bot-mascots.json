@@ -1,0 +1,50 @@
+[
+  {
+    "id": "orb_cobalt",
+    "name": "钴蓝球 · 蓝豆",
+    "tag": "原创彩球",
+    "imageUrl": "/mascots/orb_cobalt.png",
+    "defaultBotName": "蓝豆",
+    "recommendedPersona": "cio_cold",
+    "desc": "钴蓝色磨砂球壳，深靛色面窗里有一双暖白色眼睛。",
+    "originalIp": true,
+    "colorZh": "钴蓝",
+    "colorEn": "Cobalt"
+  },
+  {
+    "id": "orb_crimson",
+    "name": "绯红球 · 红豆",
+    "tag": "原创彩球",
+    "imageUrl": "/mascots/orb_crimson.png",
+    "defaultBotName": "红豆",
+    "recommendedPersona": "youzi_buddy",
+    "desc": "珊瑚红磨砂球壳，深靛色面窗里有一双暖白色眼睛。",
+    "originalIp": true,
+    "colorZh": "绯红",
+    "colorEn": "Crimson"
+  },
+  {
+    "id": "orb_emerald",
+    "name": "翠绿球 · 绿豆",
+    "tag": "原创彩球",
+    "imageUrl": "/mascots/orb_emerald.png",
+    "defaultBotName": "绿豆",
+    "recommendedPersona": "slime_tsundere",
+    "desc": "翠绿色磨砂球壳，深靛色面窗里有一双暖白色眼睛。",
+    "originalIp": true,
+    "colorZh": "翠绿",
+    "colorEn": "Emerald"
+  },
+  {
+    "id": "orb_tangerine",
+    "name": "橘橙球 · 橘豆",
+    "tag": "原创彩球",
+    "imageUrl": "/mascots/orb_tangerine.png",
+    "defaultBotName": "橘豆",
+    "recommendedPersona": "standup_ticker",
+    "desc": "橘橙色磨砂球壳，深靛色面窗里有一双暖白色眼睛。",
+    "originalIp": true,
+    "colorZh": "橘橙",
+    "colorEn": "Tangerine"
+  }
+]

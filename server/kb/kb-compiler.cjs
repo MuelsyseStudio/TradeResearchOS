@@ -14,6 +14,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { parseFrontmatter, parseYamlLines } = require('./kb-yaml.cjs');
+const { atomicWriteFileSync } = require('../lru-cache.cjs');
 
 function extractBodySection(body, headingRegex) {
   const lines = String(body || '').split(/\r?\n/);
@@ -219,7 +220,7 @@ function compileMonolithSnapshots(kbDir) {
   const exportsDir = path.join(kbDir, 'exports');
   fs.mkdirSync(exportsDir, { recursive: true });
   const mOutPath = path.join(exportsDir, '方法论卡片库.compiled.md');
-  fs.writeFileSync(mOutPath, mFull, 'utf8');
+  atomicWriteFileSync(mOutPath, mFull, 'utf8');
 
   // -------------------------------------------------------------------------
   // 2. 编译《行业前沿认知库.compiled.md》
@@ -340,7 +341,7 @@ function compileMonolithSnapshots(kbDir) {
   ].join('\n');
 
   const cOutPath = path.join(exportsDir, '行业前沿认知库.compiled.md');
-  fs.writeFileSync(cOutPath, cFull, 'utf8');
+  atomicWriteFileSync(cOutPath, cFull, 'utf8');
 
   return {
     ok: true,

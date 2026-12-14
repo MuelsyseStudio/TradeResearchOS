@@ -4,17 +4,24 @@ import {
   init,
   type Chart,
   type Crosshair,
+  type Overlay,
   type OverlayMode,
   type Period,
+  type TooltipLegend,
+  type TooltipShowType,
 } from 'klinecharts';
 import {
   AlertTriangle,
   ArrowUpRight,
+  BellPlus,
   BookmarkPlus,
+  Check,
+  Clock,
   Crosshair as CrosshairIcon,
   Eye,
   EyeOff,
   FastForward,
+  FolderPlus,
   GitCommitHorizontal,
   Layers,
   Loader2,
@@ -35,42 +42,377 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, getClientWorkspaceRoot } from '../api';
+import { v4Api } from '../api-v4';
+
+function normalizeWorkspacePath(ws: string | null | undefined): string {
+  return String(ws || '').trim().replace(/[\\/]+$/, '').toLowerCase();
+}
+
+function readStoredWorkspaceRoot(): string {
+  const clientWs = String(getClientWorkspaceRoot() || '').trim();
+  if (clientWs) return clientWs;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      return String(localStorage.getItem('srw_workspace_root') || '').trim();
+    }
+  } catch {
+    // ignore storage access errors
+  }
+  return '';
+}
+import { useReplay } from '../contexts/ReplayContext';
 import { useI18n } from '../i18n';
 import { requireClientFeature } from '../config/entitlements';
+import { getActiveChartPalette, type ChartSurfacePalette } from '../config/uiCustomization';
 import type {
   ChartDrawing,
   ChartDrawingAlert,
   DailyKlinePoint,
+  EntityRef,
   KlineTimeframe,
   SupportResistanceLevel,
   SymbolTradeMarkers,
   TrendlineAnalysis,
   VolumeProfileBin,
 } from '../types';
+import type { KlineTimeframeV4, WatchlistGroup } from '../types-v4';
 import {
   BUILTIN_CHART_TEMPLATES,
   DEFAULT_INDICATOR_PARAMS,
+  KLINE_PREFS_UPDATED_EVENT,
+  METHODOLOGY_CARDS_UPDATED_EVENT,
   computeCandleCountdown,
+  doesParamsDivergeFromTemplate,
   ensureKlineExtensionsRegistered,
+  getAvailableMethodologyCardIds,
   loadStoredChartPrefs,
+  resolveTemplateDescription,
+  resolveTemplateMainIndicators,
+  resolveTemplateVisibleCards,
   saveStoredChartPrefs,
   toKLineDataList,
   type ChartTemplateConfig,
   type ExtendedKLineData,
   type IndicatorParamsMap,
+  type KlinePrefsUpdatedDetail,
   type MainIndicatorKey,
   type SubIndicatorKey,
   type YAxisScaleKey,
 } from './klineExtensions';
 
-export const TIMEFRAME_OPTIONS: { key: KlineTimeframe; label: string; short: string }[] = [
+const EMPTY_DRAWINGS: ChartDrawing[] = [];
+const EMPTY_ALERTS: ChartDrawingAlert[] = Object.freeze([]) as unknown as ChartDrawingAlert[];
+const EMPTY_BOT_ALERTS: { id: string; price: number; condition: 'price_above' | 'price_below'; note?: string }[] =
+  Object.freeze([]) as unknown as { id: string; price: number; condition: 'price_above' | 'price_below'; note?: string }[];
+const EMPTY_SR_LEVELS: SupportResistanceLevel[] = Object.freeze([]) as unknown as SupportResistanceLevel[];
+const EMPTY_VP_BINS: VolumeProfileBin[] = Object.freeze([]) as unknown as VolumeProfileBin[];
+
+const CandleCountdownBadge: React.FC<{
+  timeframe: KlineTimeframeV4;
+  isActive: boolean;
+  hidden: boolean;
+}> = React.memo(({ timeframe, isActive, hidden }) => {
+  const [text, setText] = useState<string | null>(() =>
+    hidden || !isActive ? null : computeV4CandleCountdown(timeframe)
+  );
+  useEffect(() => {
+    if (!isActive || hidden) {
+      setText(null);
+      return;
+    }
+    const update = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      setText(computeV4CandleCountdown(timeframe));
+    };
+    update();
+    if (
+      timeframe !== '1m' &&
+      timeframe !== '5m' &&
+      timeframe !== '15m' &&
+      timeframe !== '30m' &&
+      timeframe !== '60m'
+    ) {
+      return;
+    }
+    const id = window.setInterval(update, 1000);
+    const onVis = () => {
+      if (!document.hidden) update();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [isActive, hidden, timeframe]);
+
+  if (!text || hidden) return null;
+  return (
+    <span className="badge badge-amber mono" style={{ fontSize: 10.5, padding: '1px 6px' }} title="当前分钟级别 K 线收线倒计时">
+      ⏱ {text}
+    </span>
+  );
+});
+const MANAGED_DRAWINGS = 'srw_managed_drawings';
+const MANAGED_FREEHAND = 'srw_managed_free';
+const TEMP_FREEHAND = 'user_free';
+const TEMP_STRUCTURED = 'user_temp_persist';
+const DRAWINGS_EVENT = 'srw-chart-drawings-changed';
+const drawingWriteQueues = new Map<string, Promise<void>>();
+const latestDrawingSnapshots = new Map<string, ChartDrawingsSnapshot>();
+
+const FREEHAND_DRAW_TYPES = new Set([
+  'rayLine',
+  'straightLine',
+  'segment',
+  'parallelStraightLine',
+  'priceChannelLine',
+  'fibonacciLine',
+  'measure',
+  'priceLine',
+  'rect',
+  'text',
+]);
+
+const OVERLAY_TOOL_TO_TYPE: Record<string, string> = {
+  rayLine: 'rayLine',
+  parallelStraightLine: 'parallelStraightLine',
+  fibonacciLine: 'fibonacciLine',
+  measure: 'measure',
+  measureRuler: 'measure',
+  straightLine: 'straightLine',
+  priceChannelLine: 'priceChannelLine',
+  horizontalStraightLine: 'hline',
+  segment: 'segment',
+  priceLine: 'priceLine',
+  rect: 'rect',
+  text: 'text',
+};
+
+type ExtendedChartDrawing = ChartDrawing & {
+  kind?: string;
+  points?: { timestamp: number; value: number; dataIndex?: number }[];
+  rawOverlayName?: string;
+  styles?: Record<string, unknown>;
+  updatedAt?: string;
+};
+
+export interface ChartDrawingFields {
+  drawings?: ChartDrawing[];
+  drawingAlerts?: ChartDrawingAlert[];
+  drawingsVersion?: number;
+}
+
+interface ChartDrawingsSnapshot {
+  secid: string;
+  timeframe: KlineTimeframeV4;
+  version: number;
+  drawings: ChartDrawing[];
+  alerts?: ChartDrawingAlert[];
+}
+
+function isDrawingVersion(version: unknown): version is number {
+  return typeof version === 'number' && Number.isSafeInteger(version) && version >= 0;
+}
+
+function drawingScopeKey(secid: string, timeframe: KlineTimeframeV4) {
+  return JSON.stringify([secid, timeframe]);
+}
+
+function rememberDrawingSnapshot(snapshot: ChartDrawingsSnapshot): ChartDrawingsSnapshot {
+  if (!snapshot.secid) return snapshot;
+  const key = drawingScopeKey(snapshot.secid, snapshot.timeframe);
+  const latest = latestDrawingSnapshots.get(key);
+  if (latest && (latest.version > snapshot.version || (latest.version === snapshot.version && !snapshot.alerts))) return latest;
+  latestDrawingSnapshots.set(key, snapshot);
+  return snapshot;
+}
+
+export function filterDrawingAlerts(alerts: ChartDrawingAlert[], drawings: ChartDrawing[]): ChartDrawingAlert[] {
+  const ruleIds = new Set(drawings.map((drawing) => `drawing-${drawing.id}`));
+  return alerts.filter((alert) => ruleIds.has(alert.ruleId));
+}
+
+function readDrawingEvent(event: Event, secid: string | null | undefined, timeframe: KlineTimeframeV4) {
+  const detail = (event as CustomEvent<ChartDrawingsSnapshot>).detail;
+  if (!secid || detail?.secid !== secid || detail.timeframe !== timeframe ||
+      !isDrawingVersion(detail.version) || !Array.isArray(detail.drawings)) return null;
+  const latest = latestDrawingSnapshots.get(drawingScopeKey(secid, timeframe));
+  return latest && detail.version < latest.version ? null : detail;
+}
+
+export function applyChartDrawingsEvent<T extends ChartDrawingFields>(
+  current: T, event: Event, secid: string | null | undefined, timeframe: KlineTimeframeV4
+): T {
+  const detail = readDrawingEvent(event, secid, timeframe);
+  if (!detail || detail.version <= (current.drawingsVersion ?? -1)) return current;
+  rememberDrawingSnapshot(detail);
+  return {
+    ...current,
+    drawings: detail.drawings,
+    drawingsVersion: detail.version,
+    drawingAlerts: filterDrawingAlerts(detail.alerts ?? current.drawingAlerts ?? [], detail.drawings),
+  };
+}
+
+export function preserveNewerChartDrawings<T extends ChartDrawingFields>(
+  incoming: T, current: T | null, secid: string, timeframe: KlineTimeframeV4
+): T {
+  const latest = latestDrawingSnapshots.get(drawingScopeKey(secid, timeframe));
+  const previous = latest && latest.version > (current?.drawingsVersion ?? -1)
+    ? { drawings: latest.drawings, drawingsVersion: latest.version, drawingAlerts: latest.alerts }
+    : current;
+  if (previous?.drawingsVersion === undefined || (incoming.drawingsVersion ?? -1) >= previous.drawingsVersion) return incoming;
+  const drawings = previous.drawings ?? [];
+  const alerts = incoming.drawingsVersion === undefined
+    ? incoming.drawingAlerts ?? previous.drawingAlerts
+    : previous.drawingAlerts;
+  return {
+    ...incoming,
+    drawings,
+    drawingsVersion: previous.drawingsVersion,
+    drawingAlerts: filterDrawingAlerts(alerts ?? [], drawings),
+  };
+}
+
+function confirmedSnapshot(
+  secid: string, timeframe: KlineTimeframeV4,
+  response: { ok: boolean; secid: string; timeframe: string; drawings: ChartDrawing[]; version?: number }
+): ChartDrawingsSnapshot {
+  if (response.ok !== true || response.secid !== secid || response.timeframe !== timeframe ||
+      !isDrawingVersion(response.version) || !Array.isArray(response.drawings)) {
+    throw new Error('服务端未确认当前标的及周期的画线版本');
+  }
+  return { secid, timeframe, version: response.version, drawings: response.drawings };
+}
+
+function drawingOverlayId(id: string) {
+  return `srw_free_${id}`;
+}
+
+function newDrawingId() {
+  return `dl-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`;
+}
+
+const TIMEFRAME_STEP_MS: Record<KlineTimeframeV4, number> = {
+  '1m': 60_000,
+  '5m': 5 * 60_000,
+  '15m': 15 * 60_000,
+  '30m': 30 * 60_000,
+  '60m': 60 * 60_000,
+  day: 86_400_000,
+  week: 7 * 86_400_000,
+  month: 30 * 86_400_000,
+};
+
+function inferBarStepMs(bars: { timestamp: number }[], timeframe?: KlineTimeframeV4): number {
+  const deltas: number[] = [];
+  const start = Math.max(1, bars.length - 24);
+  for (let i = start; i < bars.length; i += 1) {
+    const d = bars[i].timestamp - bars[i - 1].timestamp;
+    if (Number.isFinite(d) && d > 0) deltas.push(d);
+  }
+  if (deltas.length > 0) {
+    deltas.sort((a, b) => a - b);
+    return deltas[Math.floor(deltas.length / 2)];
+  }
+  return (timeframe && TIMEFRAME_STEP_MS[timeframe]) || 86_400_000;
+}
+
+function formatExtrapolatedBarDate(timestamp: number, timeframe?: KlineTimeframeV4): string {
+  const dt = new Date(timestamp + 8 * 3_600_000);
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  if (timeframe === '1m' || timeframe === '5m' || timeframe === '15m' || timeframe === '30m' || timeframe === '60m') {
+    const hh = String(dt.getUTCHours()).padStart(2, '0');
+    const mm = String(dt.getUTCMinutes()).padStart(2, '0');
+    return `${y}-${m}-${d} ${hh}:${mm}`;
+  }
+  return `${y}-${m}-${d}`;
+}
+
+export function restoreDrawingPoints(
+  points: NonNullable<ExtendedChartDrawing['points']>,
+  indexByTimestamp: Map<number, number>,
+  bars: { timestamp: number }[],
+  timeframe?: KlineTimeframeV4
+) {
+  if (!bars.length) return [];
+  const lastIdx = bars.length - 1;
+  const firstTs = bars[0].timestamp;
+  const lastTs = bars[lastIdx].timestamp;
+  const stepMs = inferBarStepMs(bars, timeframe);
+  return points
+    .filter((point) => Number.isFinite(point?.timestamp) && Number.isFinite(point?.value))
+    .map(({ timestamp, value }) => {
+      const exactIdx = indexByTimestamp.get(timestamp);
+      if (exactIdx !== undefined) {
+        return { timestamp, value, dataIndex: exactIdx };
+      }
+      if (timestamp > lastTs) {
+        const offsetBars = Math.max(1, Math.round((timestamp - lastTs) / stepMs));
+        return { timestamp, value, dataIndex: lastIdx + offsetBars };
+      }
+      if (timestamp < firstTs) {
+        const offsetBars = Math.max(1, Math.round((firstTs - timestamp) / stepMs));
+        return { timestamp, value, dataIndex: -offsetBars };
+      }
+      const dataIndex = bars.reduce(
+        (nearest, bar, index) =>
+          Math.abs(bar.timestamp - timestamp) < Math.abs(bars[nearest].timestamp - timestamp) ? index : nearest,
+        0
+      );
+      return { timestamp, value, dataIndex };
+    });
+}
+
+export function reconcileFreehandOverlays(
+  chart: Chart,
+  drawings: ChartDrawing[],
+  bars: { timestamp: number }[],
+  magnetMode: OverlayMode,
+  locked: boolean,
+  onChange: (overlay: Overlay, id: string) => void,
+  onDelete: (id: string) => void,
+  timeframe?: KlineTimeframeV4,
+) {
+  chart.removeOverlay({ groupId: MANAGED_FREEHAND });
+  if (!bars.length) return;
+  const indexByTimestamp = new Map(bars.map((bar, index) => [bar.timestamp, index]));
+  for (const drawing of drawings) {
+    if (!FREEHAND_DRAW_TYPES.has(drawing.type)) continue;
+    const points = restoreDrawingPoints(drawing.points ?? [], indexByTimestamp, bars, timeframe);
+    if (!points.length) continue;
+    chart.createOverlay({
+      id: drawingOverlayId(drawing.id),
+      name: drawing.rawOverlayName || (drawing.type === 'measure' ? 'measureRuler' : drawing.type),
+      groupId: MANAGED_FREEHAND,
+      paneId: 'candle_pane',
+      lock: locked,
+      mode: magnetMode,
+      points,
+      onPressedMoveEnd: ({ overlay }) => onChange(overlay, drawing.id),
+      onRightClick: ({ preventDefault }) => {
+        preventDefault?.();
+        onDelete(drawing.id);
+      },
+    });
+  }
+}
+
+export const TIMEFRAME_OPTIONS: { key: KlineTimeframeV4; label: string; short: string }[] = [
+  { key: 'month', label: '月K', short: '月K' },
   { key: 'week', label: '周K', short: '周K' },
   { key: 'day', label: '日K (500日)', short: '日K' },
   { key: '60m', label: '60分钟', short: '60分' },
+  { key: '30m', label: '30分钟', short: '30分' },
   { key: '15m', label: '15分钟', short: '15分' },
+  { key: '5m', label: '5分钟', short: '5分' },
   { key: '1m', label: '1分钟', short: '1分' },
 ];
+
+type CrosshairDisplayMode = 'normal' | 'follow' | 'off';
 
 type DrawToolId =
   | 'none'
@@ -81,12 +423,13 @@ type DrawToolId =
   | 'fibonacciLine'
   | 'measureRuler';
 
-interface InteractiveKlineChartProps {
+interface InteractiveKlineChartProps<TF extends KlineTimeframeV4 = KlineTimeframeV4> {
   secid?: string;
   title?: string;
   klines: DailyKlinePoint[];
-  timeframe: KlineTimeframe;
-  onChangeTimeframe?: (tf: KlineTimeframe) => void;
+  timeframe: TF;
+  onChangeTimeframe?: (tf: TF) => void;
+  asOfDate?: string | null;
   loadingTimeframe?: boolean;
   currencySymbol?: string;
   // 6流派支撑压力位与筹码峰叠加
@@ -102,6 +445,8 @@ interface InteractiveKlineChartProps {
   // 持久化自定义画线与突破预警
   initialDrawings?: ChartDrawing[];
   initialDrawingAlerts?: ChartDrawingAlert[];
+  initialDrawingsVersion?: number;
+  drawingsDataReady?: boolean;
   // Bot 盯盘快捷价格预警线（悬停价格轴 + 一键添加，右键/点击移除）
   botPriceAlerts?: { id: string; price: number; condition: 'price_above' | 'price_below'; note?: string }[];
   onAddBotPriceAlert?: (price: number, condition: 'price_above' | 'price_below') => void;
@@ -116,7 +461,12 @@ interface InteractiveKlineChartProps {
   height?: number;
   fillHeight?: boolean;
   hideFullscreenBtn?: boolean;
+  onRequestFullscreen?: () => void;
   isActive?: boolean;
+  onDrawingsChange?: (drawings: ChartDrawing[]) => void;
+  activeTemplateId?: string | null;
+  onSelectTemplate?: (tpl: ChartTemplateConfig | null) => void;
+  onOpenEntity?: (ref: EntityRef) => void;
 }
 
 const ACTIVE_LIVE_STRATEGY_STORAGE_KEY = 'srw_active_live_strategy_id_v1';
@@ -187,23 +537,39 @@ const SUB_INDICATOR_OPTIONS: { key: SubIndicatorKey; label: string }[] = [
   { key: 'TURNOVER', label: '换手' },
 ];
 
-function periodFromTimeframe(tf: KlineTimeframe): Period {
+function periodFromTimeframe(tf: KlineTimeframeV4): Period {
+  if (tf === 'month') return { type: 'month', span: 1 };
   if (tf === 'week') return { type: 'week', span: 1 };
   if (tf === '60m') return { type: 'minute', span: 60 };
+  if (tf === '30m') return { type: 'minute', span: 30 };
   if (tf === '15m') return { type: 'minute', span: 15 };
+  if (tf === '5m') return { type: 'minute', span: 5 };
   if (tf === '1m') return { type: 'minute', span: 1 };
   return { type: 'day', span: 1 };
+}
+
+function computeV4CandleCountdown(tf: KlineTimeframeV4): string | null {
+  if (tf === '1m' || tf === '15m' || tf === '60m') return computeCandleCountdown(tf);
+  if (tf !== '5m' && tf !== '30m') return null;
+  const now = new Date();
+  const spanMin = tf === '5m' ? 5 : 30;
+  const secOfHour = now.getMinutes() * 60 + now.getSeconds();
+  const periodSec = spanMin * 60;
+  const rem = periodSec - (secOfHour % periodSec);
+  const mm = Math.floor(rem / 60);
+  const ss = rem % 60;
+  return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
 }
 
 interface KlineCanvasCoreProps {
   chartHeight: number;
   bars: ExtendedKLineData[];
-  timeframe: KlineTimeframe;
+  timeframe: KlineTimeframeV4;
   secid?: string;
   currencySymbol: string;
   upColor: string;
   downColor: string;
-  mainIndicator: MainIndicatorKey;
+  mainIndicators: MainIndicatorKey[];
   subIndicators: SubIndicatorKey[];
   indicatorParams: IndicatorParamsMap;
   yAxisScale: YAxisScaleKey;
@@ -211,8 +577,11 @@ interface KlineCanvasCoreProps {
   activeDrawTool: DrawToolId;
   onDrawToolConsumed: () => void;
   drawingsVisible: boolean;
+  crosshairMode: CrosshairDisplayMode;
+  showCurrentPriceLine: boolean;
   // Overlay data
   replayActive: boolean;
+  effectiveReplayActive?: boolean;
   showSR: boolean;
   showVictor: boolean;
   showDemark: boolean;
@@ -233,6 +602,15 @@ interface KlineCanvasCoreProps {
   botPriceAlerts: { id: string; price: number; condition: 'price_above' | 'price_below'; note?: string }[];
   onAddBotPriceAlert?: (price: number, condition: 'price_above' | 'price_below') => void;
   onDeleteBotPriceAlert?: (id: string) => void;
+  tooltipShowType: TooltipShowType;
+  isActive?: boolean;
+  onActivateRuler?: () => void;
+  onQuickHlineAtPrice?: (price: number) => void;
+  onQuickTimeframe?: (tf: KlineTimeframeV4) => void;
+  onCanvasContextMenu?: (pos: { clientX: number; clientY: number; price: number | null }) => void;
+  onFreehandChanged: (overlay: Overlay, drawingId?: string) => void;
+  onDrawingDeleted: (id: string) => void;
+  drawingMutationsDisabled: boolean;
   chartApiRef: React.MutableRefObject<Chart | null>;
 }
 
@@ -244,7 +622,7 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
   currencySymbol,
   upColor,
   downColor,
-  mainIndicator,
+  mainIndicators,
   subIndicators,
   indicatorParams,
   yAxisScale,
@@ -252,7 +630,10 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
   activeDrawTool,
   onDrawToolConsumed,
   drawingsVisible,
+  crosshairMode,
+  showCurrentPriceLine,
   replayActive,
+  effectiveReplayActive: effectiveReplayProp,
   showSR,
   showVictor,
   showDemark,
@@ -273,6 +654,15 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
   botPriceAlerts,
   onAddBotPriceAlert,
   onDeleteBotPriceAlert,
+  tooltipShowType,
+  isActive = true,
+  onActivateRuler,
+  onQuickHlineAtPrice,
+  onQuickTimeframe,
+  onCanvasContextMenu,
+  onFreehandChanged,
+  onDrawingDeleted,
+  drawingMutationsDisabled,
   chartApiRef,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -282,26 +672,71 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
   const onDeleteAlertRef = useRef(onDeleteBotPriceAlert);
   const onDrawingCreatedRef = useRef(onDrawingCreated);
   const onDrawToolConsumedRef = useRef(onDrawToolConsumed);
+  const onFreehandChangedRef = useRef(onFreehandChanged);
+  const onDrawingDeletedRef = useRef(onDrawingDeleted);
+  const hoverAxisPriceRef = useRef<{ y: number; price: number } | null>(null);
+  const isPointerInsideRef = useRef<boolean>(false);
+  const lastOverlayRightClickAtRef = useRef<number>(0);
 
   const [hoverAxisPrice, setHoverAxisPrice] = useState<{ y: number; price: number } | null>(null);
-  const [isDarkSurface, setIsDarkSurface] = useState<boolean>(false);
+  const [chartPalette, setChartPalette] = useState<ChartSurfacePalette>(() => getActiveChartPalette());
 
   barsRef.current = bars;
+  hoverAxisPriceRef.current = hoverAxisPrice;
   onDeleteAlertRef.current = onDeleteBotPriceAlert;
   onDrawingCreatedRef.current = onDrawingCreated;
   onDrawToolConsumedRef.current = onDrawToolConsumed;
+  onFreehandChangedRef.current = onFreehandChanged;
+  onDrawingDeletedRef.current = onDrawingDeleted;
+  const effectiveReplayActive = Boolean(effectiveReplayProp || replayActive);
 
-  // 跟随工作台全局亮/暗主题，保持与工作台整体视觉一致
+  // 跟随工作台 4 套全局主题（TV Dark / TV Light / Paper / Midnight），100% 同步画布与网格色板
   useEffect(() => {
-    const checkDark = () => {
-      const rootDark = document.documentElement.getAttribute('data-theme') === 'dark';
-      setIsDarkSurface(rootDark);
-    };
-    checkDark();
-    const obs = new MutationObserver(checkDark);
-    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    const syncPalette = () => setChartPalette(getActiveChartPalette());
+    syncPalette();
+    const obs = new MutationObserver(syncPalette);
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-ui-theme'] });
     return () => obs.disconnect();
   }, []);
+
+  // TradingView 风格高频看盘快捷键（仅在光标位于图表内且不在输入框时生效：1-5切周期 / Alt+H画水平线）
+  useEffect(() => {
+    if (!isActive) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!isPointerInsideRef.current) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement | null)?.isContentEditable) {
+        return;
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'h') {
+        const px = hoverAxisPriceRef.current?.price;
+        if (px && px > 0 && onQuickHlineAtPrice) {
+          e.preventDefault();
+          onQuickHlineAtPrice(px);
+        }
+        return;
+      }
+      if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && onQuickTimeframe) {
+        const tfMap: Record<string, KlineTimeframeV4> = {
+          '1': 'week',
+          '2': 'day',
+          '3': '60m',
+          '4': '15m',
+          '5': '1m',
+          '6': 'month',
+          '7': '30m',
+          '8': '5m',
+        };
+        const nextTf = tfMap[e.key];
+        if (nextTf) {
+          e.preventDefault();
+          onQuickTimeframe(nextTf);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isActive, onQuickHlineAtPrice, onQuickTimeframe]);
 
   // 1. 初始化 klinecharts 实例
   useEffect(() => {
@@ -338,31 +773,91 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
       },
     });
 
-    // 十字光标变化 -> 驱动右侧价格轴快捷 + Bot 价格预警按钮
-    const onCross = (data?: unknown) => {
-      const cross = data as Crosshair | undefined;
+    // 十字光标变化 -> rAF 节流驱动右侧价格轴快捷 + Bot 价格预警按钮（避免每像素触发 React 重渲染）
+    let crossRafId = 0;
+    let pendingCross: Crosshair | undefined;
+    const flushCross = () => {
+      crossRafId = 0;
+      const cross = pendingCross;
       if (!cross || cross.y == null || (cross.paneId && cross.paneId !== 'candle_pane')) {
-        setHoverAxisPrice(null);
+        setHoverAxisPrice((prev) => (prev === null ? prev : null));
         return;
       }
       const pt = chart.convertFromPixel([{ y: cross.y }], { paneId: 'candle_pane' });
       const first = Array.isArray(pt) ? pt[0] : pt;
       const val = Number(first?.value);
       if (Number.isFinite(val) && val > 0) {
-        setHoverAxisPrice({ y: cross.y, price: Number(val.toFixed(2)) });
+        const nextY = Math.round(cross.y);
+        const nextPrice = Number(val.toFixed(2));
+        setHoverAxisPrice((prev) =>
+          prev && Math.round(prev.y) === nextY && prev.price === nextPrice
+            ? prev
+            : { y: nextY, price: nextPrice }
+        );
       } else {
-        setHoverAxisPrice(null);
+        setHoverAxisPrice((prev) => (prev === null ? prev : null));
+      }
+    };
+    const onCross = (data?: unknown) => {
+      pendingCross = data as Crosshair | undefined;
+      if (!crossRafId) {
+        crossRafId = requestAnimationFrame(flushCross);
       }
     };
     chart.subscribeAction('onCrosshairChange', onCross);
 
-    const ro = new ResizeObserver(() => {
+    let rafId = 0;
+    let timerId = 0;
+    const flushResize = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (timerId) {
+        window.clearTimeout(timerId);
+        timerId = 0;
+      }
+      if (!el || el.clientWidth <= 0 || el.clientHeight <= 0) return;
       chart.resize();
-    });
+    };
+    const scheduleResize = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      if (timerId) window.clearTimeout(timerId);
+      rafId = requestAnimationFrame(flushResize);
+      timerId = window.setTimeout(flushResize, 40);
+    };
+
+    const ro = new ResizeObserver(scheduleResize);
     ro.observe(el);
+    window.addEventListener('resize', scheduleResize);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        scheduleResize();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    let io: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      io = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            scheduleResize();
+          }
+        },
+        { threshold: 0 }
+      );
+      io.observe(el);
+    }
 
     return () => {
+      if (crossRafId) cancelAnimationFrame(crossRafId);
+      if (rafId) cancelAnimationFrame(rafId);
+      if (timerId) window.clearTimeout(timerId);
       ro.disconnect();
+      window.removeEventListener('resize', scheduleResize);
+      document.removeEventListener('visibilitychange', onVisibility);
+      io?.disconnect();
       chart.unsubscribeAction('onCrosshairChange', onCross);
       chartRef.current = null;
       chartApiRef.current = null;
@@ -371,15 +866,110 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
     };
   }, [chartApiRef]);
 
-  // 2. 应用主题风格 + 涨跌色（支持红涨绿跌 / 国际绿涨红跌 + 暗黑盯盘深炭质感）
+  useEffect(() => {
+    if (!isActive) return;
+    const chart = chartRef.current;
+    const el = hostRef.current;
+    if (!chart || !el) return;
+    let raf1 = 0;
+    let raf2 = 0;
+    let timerId = 0;
+    const runResize = () => {
+      if (raf1) {
+        cancelAnimationFrame(raf1);
+        raf1 = 0;
+      }
+      if (raf2) {
+        cancelAnimationFrame(raf2);
+        raf2 = 0;
+      }
+      if (timerId) {
+        window.clearTimeout(timerId);
+        timerId = 0;
+      }
+      if (el.clientWidth > 0 && el.clientHeight > 0) {
+        chart.resize();
+      }
+    };
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(runResize);
+    });
+    timerId = window.setTimeout(runResize, 60);
+    return () => {
+      if (raf1) cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      if (timerId) window.clearTimeout(timerId);
+    };
+  }, [isActive, chartHeight]);
+
+  // 2. 应用 4 套主题画布色板 + 涨跌色 + TradingView 单根 K 线悬停涨跌幅/涨跌额/振幅/换手图例
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
-    const gridCol = isDarkSurface ? 'rgba(30, 39, 54, 0.72)' : 'rgba(203, 213, 225, 0.55)';
-    const textCol = isDarkSurface ? '#94a3b8' : '#64748b';
-    const axisBorder = isDarkSurface ? '#1e2736' : '#cbd5e1';
-    const crossCol = isDarkSurface ? '#64748b' : '#475569';
-    const tooltipBg = isDarkSurface ? 'rgba(11, 15, 23, 0.92)' : 'rgba(255, 255, 255, 0.95)';
+    const gridCol = chartPalette.gridColor;
+    const textCol = chartPalette.axisText;
+    const axisBorder = chartPalette.axisBorder;
+    const crossCol = chartPalette.crosshairLine;
+    const tooltipBg = chartPalette.tooltipBg;
+    const tooltipBorder = chartPalette.tooltipBorder;
+    const tooltipText = chartPalette.tooltipText;
+    const tooltipMuted = chartPalette.tooltipMuted;
+
+    const fmtCompactNum = (v: number | undefined | null) => {
+      if (v == null || !Number.isFinite(v)) return '--';
+      const abs = Math.abs(v);
+      if (abs >= 1e8) return `${(v / 1e8).toFixed(2)}亿`;
+      if (abs >= 1e4) return `${(v / 1e4).toFixed(1)}万`;
+      return v.toFixed(0);
+    };
+
+    const legendTemplate = (data: { prev?: ExtendedKLineData | null; current?: ExtendedKLineData | null }): TooltipLegend[] => {
+      const cur = data?.current as ExtendedKLineData | null | undefined;
+      if (!cur) return [];
+      const prev = data?.prev as ExtendedKLineData | null | undefined;
+      const prec = cur.close >= 1 ? 2 : 4;
+      const refPrevClose = prev && Number.isFinite(prev.close) && prev.close > 0 ? prev.close : null;
+      const chgAmt = refPrevClose != null ? cur.close - refPrevClose : cur.close - cur.open;
+      const chgPct =
+        cur.pct != null && Number.isFinite(cur.pct)
+          ? cur.pct
+          : refPrevClose != null
+          ? ((cur.close - refPrevClose) / refPrevClose) * 100
+          : cur.open > 0
+          ? ((cur.close - cur.open) / cur.open) * 100
+          : 0;
+      const ampBase = refPrevClose ?? (cur.open > 0 ? cur.open : null);
+      const ampPct = ampBase ? ((cur.high - cur.low) / ampBase) * 100 : null;
+      const chgCol = chgPct > 0 ? upColor : chgPct < 0 ? downColor : tooltipMuted;
+      const sign = chgPct > 0 ? '+' : '';
+      const amtSign = chgAmt > 0 ? '+' : '';
+      const timeLabel = cur.dateStr || new Date(cur.timestamp).toISOString().slice(0, 10);
+
+      const items: TooltipLegend[] = [
+        { title: '', value: { text: timeLabel, color: tooltipMuted } },
+        { title: { text: '开 ', color: tooltipMuted }, value: { text: cur.open.toFixed(prec), color: tooltipText } },
+        { title: { text: '高 ', color: tooltipMuted }, value: { text: cur.high.toFixed(prec), color: tooltipText } },
+        { title: { text: '低 ', color: tooltipMuted }, value: { text: cur.low.toFixed(prec), color: tooltipText } },
+        { title: { text: '收 ', color: tooltipMuted }, value: { text: cur.close.toFixed(prec), color: chgCol } },
+        {
+          title: { text: '涨跌 ', color: tooltipMuted },
+          value: { text: `${sign}${chgPct.toFixed(2)}% (${amtSign}${chgAmt.toFixed(prec)})`, color: chgCol },
+        },
+      ];
+      if (ampPct != null && Number.isFinite(ampPct)) {
+        items.push({ title: { text: '振幅 ', color: tooltipMuted }, value: { text: `${ampPct.toFixed(2)}%`, color: tooltipText } });
+      }
+      if (cur.volume != null && Number.isFinite(cur.volume)) {
+        items.push({ title: { text: '量 ', color: tooltipMuted }, value: { text: fmtCompactNum(cur.volume), color: tooltipMuted } });
+      }
+      if (cur.turnover != null && Number.isFinite(cur.turnover) && cur.turnover > 0) {
+        items.push({ title: { text: '额 ', color: tooltipMuted }, value: { text: fmtCompactNum(cur.turnover), color: tooltipMuted } });
+      }
+      if (cur.turnoverRate != null && Number.isFinite(cur.turnoverRate)) {
+        items.push({ title: { text: '换手 ', color: tooltipMuted }, value: { text: `${cur.turnoverRate.toFixed(2)}%`, color: tooltipMuted } });
+      }
+      return items;
+    };
 
     chart.setStyles({
       grid: {
@@ -406,22 +996,32 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
           high: { show: true, color: textCol, textSize: 10 },
           low: { show: true, color: textCol, textSize: 10 },
           last: {
-            show: true,
+            show: showCurrentPriceLine,
             upColor,
             downColor,
             noChangeColor: '#94a3b8',
-            line: { show: true, style: 'dashed', dashedValue: [4, 3], size: 1 },
-            text: { show: true, size: 11, color: '#ffffff', weight: '700' },
+            line: { show: showCurrentPriceLine, style: 'dashed', dashedValue: [4, 3], size: 1 },
+            text: { show: showCurrentPriceLine, size: 11, color: '#ffffff', weight: '700' },
           },
         },
         tooltip: {
-          showRule: 'always',
-          showType: 'standard',
-          rect: { color: tooltipBg, borderColor: axisBorder },
+          showRule: crosshairMode === 'off' ? 'none' : 'always',
+          showType: crosshairMode === 'follow' ? 'rect' : tooltipShowType,
+          rect: {
+            color: tooltipBg,
+            borderColor: tooltipBorder,
+            borderSize: 1,
+            borderRadius: 6,
+            paddingLeft: 8,
+            paddingRight: 8,
+            paddingTop: 6,
+            paddingBottom: 6,
+          },
           legend: {
-            size: 11,
-            color: isDarkSurface ? '#cbd5e1' : '#334155',
+            size: 11.5,
+            color: tooltipText,
             family: 'ui-monospace, Consolas, monospace',
+            template: legendTemplate as any,
           },
         },
       },
@@ -453,22 +1053,22 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
         tickLine: { color: axisBorder },
         tickText: { color: textCol, size: 10.5, family: 'ui-monospace, Consolas, monospace' },
       },
-      separator: { size: 1, color: axisBorder, fill: true, activeBackgroundColor: 'rgba(56, 189, 248, 0.25)' },
+      separator: { size: 1, color: chartPalette.separatorColor, fill: true, activeBackgroundColor: 'rgba(41, 98, 255, 0.25)' },
       crosshair: {
-        show: true,
+        show: crosshairMode !== 'off',
         horizontal: {
-          show: true,
+          show: crosshairMode !== 'off',
           line: { show: true, style: 'dashed', dashedValue: [3, 2], size: 1, color: crossCol },
-          text: { show: true, size: 10.5, color: '#ffffff', backgroundColor: '#1e293b', family: 'ui-monospace, Consolas, monospace' },
+          text: { show: true, size: 10.5, color: chartPalette.crosshairLabelText, backgroundColor: chartPalette.crosshairLabelBg, family: 'ui-monospace, Consolas, monospace' },
         },
         vertical: {
-          show: true,
+          show: crosshairMode !== 'off',
           line: { show: true, style: 'dashed', dashedValue: [3, 2], size: 1, color: crossCol },
-          text: { show: true, size: 10.5, color: '#ffffff', backgroundColor: '#1e293b', family: 'ui-monospace, Consolas, monospace' },
+          text: { show: true, size: 10.5, color: chartPalette.crosshairLabelText, backgroundColor: chartPalette.crosshairLabelBg, family: 'ui-monospace, Consolas, monospace' },
         },
       },
     });
-  }, [isDarkSurface, upColor, downColor]);
+  }, [chartPalette, upColor, downColor, tooltipShowType, crosshairMode, showCurrentPriceLine]);
 
   // 3. 同步数据、标的与周期（盲测回放时严格仅喂入 effectiveKlines，绝无未来函数）
   const dataSig = `${secid || ''}|${timeframe}|${bars.length}|${bars[0]?.timestamp || 0}|${bars[bars.length - 1]?.timestamp || 0}|${bars[bars.length - 1]?.close || 0}`;
@@ -493,24 +1093,26 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
     chart.overrideYAxis({ paneId: 'candle_pane', name: yAxisScale });
   }, [yAxisScale]);
 
-  // 5. 同步主图指标（MA / EMA / BOLL / NONE）
+  // 5. 同步主图指标（支持 MA / EMA / BOLL 多指标同显或 NONE 清空）
+  const mainKeySig = mainIndicators.join(',');
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
     for (const name of ['MA', 'EMA', 'BOLL'] as const) {
       chart.removeIndicator({ paneId: 'candle_pane', name });
     }
-    if (mainIndicator !== 'NONE') {
+    for (const name of mainIndicators) {
+      if (name === 'NONE') continue;
       chart.createIndicator(
         {
-          name: mainIndicator,
+          name,
           paneId: 'candle_pane',
-          calcParams: indicatorParams[mainIndicator] || DEFAULT_INDICATOR_PARAMS[mainIndicator],
+          calcParams: indicatorParams[name] || DEFAULT_INDICATOR_PARAMS[name],
         },
         true
       );
     }
-  }, [mainIndicator, indicatorParams]);
+  }, [mainKeySig, indicatorParams]);
 
   // 6. 同步 1–3 个副图指标（VOL / MACD / KDJ / RSI / BIAS / TURNOVER）与高度
   const subKeySig = subIndicators.join(',');
@@ -553,8 +1155,8 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
     const chart = chartRef.current;
     if (!chart || bars.length === 0) return;
 
-    // 清除旧的托管图层（保留用户正在手绘的临时分析图形 groupId='user_free'）
     chart.removeOverlay({ groupId: 'srw_managed' });
+    chart.removeOverlay({ groupId: MANAGED_DRAWINGS });
 
     const lastBar = bars[bars.length - 1];
     const dateToBar = new Map<string, ExtendedKLineData>();
@@ -712,7 +1314,7 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
           lock: true,
           points: [{ timestamp: lastBar.timestamp, value: tradeMarkers.avgCostPrice }],
           extendData: {
-            label: `持仓成本 ${currencySymbol}${tradeMarkers.avgCostPrice.toFixed(2)} (${tradeMarkers.holdingQty}股)`,
+            label: `持仓成本 ${currencySymbol}${tradeMarkers.avgCostPrice.toLocaleString(undefined, { maximumFractionDigits: 6 })} (${tradeMarkers.holdingQty}股)`,
             color: '#14b8a6',
             bgColor: 'rgba(15, 118, 110, 0.88)',
             dashed: true,
@@ -747,13 +1349,13 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
           paneId: 'candle_pane',
           lock: true,
           points: [{ timestamp: b.timestamp, value: m.side === 'BUY' ? b.low : b.high }],
-          extendData: { side: m.side, isSim: false },
+          extendData: { side: m.side, isSim: m.accountType === 'sim', label: `${currencySymbol}${m.price}` },
         });
       }
     }
 
     // 8C-2. 量化策略实时提取 B/S 信号点（全市场任意标的/周期通用叠加）
-    if (!replayActive && strategySignals.length > 0) {
+    if (!replayActive && showTradeMarkers && strategySignals.length > 0) {
       for (const sig of strategySignals) {
         const b = dateToBar.get(sig.date) || dateToBar.get(sig.date.slice(0, 10)) || barByIdx(sig.barIndex);
         if (!b) continue;
@@ -802,14 +1404,21 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
     }
 
     // 8E. 持久化用户自定义画线（hline + trendline）
-    if (!replayActive && drawingsVisible) {
+    if (!effectiveReplayActive && drawingsVisible) {
+      const indexByTimestamp = new Map(bars.map((bar, index) => [bar.timestamp, index]));
       for (const d of persistedDrawings) {
         if (d.type === 'hline' && d.price != null) {
           chart.createOverlay({
+            id: drawingOverlayId(d.id),
             name: 'srLevelLine',
-            groupId: 'srw_managed',
+            groupId: MANAGED_DRAWINGS,
             paneId: 'candle_pane',
             lock: true,
+            onRightClick: ({ preventDefault }) => {
+              preventDefault?.();
+              lastOverlayRightClickAtRef.current = Date.now();
+              onDrawingDeletedRef.current(d.id);
+            },
             points: [{ timestamp: lastBar.timestamp, value: d.price }],
             extendData: {
               label: `★ ${d.label || `预警线 ${d.price}`}`,
@@ -820,19 +1429,38 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
               align: 'left',
             },
           });
-        } else if (d.type === 'trendline' && d.date1 && d.date2 && d.price1 != null && d.price2 != null) {
-          const b1 = dateToBar.get(d.date1) || dateToBar.get(d.date1.slice(0, 10));
-          const b2 = dateToBar.get(d.date2) || dateToBar.get(d.date2.slice(0, 10));
-          if (!b1 || !b2 || b1.timestamp === b2.timestamp) continue;
+        } else if (d.type === 'trendline') {
+          let trendPoints: { timestamp: number; value: number; dataIndex?: number }[] = [];
+          if (Array.isArray(d.points) && d.points.length >= 2) {
+            trendPoints = restoreDrawingPoints(d.points.slice(0, 2), indexByTimestamp, bars, timeframe);
+          } else if (d.date1 && d.date2 && d.price1 != null && d.price2 != null) {
+            const b1 = dateToBar.get(d.date1) || dateToBar.get(d.date1.slice(0, 10));
+            const b2 = dateToBar.get(d.date2) || dateToBar.get(d.date2.slice(0, 10));
+            if (b1 && b2 && b1.timestamp !== b2.timestamp) {
+              trendPoints = [
+                { timestamp: b1.timestamp, value: d.price1, dataIndex: indexByTimestamp.get(b1.timestamp) },
+                { timestamp: b2.timestamp, value: d.price2, dataIndex: indexByTimestamp.get(b2.timestamp) },
+              ];
+            }
+          }
+          if (
+            trendPoints.length < 2 ||
+            (trendPoints[0].timestamp === trendPoints[1].timestamp && trendPoints[0].dataIndex === trendPoints[1].dataIndex)
+          ) {
+            continue;
+          }
           chart.createOverlay({
+            id: drawingOverlayId(d.id),
             name: 'schoolTrendOverlay',
-            groupId: 'srw_managed',
+            groupId: MANAGED_DRAWINGS,
             paneId: 'candle_pane',
             lock: true,
-            points: [
-              { timestamp: b1.timestamp, value: d.price1 },
-              { timestamp: b2.timestamp, value: d.price2 },
-            ],
+            onRightClick: ({ preventDefault }) => {
+              preventDefault?.();
+              lastOverlayRightClickAtRef.current = Date.now();
+              onDrawingDeletedRef.current(d.id);
+            },
+            points: trendPoints,
             extendData: {
               label: `★ ${d.label || '手绘趋势线'}`,
               color: d.color || '#3b82f6',
@@ -846,7 +1474,7 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
     }
 
     // 8F. Bot 盯盘快捷价格预警线（支持右键删除）
-    if (!replayActive) {
+    if (!effectiveReplayActive) {
       for (const al of botPriceAlerts) {
         const col = al.condition === 'price_above' ? '#f59e0b' : '#38bdf8';
         chart.createOverlay({
@@ -865,6 +1493,7 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
             alertId: al.id,
           },
           onRightClick: () => {
+            lastOverlayRightClickAtRef.current = Date.now();
             onDeleteAlertRef.current?.(al.id);
           },
         });
@@ -872,7 +1501,9 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
     }
   }, [
     bars,
+    timeframe,
     replayActive,
+    effectiveReplayActive,
     showSR,
     showVictor,
     showDemark,
@@ -894,25 +1525,99 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
     currencySymbol,
   ]);
 
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    reconcileFreehandOverlays(chart, drawingsVisible && !effectiveReplayActive ? persistedDrawings : EMPTY_DRAWINGS,
+      bars, magnetMode, drawingMutationsDisabled,
+      (overlay, id) => onFreehandChangedRef.current(overlay, id),
+      (id) => {
+        lastOverlayRightClickAtRef.current = Date.now();
+        onDrawingDeletedRef.current(id);
+      },
+      timeframe);
+  }, [bars, timeframe, drawingsVisible, effectiveReplayActive, persistedDrawings, magnetMode, drawingMutationsDisabled]);
+
   // 9. 响应左侧竖排专业画线工具栏激活（含持久化 trendline/hline 与原生射线/平行通道/斐波那契/测距尺）
   useEffect(() => {
     const chart = chartRef.current;
-    if (!chart || activeDrawTool === 'none') return;
+    if (!chart) return;
+    chart.removeOverlay({ groupId: TEMP_FREEHAND });
+    chart.removeOverlay({ groupId: TEMP_STRUCTURED });
+    if (activeDrawTool === 'none' || drawingMutationsDisabled) return;
 
-    const mapPointToDate = (pt: { dataIndex?: number; timestamp?: number }) => {
+    const resolveAnchorPoint = (pt: { dataIndex?: number; timestamp?: number; value?: number }) => {
       const list = barsRef.current;
-      if (pt.dataIndex != null && list[pt.dataIndex]) return list[pt.dataIndex].dateStr;
-      if (pt.timestamp != null) {
-        const hit = list.find((b) => b.timestamp === pt.timestamp);
-        if (hit) return hit.dateStr;
+      if (!list.length || pt.value == null || !Number.isFinite(Number(pt.value))) return null;
+      const value = Number(Number(pt.value).toFixed(2));
+      const lastIdx = list.length - 1;
+      const lastBar = list[lastIdx];
+      const firstBar = list[0];
+      const stepMs = inferBarStepMs(list, timeframe);
+      if (pt.dataIndex != null && Number.isInteger(pt.dataIndex) && pt.dataIndex >= 0 && pt.dataIndex < list.length) {
+        const hit = list[pt.dataIndex];
+        return { dateStr: hit.dateStr, timestamp: hit.timestamp, dataIndex: pt.dataIndex, value };
       }
-      return list[list.length - 1]?.dateStr || '';
+      if (pt.timestamp != null && Number.isFinite(pt.timestamp)) {
+        const hitIdx = list.findIndex((b) => b.timestamp === pt.timestamp);
+        if (hitIdx >= 0) {
+          return { dateStr: list[hitIdx].dateStr, timestamp: list[hitIdx].timestamp, dataIndex: hitIdx, value };
+        }
+        if (pt.timestamp > lastBar.timestamp) {
+          const offset = Math.max(1, Math.round((pt.timestamp - lastBar.timestamp) / stepMs));
+          const dataIndex =
+            pt.dataIndex != null && Number.isFinite(pt.dataIndex) && pt.dataIndex > lastIdx
+              ? Math.round(pt.dataIndex)
+              : lastIdx + offset;
+          return {
+            dateStr: formatExtrapolatedBarDate(pt.timestamp, timeframe),
+            timestamp: pt.timestamp,
+            dataIndex,
+            value,
+          };
+        }
+        if (pt.timestamp < firstBar.timestamp) {
+          const offset = Math.max(1, Math.round((firstBar.timestamp - pt.timestamp) / stepMs));
+          const dataIndex =
+            pt.dataIndex != null && Number.isFinite(pt.dataIndex) && pt.dataIndex < 0
+              ? Math.round(pt.dataIndex)
+              : -offset;
+          return {
+            dateStr: formatExtrapolatedBarDate(pt.timestamp, timeframe),
+            timestamp: pt.timestamp,
+            dataIndex,
+            value,
+          };
+        }
+      }
+      if (pt.dataIndex != null && Number.isFinite(pt.dataIndex)) {
+        const roundedIdx = Math.round(pt.dataIndex);
+        if (roundedIdx > lastIdx) {
+          const ts = lastBar.timestamp + (roundedIdx - lastIdx) * stepMs;
+          return {
+            dateStr: formatExtrapolatedBarDate(ts, timeframe),
+            timestamp: ts,
+            dataIndex: roundedIdx,
+            value,
+          };
+        }
+        if (roundedIdx < 0) {
+          const ts = firstBar.timestamp + roundedIdx * stepMs;
+          return {
+            dateStr: formatExtrapolatedBarDate(ts, timeframe),
+            timestamp: ts,
+            dataIndex: roundedIdx,
+            value,
+          };
+        }
+      }
+      return { dateStr: lastBar.dateStr, timestamp: lastBar.timestamp, dataIndex: lastIdx, value };
     };
 
     if (activeDrawTool === 'hline') {
       chart.createOverlay({
         name: 'horizontalStraightLine',
-        groupId: 'user_temp_persist',
+        groupId: TEMP_STRUCTURED,
         paneId: 'candle_pane',
         mode: magnetMode,
         onDrawEnd: (ev) => {
@@ -921,7 +1626,7 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
             const price = Number(Number(p.value).toFixed(2));
             chart.removeOverlay({ id: ev.overlay.id });
             onDrawingCreatedRef.current({
-              id: `dl-${Date.now()}`,
+              id: newDrawingId(),
               type: 'hline',
               label: `预警线 ${price}`,
               color: '#f59e0b',
@@ -939,28 +1644,34 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
     if (activeDrawTool === 'trendline') {
       chart.createOverlay({
         name: 'rayLine',
-        groupId: 'user_temp_persist',
+        groupId: TEMP_STRUCTURED,
         paneId: 'candle_pane',
         mode: magnetMode,
         onDrawEnd: (ev) => {
           const pts = ev.overlay.points;
-          if (pts.length >= 2 && pts[0]?.value != null && pts[1]?.value != null) {
-            const d1 = mapPointToDate(pts[0]);
-            const d2 = mapPointToDate(pts[1]);
-            const p1 = Number(Number(pts[0].value).toFixed(2));
-            const p2 = Number(Number(pts[1].value).toFixed(2));
+          if (pts.length >= 2) {
+            const a1 = resolveAnchorPoint(pts[0]);
+            const a2 = resolveAnchorPoint(pts[1]);
             chart.removeOverlay({ id: ev.overlay.id });
-            if (d1 && d2 && d1 !== d2) {
-              const firstEarlier = d1 <= d2;
+            const distinct =
+              a1 &&
+              a2 &&
+              (a1.dataIndex !== a2.dataIndex || a1.timestamp !== a2.timestamp || a1.dateStr !== a2.dateStr);
+            if (distinct && a1 && a2) {
+              // Preserve original start -> end direction so right-to-left trend rays never flip 180°
               onDrawingCreatedRef.current({
-                id: `dl-${Date.now()}`,
+                id: newDrawingId(),
                 type: 'trendline',
                 label: '手绘趋势线',
                 color: '#3b82f6',
-                date1: firstEarlier ? d1 : d2,
-                price1: firstEarlier ? p1 : p2,
-                date2: firstEarlier ? d2 : d1,
-                price2: firstEarlier ? p2 : p1,
+                date1: a1.dateStr,
+                price1: a1.value,
+                date2: a2.dateStr,
+                price2: a2.value,
+                points: [
+                  { timestamp: a1.timestamp, value: a1.value, dataIndex: a1.dataIndex },
+                  { timestamp: a2.timestamp, value: a2.value, dataIndex: a2.dataIndex },
+                ],
                 extendRight: true,
                 alertEnabled: true,
                 createdAt: new Date().toISOString(),
@@ -976,20 +1687,23 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
     // 射线 / 平行通道 / 斐波那契回撤 / 测距尺（直接交由 klinecharts 原生交互与磁吸管理）
     chart.createOverlay({
       name: activeDrawTool,
-      groupId: 'user_free',
+      groupId: TEMP_FREEHAND,
       paneId: 'candle_pane',
       mode: magnetMode,
-      onDrawEnd: () => {
+      onDrawEnd: ({ overlay }) => {
+        chart.removeOverlay({ id: overlay.id });
         onDrawToolConsumedRef.current();
+        onFreehandChangedRef.current(overlay);
       },
+      onRightClick: () => onDrawToolConsumedRef.current(),
     });
-  }, [activeDrawTool, magnetMode]);
+  }, [activeDrawTool, magnetMode, drawingMutationsDisabled, timeframe]);
 
   // 10. 显隐用户自由画线（user_free）
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
-    const freeOverlays = chart.getOverlays({ groupId: 'user_free' });
+    const freeOverlays = chart.getOverlays({ groupId: TEMP_FREEHAND });
     freeOverlays.forEach((ov) => {
       chart.overrideOverlay({ id: ov.id, visible: drawingsVisible });
     });
@@ -998,28 +1712,68 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
   const lastClose = bars[bars.length - 1]?.close ?? null;
 
   return (
-    <div style={{ position: 'relative', flex: 1, minWidth: 0, height: chartHeight }}>
+    <div
+      style={{ position: 'relative', flex: 1, minWidth: 0, height: chartHeight, overflow: 'hidden' }}
+      onMouseEnter={() => {
+        isPointerInsideRef.current = true;
+      }}
+      onMouseLeave={() => {
+        isPointerInsideRef.current = false;
+      }}
+    >
       <div
         ref={hostRef}
         style={{
           width: '100%',
           height: '100%',
-          background: isDarkSurface ? '#080c14' : '#ffffff',
+          background: chartPalette.canvasBg,
           borderRadius: 6,
           overflow: 'hidden',
         }}
+        onMouseDown={(e) => {
+          if (e.shiftKey && !replayActive && activeDrawTool === 'none' && onActivateRuler) {
+            onActivateRuler();
+          }
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          if (Date.now() - lastOverlayRightClickAtRef.current < 200) return;
+          const el = hostRef.current;
+          const chart = chartRef.current;
+          let clickPrice: number | null = hoverAxisPriceRef.current?.price ?? null;
+          if (el && chart) {
+            const rect = el.getBoundingClientRect();
+            const pt = chart.convertFromPixel([{ y: e.clientY - rect.top }], { paneId: 'candle_pane' });
+            const first = Array.isArray(pt) ? pt[0] : pt;
+            const val = Number(first?.value);
+            if (Number.isFinite(val) && val > 0) {
+              clickPrice = Number(val.toFixed(2));
+            }
+          }
+          onCanvasContextMenu?.({
+            clientX: e.clientX,
+            clientY: e.clientY,
+            price: clickPrice,
+          });
+        }}
         onDoubleClick={() => {
-          // 双击自动复位自适应视图
+          // 双击画布或价格轴：自动复位自适应缩放与最新 K 线
+          try {
+            chartRef.current?.overrideYAxis({ paneId: 'candle_pane', gap: { top: 0.24, bottom: 0.1 } });
+          } catch {
+            // ignore
+          }
           chartRef.current?.scrollToRealTime(160);
         }}
       />
 
       {/* 悬停右侧价格轴快捷 + 创建 Bot 价格预警按钮 */}
-      {!replayActive && onAddBotPriceAlert && hoverAxisPrice && (
+      {!effectiveReplayActive && onAddBotPriceAlert && hoverAxisPrice && (
         <button
           type="button"
           onClick={(e) => {
             e.stopPropagation();
+            if (effectiveReplayActive) return;
             const cond = lastClose != null && hoverAxisPrice.price < lastClose ? 'price_below' : 'price_above';
             onAddBotPriceAlert(hoverAxisPrice.price, cond);
           }}
@@ -1048,24 +1802,27 @@ const KlineCanvasCore: React.FC<KlineCanvasCoreProps> = ({
   );
 };
 
-export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
+export function InteractiveKlineChart<TF extends KlineTimeframeV4 = KlineTimeframeV4>({
   secid,
   title,
   klines,
   timeframe,
   onChangeTimeframe,
+  asOfDate,
   loadingTimeframe = false,
   currencySymbol = '¥',
-  resistances = [],
-  supports = [],
+  resistances = EMPTY_SR_LEVELS,
+  supports = EMPTY_SR_LEVELS,
   poc = null,
-  volumeProfileBins = [],
+  volumeProfileBins = EMPTY_VP_BINS,
   turtleStop2N = null,
   trendlines = null,
   tradeMarkers = null,
-  initialDrawings = [],
-  initialDrawingAlerts = [],
-  botPriceAlerts = [],
+  initialDrawings = EMPTY_DRAWINGS,
+  initialDrawingAlerts = EMPTY_ALERTS,
+  initialDrawingsVersion,
+  drawingsDataReady,
+  botPriceAlerts = EMPTY_BOT_ALERTS,
   onAddBotPriceAlert,
   onDeleteBotPriceAlert,
   onToast,
@@ -1078,14 +1835,53 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
   height = 360,
   fillHeight = false,
   hideFullscreenBtn = false,
+  onRequestFullscreen,
   isActive = true,
-}) => {
+  onDrawingsChange,
+  activeTemplateId,
+  onSelectTemplate,
+  onOpenEntity,
+}: InteractiveKlineChartProps<TF>) {
   const { upColor, downColor } = useI18n();
+  const { asOfDate: replayContextAsOfDate, isReplaying: replayContextIsReplaying } = useReplay();
+  const effectiveAsOfDate = asOfDate !== undefined ? asOfDate : replayContextAsOfDate;
+  const rawCutoffDate = effectiveAsOfDate ? String(effectiveAsOfDate).trim().replace(/\//g, '-').slice(0, 10) : '';
+  const replayCutoffDate = /^\d{4}-\d{2}-\d{2}$/.test(rawCutoffDate) ? rawCutoffDate : '';
+  const isReplaying = Boolean(replayContextIsReplaying || replayCutoffDate);
+  const isReplayingRef = useRef(isReplaying);
+  isReplayingRef.current = isReplaying;
+  const replayCutoffDateRef = useRef(replayCutoffDate);
+  replayCutoffDateRef.current = replayCutoffDate;
+  const chartWorkspaceRef = useRef<string>(readStoredWorkspaceRoot());
+
   const chartApiRef = useRef<Chart | null>(null);
   const canvasRowRef = useRef<HTMLDivElement | null>(null);
   const fsCanvasRowRef = useRef<HTMLDivElement | null>(null);
   const [measuredH, setMeasuredH] = useState<number>(height);
   const [fsMeasuredH, setFsMeasuredH] = useState<number>(640);
+
+  // 全局历史回溯截断：渲染与计算任何指标前严格过滤掉截面日之后的未来 K 线（非法或空日期一律剔除）
+  const truncatedKlines = useMemo(() => {
+    if (!replayCutoffDate) return klines;
+    return klines.filter((k) => {
+      const barDate = String(k?.date || (k as any)?.time || '')
+        .trim()
+        .replace(/\//g, '-')
+        .slice(0, 10);
+      return Boolean(barDate) && /^\d{4}-\d{2}-\d{2}$/.test(barDate) && barDate <= replayCutoffDate;
+    });
+  }, [klines, replayCutoffDate]);
+
+  const effectiveTradeMarkers = useMemo(() => {
+    if (!tradeMarkers || !replayCutoffDate) return tradeMarkers;
+    return {
+      ...tradeMarkers,
+      markers: (tradeMarkers.markers || []).filter((m) => {
+        const md = String(m?.date || '').trim().replace(/\//g, '-').slice(0, 10);
+        return Boolean(md) && /^\d{4}-\d{2}-\d{2}$/.test(md) && md <= replayCutoffDate;
+      }),
+    };
+  }, [tradeMarkers, replayCutoffDate]);
 
   // -------------------------------------------------------------------------
   // 盲测回放 Bar Replay（严格零未来函数）
@@ -1109,10 +1905,10 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
   } | null>(null);
 
   const effectiveKlines = useMemo(() => {
-    if (!replayActive) return klines;
-    const end = Math.max(15, Math.min(klines.length - 1, replayCutIdx));
-    return klines.slice(0, end + 1);
-  }, [klines, replayActive, replayCutIdx]);
+    if (!replayActive) return truncatedKlines;
+    const end = Math.max(15, Math.min(truncatedKlines.length - 1, replayCutIdx));
+    return truncatedKlines.slice(0, end + 1);
+  }, [truncatedKlines, replayActive, replayCutIdx]);
 
   const bars = useMemo(() => toKLineDataList(effectiveKlines), [effectiveKlines]);
 
@@ -1120,7 +1916,24 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
   // 专业技术分析状态：主图/副图组合、参数记忆、模板预设、坐标、画线工具栏、磁吸
   // -------------------------------------------------------------------------
   const [storedPrefs, setStoredPrefs] = useState(() => loadStoredChartPrefs());
-  const [mainIndicator, setMainIndicator] = useState<MainIndicatorKey>('MA');
+  const chartInstanceIdRef = useRef(`kline-${Math.random().toString(36).slice(2, 10)}`);
+  const [availableMethodologyIds, setAvailableMethodologyIds] = useState<Set<string> | null>(
+    () => getAvailableMethodologyCardIds()
+  );
+  const [tooltipShowType, setTooltipShowType] = useState<TooltipShowType>(
+    () => (loadStoredChartPrefs().tooltipShowType === 'rect' ? 'rect' : 'standard')
+  );
+  const [crosshairMode, setCrosshairMode] = useState<CrosshairDisplayMode>('normal');
+  const [showCurrentPriceLine, setShowCurrentPriceLine] = useState(true);
+  const [mainIndicators, setMainIndicators] = useState<MainIndicatorKey[]>(['MA']);
+  const [internalTemplateId, setInternalTemplateId] = useState<string | null>(activeTemplateId ?? null);
+  const currentTemplateId = activeTemplateId !== undefined ? activeTemplateId : internalTemplateId;
+  const currentTemplateIdRef = useRef<string | null>(currentTemplateId ?? null);
+  currentTemplateIdRef.current = currentTemplateId ?? null;
+  const onSelectTemplateRef = useRef(onSelectTemplate);
+  onSelectTemplateRef.current = onSelectTemplate;
+  const primaryMainIndicator: MainIndicatorKey = mainIndicators[0] || 'NONE';
+  const mainIndicatorSummaryLabel = mainIndicators.length > 0 ? mainIndicators.join('+') : '裸K';
   const [subIndicators, setSubIndicators] = useState<SubIndicatorKey[]>(['VOL']);
   const [yAxisScale, setYAxisScale] = useState<YAxisScaleKey>('normal');
   const [magnetMode, setMagnetMode] = useState<OverlayMode>('weak_magnet');
@@ -1132,6 +1945,38 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [templateNameDraft, setTemplateNameDraft] = useState('');
 
+  // 画布右键菜单状态（12项高频看盘操作）
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; clickPrice: number | null } | null>(null);
+  const [ctxSubPanel, setCtxSubPanel] = useState<'none' | 'timeframe' | 'template' | 'group'>('none');
+  const [watchlistGroups, setWatchlistGroups] = useState<WatchlistGroup[]>([]);
+  const [loadingGroups, setLoadingGroups] = useState(false);
+  const [ctxBusy, setCtxBusy] = useState(false);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!chartWorkspaceRef.current) {
+      const stored = readStoredWorkspaceRoot();
+      if (stored) chartWorkspaceRef.current = stored;
+    }
+    if (!secid || isReplaying) return;
+    let alive = true;
+    v4Api
+      .getWatchlistGroups(chartWorkspaceRef.current || undefined)
+      .then((res) => {
+        if (!alive) return;
+        if (!chartWorkspaceRef.current && res?.workspace) {
+          chartWorkspaceRef.current = String(res.workspace).trim();
+        }
+        if (Array.isArray(res?.groups)) {
+          setWatchlistGroups(res.groups);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [secid, isReplaying]);
+
   // 图层叠加开关
   const [showSR, setShowSR] = useState(defaultShowSR && (resistances.length > 0 || supports.length > 0));
   const [showVictor, setShowVictor] = useState(defaultShowVictor);
@@ -1139,25 +1984,73 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
   const [showRegression, setShowRegression] = useState(defaultShowRegression);
   const [showTradeMarkers, setShowTradeMarkers] = useState(true);
 
-  // 持久化自定义画线状态
-  const [drawings, setDrawings] = useState<ChartDrawing[]>(initialDrawings);
-  const [drawingAlerts, setDrawingAlerts] = useState<ChartDrawingAlert[]>(initialDrawingAlerts);
+  const drawingSecid = secid ?? '';
+  const drawingScope = drawingScopeKey(drawingSecid, timeframe);
+  const drawingScopeReady = drawingsDataReady ?? !loadingTimeframe;
+  const activeScopeRef = useRef('');
+  activeScopeRef.current = drawingScopeReady ? drawingScope : '';
+  const [drawingSnapshot, setDrawingSnapshot] = useState<ChartDrawingsSnapshot | null>(null);
+  const drawingsRef = useRef<ChartDrawingsSnapshot | null>(null);
   const [savingDrawing, setSavingDrawing] = useState(false);
+  const savingDrawingRef = useRef(false);
+  const [drawingsError, setDrawingsError] = useState<{ scope: string; message: string } | null>(null);
+  const currentDrawings = drawingScopeReady && drawingSnapshot?.secid === drawingSecid &&
+    drawingSnapshot.timeframe === timeframe ? drawingSnapshot : null;
+  const drawings = currentDrawings?.drawings ?? EMPTY_DRAWINGS;
+  const parentsAlertsMatch = initialDrawingsVersion === undefined || initialDrawingsVersion === currentDrawings?.version;
+  const drawingAlerts = filterDrawingAlerts(
+    parentsAlertsMatch ? initialDrawingAlerts : currentDrawings?.alerts ?? EMPTY_ALERTS, drawings
+  );
+  const effectiveReplayActive = Boolean(replayActive || isReplaying || replayCutoffDate);
+  const effectiveReplayActiveRef = useRef(effectiveReplayActive);
+  effectiveReplayActiveRef.current = effectiveReplayActive;
+  const drawingMutationsDisabled = !currentDrawings || savingDrawing || effectiveReplayActive;
 
-  // 盘中分钟级 K 线收线倒计时
-  const [countdownText, setCountdownText] = useState<string | null>(() => computeCandleCountdown(timeframe));
-  useEffect(() => {
-    if (!isActive) return;
-    setCountdownText(computeCandleCountdown(timeframe));
-    if (timeframe !== '1m' && timeframe !== '15m' && timeframe !== '60m') return;
-    const id = setInterval(() => setCountdownText(computeCandleCountdown(timeframe)), 1000);
-    return () => clearInterval(id);
-  }, [isActive, timeframe]);
+  useEffect(function syncPersistedDrawings() {
+    if (!drawingScopeReady) return;
+    if (effectiveReplayActive) {
+      drawingsRef.current = null;
+      setDrawingSnapshot(null);
+      setDrawingsError(null);
+      setActiveDrawTool('none');
+      return;
+    }
+    let alive = true;
+    const apply = (snapshot: ChartDrawingsSnapshot) => {
+      if (activeScopeRef.current !== drawingScope || !alive || effectiveReplayActiveRef.current) return;
+      const next = rememberDrawingSnapshot(snapshot);
+      const current = drawingsRef.current;
+      if (current?.secid === next.secid && current.timeframe === next.timeframe && current.version >= next.version) return;
+      drawingsRef.current = next;
+      setDrawingSnapshot(next);
+      setDrawingsError(null);
+    };
+    const onBus = (event: Event) => {
+      if (effectiveReplayActiveRef.current) return;
+      const next = readDrawingEvent(event, drawingSecid, timeframe);
+      if (next) apply(next);
+    };
+    window.addEventListener(DRAWINGS_EVENT, onBus);
 
-  useEffect(() => {
-    setDrawings(initialDrawings || []);
-    setDrawingAlerts(initialDrawingAlerts || []);
-  }, [secid, timeframe, initialDrawings, initialDrawingAlerts]);
+    if (!drawingSecid || isDrawingVersion(initialDrawingsVersion)) {
+      apply({ secid: drawingSecid, timeframe, version: initialDrawingsVersion ?? 0, drawings: initialDrawings, alerts: initialDrawingAlerts });
+    }
+    if (drawingSecid) {
+      void api.getChartDrawings(drawingSecid, timeframe as KlineTimeframe)
+        .then((response) => apply(confirmedSnapshot(drawingSecid, timeframe, response)))
+        .catch((error: Error) => {
+          if (!alive || activeScopeRef.current !== drawingScope || effectiveReplayActiveRef.current) return;
+          const current = drawingsRef.current;
+          if (current?.secid === drawingSecid && current.timeframe === timeframe) return;
+          setDrawingsError({ scope: drawingScope, message: `加载画线失败：${error.message}` });
+        });
+    }
+
+    return () => {
+      alive = false;
+      window.removeEventListener(DRAWINGS_EVENT, onBus);
+    };
+  }, [drawingSecid, timeframe, drawingScope, drawingScopeReady, effectiveReplayActive, initialDrawings, initialDrawingsVersion, initialDrawingAlerts]);
 
   useEffect(() => {
     if (defaultShowSR && (resistances.length > 0 || supports.length > 0)) {
@@ -1165,7 +2058,7 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
     }
   }, [defaultShowSR, resistances.length, supports.length]);
 
-  const baseSeriesSig = `${secid || ''}|${timeframe}|${klines.length}|${klines[klines.length - 1]?.date || ''}`;
+  const baseSeriesSig = `${secid || ''}|${timeframe}|${truncatedKlines.length}|${truncatedKlines[truncatedKlines.length - 1]?.date || ''}|${replayCutoffDate}`;
   useEffect(() => {
     setReplayActive(false);
     setReplayPlaying(false);
@@ -1176,8 +2069,9 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
   useEffect(() => {
     if (!isActive || !replayActive || !replayPlaying) return;
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       setReplayCutIdx((prev) => {
-        if (prev >= klines.length - 1) {
+        if (prev >= truncatedKlines.length - 1) {
           setReplayPlaying(false);
           return prev;
         }
@@ -1185,39 +2079,192 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
       });
     }, replaySpeedMs);
     return () => clearInterval(timer);
-  }, [isActive, replayActive, replayPlaying, replaySpeedMs, klines.length]);
+  }, [isActive, replayActive, replayPlaying, replaySpeedMs, truncatedKlines.length]);
 
   const persistDrawings = async (nextList: ChartDrawing[], msg?: string) => {
-    setDrawings(nextList);
+    if (effectiveReplayActive || effectiveReplayActiveRef.current) return;
+    const before = drawingsRef.current;
+    if (!before || before.secid !== drawingSecid || before.timeframe !== timeframe ||
+        drawingMutationsDisabled || savingDrawingRef.current || activeScopeRef.current !== drawingScope) return;
+
+    const optimistic = { ...before, drawings: nextList };
+    drawingsRef.current = optimistic;
+    setDrawingSnapshot(optimistic);
     if (!secid) {
+      onDrawingsChange?.(nextList);
       if (msg) onToast?.(msg);
       return;
     }
+
+    savingDrawingRef.current = true;
     setSavingDrawing(true);
+    setDrawingsError(null);
+    const beforeById = new Map(before.drawings.map((drawing) => [drawing.id, drawing]));
+    const nextById = new Map(nextList.map((drawing) => [drawing.id, drawing]));
+    const additions = nextList.filter((drawing) => !beforeById.has(drawing.id));
+
+    // Serialize edits across charts. Rebase each edit on the latest stored list.
+    const save = async () => {
+      if (effectiveReplayActiveRef.current) return;
+      const latest = confirmedSnapshot(secid, timeframe, await api.getChartDrawings(secid, timeframe as KlineTimeframe));
+      if (effectiveReplayActiveRef.current) return;
+      const list = latest.drawings.flatMap((drawing) => {
+        if (!beforeById.has(drawing.id)) return [drawing];
+        const edit = nextById.get(drawing.id);
+        return edit ? [edit === beforeById.get(drawing.id) ? drawing : edit] : [];
+      });
+      const saved = confirmedSnapshot(secid, timeframe,
+        await api.saveChartDrawings(secid, timeframe as KlineTimeframe, [...list, ...additions]));
+      const alerts = filterDrawingAlerts(drawingAlerts, saved.drawings);
+      rememberDrawingSnapshot({ ...saved, alerts });
+      if (activeScopeRef.current === drawingScope) {
+        onDrawingsChange?.(saved.drawings);
+        if (msg) onToast?.(msg);
+      }
+      window.dispatchEvent(new CustomEvent(DRAWINGS_EVENT, { detail: { ...saved, alerts } }));
+    };
+    const pending = (drawingWriteQueues.get(drawingScope) ?? Promise.resolve()).then(async () => {
+      if (navigator.locks) {
+        await navigator.locks.request(`srw-chart-drawings:${drawingScope}`, save);
+      } else {
+        await save();
+      }
+    });
+    const queueTail = pending.catch(() => {});
+    drawingWriteQueues.set(drawingScope, queueTail);
     try {
-      await api.saveChartDrawings(secid, timeframe, nextList);
-      if (msg) onToast?.(msg);
-    } catch (err: any) {
-      onToast?.(`保存自定义画线失败：${err.message}`);
+      await pending;
+    } catch (error) {
+      if (activeScopeRef.current === drawingScope) {
+        if (drawingsRef.current === optimistic) {
+          drawingsRef.current = before;
+          setDrawingSnapshot(before);
+        }
+        const message = `保存自定义画线失败：${error instanceof Error ? error.message : String(error)}`;
+        setDrawingsError({ scope: drawingScope, message });
+        onToast?.(message);
+      }
     } finally {
+      if (drawingWriteQueues.get(drawingScope) === queueTail) drawingWriteQueues.delete(drawingScope);
+      savingDrawingRef.current = false;
       setSavingDrawing(false);
     }
   };
 
+  const handleFreehandChanged = (overlay: Overlay, drawingId?: string) => {
+    if (effectiveReplayActive || effectiveReplayActiveRef.current || drawingMutationsDisabled) return;
+    const currentDrawings = drawingsRef.current?.drawings ?? EMPTY_DRAWINGS;
+    const previous = drawingId ? currentDrawings.find((drawing) => drawing.id === drawingId) : undefined;
+    const type = OVERLAY_TOOL_TO_TYPE[overlay.name] ?? overlay.name;
+    if (!FREEHAND_DRAW_TYPES.has(type) || (drawingId && !previous)) return;
+    const stepMs = inferBarStepMs(bars, timeframe);
+    const lastIdx = bars.length - 1;
+    const lastTs = lastIdx >= 0 ? bars[lastIdx].timestamp : null;
+    const firstTs = bars.length > 0 ? bars[0].timestamp : null;
+    const points = overlay.points.flatMap(({ timestamp, value, dataIndex }) => {
+      if (value == null || !Number.isFinite(value)) return [];
+      let resolvedTs = timestamp != null && Number.isFinite(timestamp) ? timestamp : null;
+      if (resolvedTs == null && dataIndex != null && Number.isFinite(dataIndex)) {
+        const roundedIdx = Math.round(dataIndex);
+        if (roundedIdx >= 0 && roundedIdx < bars.length) {
+          resolvedTs = bars[roundedIdx].timestamp;
+        } else if (lastTs != null && roundedIdx > lastIdx) {
+          resolvedTs = lastTs + (roundedIdx - lastIdx) * stepMs;
+        } else if (firstTs != null && roundedIdx < 0) {
+          resolvedTs = firstTs + roundedIdx * stepMs;
+        }
+      }
+      if (resolvedTs == null || !Number.isFinite(resolvedTs)) return [];
+      return [{ timestamp: resolvedTs, value, dataIndex }];
+    });
+    if (
+      !points.length ||
+      (previous?.points?.length === points.length &&
+        points.every(
+          (point, index) =>
+            point.timestamp === previous.points?.[index]?.timestamp &&
+            point.value === previous.points?.[index]?.value &&
+            point.dataIndex === previous.points?.[index]?.dataIndex
+        ))
+    ) {
+      return;
+    }
+    const now = new Date().toISOString();
+    const drawing: ExtendedChartDrawing = {
+      ...previous,
+      id: previous?.id ?? newDrawingId(),
+      type: type as ChartDrawing['type'],
+      color: previous?.color ?? '#3b82f6',
+      label: previous?.label ?? overlay.name,
+      rawOverlayName: overlay.name,
+      points,
+      createdAt: previous?.createdAt ?? now,
+      updatedAt: now,
+    };
+    void persistDrawings(previous
+      ? currentDrawings.map((item) => item.id === previous.id ? drawing : item)
+      : [...currentDrawings, drawing]);
+  };
+
   const handleDrawingCreated = (d: ChartDrawing) => {
-    persistDrawings([...drawings, d], `已保存${d.type === 'hline' ? '水平预警线' : '手绘趋势线'}并接入盘中突破检测！`);
+    if (effectiveReplayActive || effectiveReplayActiveRef.current || drawingMutationsDisabled) return;
+    void persistDrawings([...(drawingsRef.current?.drawings ?? []), d],
+      `已保存${d.type === 'hline' ? '水平预警线' : '手绘趋势线'}并接入盘中突破检测！`);
+  };
+
+  const handleDrawingDeleted = (id: string) => {
+    if (effectiveReplayActive || effectiveReplayActiveRef.current || drawingMutationsDisabled || savingDrawingRef.current || activeScopeRef.current !== drawingScope) return;
+    const current = drawingsRef.current?.drawings ?? [];
+    const deleted = current.find((drawing) => drawing.id === id);
+    if (!deleted) return;
+    chartApiRef.current?.removeOverlay({ id: drawingOverlayId(id) });
+    void persistDrawings(current.filter((drawing) => drawing.id !== id), `已删除画线「${deleted.label}」`);
+  };
+
+  const handleToggleTooltipMode = () => {
+    setTooltipShowType((prev) => {
+      const next: TooltipShowType = prev === 'standard' ? 'rect' : 'standard';
+      const nextPrefs = { ...storedPrefs, tooltipShowType: next };
+      setStoredPrefs(nextPrefs);
+      saveStoredChartPrefs(nextPrefs, { reason: 'prefs', sourceChartId: chartInstanceIdRef.current });
+      onToast?.(next === 'rect' ? '已切换 K 线悬停：跟随光标浮窗（显示单根涨跌幅）' : '已切换 K 线悬停：TradingView 顶部常驻栏（显示单根涨跌幅）');
+      return next;
+    });
+  };
+
+  const handleQuickHlineAtPrice = (price: number) => {
+    if (effectiveReplayActive || effectiveReplayActiveRef.current || drawingMutationsDisabled) return;
+    const cleanPx = Number(price.toFixed(2));
+    handleDrawingCreated({
+      id: newDrawingId(),
+      type: 'hline',
+      label: `水平线 ${cleanPx}`,
+      color: '#f59e0b',
+      price: cleanPx,
+      alertEnabled: true,
+      createdAt: new Date().toISOString(),
+    });
   };
 
   const handleClearAllDrawings = () => {
-    chartApiRef.current?.removeOverlay({ groupId: 'user_free' });
-    if (drawings.length > 0) {
-      persistDrawings([], '已清空该标的当前周期的全部自定义画线');
+    if (effectiveReplayActive || effectiveReplayActiveRef.current || drawingMutationsDisabled || savingDrawingRef.current || activeScopeRef.current !== drawingScope) return;
+    chartApiRef.current?.removeOverlay({ groupId: TEMP_FREEHAND });
+    chartApiRef.current?.removeOverlay({ groupId: TEMP_STRUCTURED });
+    chartApiRef.current?.removeOverlay({ groupId: MANAGED_FREEHAND });
+    chartApiRef.current?.removeOverlay({ groupId: MANAGED_DRAWINGS });
+    setActiveDrawTool('none');
+    if (drawingsRef.current?.drawings.length) {
+      void persistDrawings([], '已清空该标的当前周期的全部自定义画线');
     } else {
       onToast?.('已清空画布上的分析画线');
     }
   };
 
   const toggleSubIndicator = (key: SubIndicatorKey) => {
+    const willChange = !subIndicators.includes(key) || subIndicators.length > 1;
+    if (willChange) {
+      clearActiveTemplateSelection();
+    }
     setSubIndicators((prev) => {
       if (prev.includes(key)) {
         return prev.length <= 1 ? prev : prev.filter((x) => x !== key);
@@ -1235,12 +2282,22 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
       .map((x) => Number(x.trim()))
       .filter((n) => Number.isFinite(n) && n > 0 && n <= 300);
     if (nums.length === 0) return;
+    const prevVals = storedPrefs.params[key];
+    const changed =
+      !Array.isArray(prevVals) ||
+      prevVals.length !== nums.length ||
+      nums.some((v, idx) => v !== prevVals[idx]);
+    if (!changed) return;
+    clearActiveTemplateSelection();
     const nextPrefs = {
       ...storedPrefs,
       params: { ...storedPrefs.params, [key]: nums },
     };
     setStoredPrefs(nextPrefs);
-    saveStoredChartPrefs(nextPrefs);
+    saveStoredChartPrefs(nextPrefs, {
+      reason: 'params_change',
+      sourceChartId: chartInstanceIdRef.current,
+    });
   };
 
   // Full-market live strategy B/S overlay selector (synced across all charts)
@@ -1267,9 +2324,9 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
     };
   }, []);
 
-  const klinesEvalSig = `${activeStrategyId}|${secid || ''}|${timeframe}|${klines.length}|${klines[klines.length - 1]?.date || ''}|${klines[klines.length - 1]?.close || ''}`;
+  const klinesEvalSig = `${activeStrategyId}|${secid || ''}|${timeframe}|${truncatedKlines.length}|${truncatedKlines[truncatedKlines.length - 1]?.date || ''}|${truncatedKlines[truncatedKlines.length - 1]?.close || ''}`;
   useEffect(() => {
-    if (!activeStrategyId || replayActive || klines.length < 10) {
+    if (!activeStrategyId || replayActive || truncatedKlines.length < 10) {
       setStrategySignals([]);
       return;
     }
@@ -1277,7 +2334,7 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
     api
       .evaluateStrategySignals({
         strategyId: activeStrategyId,
-        klines: klines.slice(-260),
+        klines: truncatedKlines.slice(-260),
       })
       .then((res) => {
         if (!cancelled && res.ok) setStrategySignals(res.signals || []);
@@ -1288,7 +2345,7 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [klinesEvalSig, activeStrategyId, replayActive, klines]);
+  }, [klinesEvalSig, activeStrategyId, replayActive, truncatedKlines]);
 
   const handleChangeLiveStrategy = (nextId: string) => {
     setActiveStrategyId(nextId);
@@ -1301,8 +2358,63 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
     window.dispatchEvent(new Event('srw-published-strategies-changed'));
   };
 
-  const applyTemplate = (tpl: ChartTemplateConfig) => {
-    setMainIndicator(tpl.mainIndicator);
+  const lastAppliedExternalTplRef = useRef<string | null>(null);
+
+  const clearActiveTemplateSelection = () => {
+    setInternalTemplateId(null);
+    lastAppliedExternalTplRef.current = null;
+    onSelectTemplate?.(null);
+  };
+
+  useEffect(() => {
+    const syncPrefs = (ev?: Event) => {
+      const detail = (ev as CustomEvent<KlinePrefsUpdatedDetail> | undefined)?.detail;
+      const nextPrefs = loadStoredChartPrefs();
+      setStoredPrefs(nextPrefs);
+      setTooltipShowType(nextPrefs.tooltipShowType === 'rect' ? 'rect' : 'standard');
+      const curId = currentTemplateIdRef.current;
+      if (!curId) return;
+      const activeTpl =
+        BUILTIN_CHART_TEMPLATES.find((t) => t.id === curId) ||
+        nextPrefs.customTemplates.find((t) => t.id === curId) ||
+        null;
+      const isPeerOrStorage = !detail?.sourceChartId || detail.sourceChartId !== chartInstanceIdRef.current;
+      const isParamsUpdate = !detail?.reason || detail.reason === 'params_change';
+      if (
+        !activeTpl ||
+        (isPeerOrStorage && isParamsUpdate && doesParamsDivergeFromTemplate(activeTpl, nextPrefs.params))
+      ) {
+        setInternalTemplateId(null);
+        lastAppliedExternalTplRef.current = null;
+        onSelectTemplateRef.current?.(null);
+      }
+    };
+    const syncCards = () => {
+      const next = getAvailableMethodologyCardIds();
+      setAvailableMethodologyIds(next ? new Set(next) : null);
+    };
+    syncCards();
+    window.addEventListener(KLINE_PREFS_UPDATED_EVENT, syncPrefs);
+    window.addEventListener('storage', syncPrefs);
+    window.addEventListener(METHODOLOGY_CARDS_UPDATED_EVENT, syncCards);
+    return () => {
+      window.removeEventListener(KLINE_PREFS_UPDATED_EVENT, syncPrefs);
+      window.removeEventListener('storage', syncPrefs);
+      window.removeEventListener(METHODOLOGY_CARDS_UPDATED_EVENT, syncCards);
+    };
+  }, []);
+
+  const toggleMainIndicator = (m: MainIndicatorKey) => {
+    clearActiveTemplateSelection();
+    if (m === 'NONE') {
+      setMainIndicators([]);
+      return;
+    }
+    setMainIndicators((prev) => (prev.includes(m) ? prev.filter((x) => x !== m) : [...prev, m]));
+  };
+
+  const applyTemplateInternal = (tpl: ChartTemplateConfig, notify: boolean) => {
+    setMainIndicators(resolveTemplateMainIndicators(tpl));
     setSubIndicators(tpl.subIndicators.slice(0, 3));
     if (tpl.params) {
       const nextPrefs = {
@@ -1310,19 +2422,57 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
         params: { ...storedPrefs.params, ...tpl.params },
       };
       setStoredPrefs(nextPrefs);
-      saveStoredChartPrefs(nextPrefs);
+      saveStoredChartPrefs(nextPrefs, {
+        reason: 'params_change',
+        sourceChartId: chartInstanceIdRef.current,
+      });
     }
     setShowSR(tpl.showSR);
     setShowVictor(tpl.showVictor);
     setShowDemark(tpl.showDemark);
     setShowRegression(tpl.showRegression);
     setShowTradeMarkers(tpl.showTradeMarkers);
-    onToast?.(`已应用图表模板「${tpl.name}」`);
+    setInternalTemplateId(tpl.id);
+    lastAppliedExternalTplRef.current = tpl.id;
+    if (notify) {
+      onSelectTemplate?.(tpl);
+      onToast?.(`已应用图表模板「${tpl.name}」`);
+    }
+  };
+
+  const applyTemplate = (tpl: ChartTemplateConfig) => {
+    applyTemplateInternal(tpl, true);
+  };
+
+  const openMethodologyCard = (cardId: string) => {
+    const normalizedId = String(cardId || '').trim().replace(/^M:/i, '');
+    if (!normalizedId) return;
+    if (onOpenEntity) {
+      onOpenEntity({ kind: 'methodology', id: normalizedId });
+    } else {
+      window.dispatchEvent(new CustomEvent('srw:open-entity', { detail: { kind: 'methodology', id: normalizedId } }));
+    }
   };
 
   const handleSaveCustomTemplate = () => {
     setTemplateNameDraft(`自定义模板 ${storedPrefs.customTemplates.length + 1}`);
     setTemplateModalOpen(true);
+  };
+
+  const handleDeleteCustomTemplate = (tplId: string) => {
+    const nextPrefs = {
+      ...storedPrefs,
+      customTemplates: storedPrefs.customTemplates.filter((x) => x.id !== tplId),
+    };
+    setStoredPrefs(nextPrefs);
+    saveStoredChartPrefs(nextPrefs, {
+      reason: 'template_delete',
+      sourceChartId: chartInstanceIdRef.current,
+    });
+    if (currentTemplateId === tplId || internalTemplateId === tplId) {
+      clearActiveTemplateSelection();
+    }
+    onToast?.('已删除自定义图表模板');
   };
 
   const handleConfirmSaveTemplate = () => {
@@ -1334,7 +2484,8 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
     const tpl: ChartTemplateConfig = {
       id: `custom-${Date.now()}`,
       name: cleanName,
-      mainIndicator,
+      mainIndicator: primaryMainIndicator,
+      mainIndicators: [...mainIndicators],
       subIndicators,
       params: {
         MA: storedPrefs.params.MA,
@@ -1358,7 +2509,13 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
       customTemplates: [...storedPrefs.customTemplates, tpl],
     };
     setStoredPrefs(nextPrefs);
-    saveStoredChartPrefs(nextPrefs);
+    saveStoredChartPrefs(nextPrefs, {
+      reason: 'template_save',
+      sourceChartId: chartInstanceIdRef.current,
+    });
+    setInternalTemplateId(tpl.id);
+    lastAppliedExternalTplRef.current = tpl.id;
+    onSelectTemplate?.(tpl);
     setTemplateModalOpen(false);
     onToast?.(`已保存自定义指标模板「${tpl.name}」`);
   };
@@ -1366,11 +2523,11 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
   // Blind Replay Actions
   const startBlindReplay = () => {
     if (!requireClientFeature('bar_replay_trainer')) return;
-    if (klines.length < 30) {
+    if (truncatedKlines.length < 30) {
       onToast?.('当前 K 线根数少于 30 根，暂不适合盲测回放');
       return;
     }
-    const startIdx = Math.max(20, klines.length - Math.min(45, Math.floor(klines.length * 0.4)));
+    const startIdx = Math.max(20, truncatedKlines.length - Math.min(45, Math.floor(truncatedKlines.length * 0.4)));
     setReplayStartIdx(startIdx);
     setReplayCutIdx(startIdx);
     setReplayActive(true);
@@ -1382,7 +2539,7 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
     setSimMaxDD(0);
     setReplaySummary(null);
     setActiveDrawTool('none');
-    onToast?.(`已进入盲测回放：右侧 ${klines.length - 1 - startIdx} 根未来 K 线已严格遮蔽！`);
+    onToast?.(`已进入盲测回放：右侧 ${truncatedKlines.length - 1 - startIdx} 根未来 K 线已严格遮蔽！`);
   };
 
   const handleSimBuy = () => {
@@ -1412,7 +2569,7 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
   };
 
   const finishBlindReplay = () => {
-    const startPx = klines[replayStartIdx]?.close || 1;
+    const startPx = truncatedKlines[replayStartIdx]?.close || 1;
     const endPx = effectiveKlines[effectiveKlines.length - 1]?.close || startPx;
     let finalEq = simEquity;
     const trades = [...simTrades];
@@ -1442,20 +2599,88 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
     if (!fillHeight) return;
     const el = canvasRowRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
+    const minFloor = compact ? 110 : 140;
+    let raf1 = 0;
+    let raf2 = 0;
+    let rafId = 0;
+    let timerId = 0;
     const syncH = () => {
-      const h = Math.max(160, Math.floor(el.getBoundingClientRect().height));
+      const rect = el.getBoundingClientRect();
+      if (rect.height <= 20) return;
+      const h = Math.max(minFloor, Math.floor(rect.height));
       setMeasuredH((prev) => (Math.abs(prev - h) > 2 ? h : prev));
     };
+    const scheduleSyncH = (delayMs = 40) => {
+      if (rafId) cancelAnimationFrame(rafId);
+      if (timerId) window.clearTimeout(timerId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        syncH();
+      });
+      timerId = window.setTimeout(() => {
+        timerId = 0;
+        syncH();
+      }, delayMs);
+    };
     syncH();
+    if (isActive) {
+      raf1 = requestAnimationFrame(() => {
+        raf1 = 0;
+        raf2 = requestAnimationFrame(() => {
+          raf2 = 0;
+          syncH();
+        });
+      });
+      timerId = window.setTimeout(() => {
+        timerId = 0;
+        syncH();
+      }, 50);
+    }
     const ro = new ResizeObserver(syncH);
     ro.observe(el);
-    return () => ro.disconnect();
-  }, [fillHeight]);
+    const onWinResize = () => {
+      syncH();
+      scheduleSyncH(40);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncH();
+        scheduleSyncH(40);
+      }
+    };
+    window.addEventListener('resize', onWinResize);
+    document.addEventListener('visibilitychange', onVisibility);
+    let io: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      io = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            scheduleSyncH(40);
+          }
+        },
+        { threshold: 0 }
+      );
+      io.observe(el);
+    }
+    return () => {
+      if (raf1) cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      if (rafId) cancelAnimationFrame(rafId);
+      if (timerId) window.clearTimeout(timerId);
+      ro.disconnect();
+      window.removeEventListener('resize', onWinResize);
+      document.removeEventListener('visibilitychange', onVisibility);
+      io?.disconnect();
+    };
+  }, [fillHeight, isActive, compact]);
 
   useEffect(() => {
     if (!isActive || !isFullscreen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setIsFullscreen(false);
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        setIsFullscreen(false);
+      }
     };
     window.addEventListener('keydown', onKey);
     const el = fsCanvasRowRef.current;
@@ -1475,7 +2700,331 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
     };
   }, [isActive, isFullscreen]);
 
+  useEffect(() => {
+    if (!templateModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        e.stopPropagation();
+        setTemplateModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [templateModalOpen]);
+
   const allTemplates = [...BUILTIN_CHART_TEMPLATES, ...storedPrefs.customTemplates];
+
+  useEffect(() => {
+    if (activeTemplateId === undefined || activeTemplateId === null || activeTemplateId === '') {
+      lastAppliedExternalTplRef.current = null;
+      return;
+    }
+    if (lastAppliedExternalTplRef.current === activeTemplateId) return;
+    const hit = allTemplates.find((x) => x.id === activeTemplateId);
+    if (hit) {
+      applyTemplateInternal(hit, false);
+    }
+  }, [activeTemplateId, storedPrefs.customTemplates]);
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        e.stopPropagation();
+        setCtxMenu(null);
+        setCtxSubPanel('none');
+      }
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      if (ctxMenuRef.current && !ctxMenuRef.current.contains(e.target as Node)) {
+        setCtxMenu(null);
+        setCtxSubPanel('none');
+      }
+    };
+    const onBlur = () => {
+      setCtxMenu(null);
+      setCtxSubPanel('none');
+    };
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [ctxMenu]);
+
+  const openCanvasContextMenu = (pos: { clientX: number; clientY: number; price: number | null }) => {
+    setCtxSubPanel('none');
+    setCtxMenu({ x: pos.clientX, y: pos.clientY, clickPrice: pos.price });
+    if (secid && !loadingGroups && !isReplaying) {
+      const expectedWs = chartWorkspaceRef.current || readStoredWorkspaceRoot();
+      if (!chartWorkspaceRef.current && expectedWs) {
+        chartWorkspaceRef.current = expectedWs;
+      }
+      setLoadingGroups(true);
+      v4Api
+        .getWatchlistGroups(expectedWs || undefined)
+        .then((res) => {
+          if (!chartWorkspaceRef.current && res?.workspace) {
+            chartWorkspaceRef.current = String(res.workspace).trim();
+          }
+          if (Array.isArray(res?.groups)) setWatchlistGroups(res.groups);
+        })
+        .catch(() => {})
+        .finally(() => setLoadingGroups(false));
+    }
+  };
+
+  const closeCtxMenu = () => {
+    setCtxMenu(null);
+    setCtxSubPanel('none');
+  };
+
+  const handleCtxCycleCrosshair = () => {
+    setCrosshairMode((prev) => {
+      const next: CrosshairDisplayMode = prev === 'normal' ? 'follow' : prev === 'follow' ? 'off' : 'normal';
+      onToast?.(
+        next === 'normal'
+          ? '十字光标：常规模式'
+          : next === 'follow'
+          ? '十字光标：跟随浮窗模式'
+          : '十字光标：已关闭'
+      );
+      return next;
+    });
+    closeCtxMenu();
+  };
+
+  const handleCtxAddPriceAlert = () => {
+    if (isReplaying) {
+      onToast?.(`历史回溯态（${replayCutoffDate || '回溯中'}）下已静默价格预警创建，请退出回溯后再试`);
+      closeCtxMenu();
+      return;
+    }
+    const lastClose = bars[bars.length - 1]?.close ?? null;
+    const rawPrice = ctxMenu?.clickPrice ?? lastClose;
+    if (!rawPrice || !Number.isFinite(rawPrice) || rawPrice <= 0) {
+      onToast?.('当前无可设置的参考价格');
+      closeCtxMenu();
+      return;
+    }
+    const targetPrice = Number(rawPrice.toFixed(2));
+    const cond: 'price_above' | 'price_below' =
+      lastClose != null && targetPrice < lastClose ? 'price_below' : 'price_above';
+    if (onAddBotPriceAlert) {
+      onAddBotPriceAlert(targetPrice, cond);
+    } else if (secid) {
+      window.dispatchEvent(
+        new CustomEvent('srw:add-price-alert', {
+          detail: { secid, name: title || secid, price: targetPrice, condition: cond },
+        })
+      );
+      onToast?.(`已发送价格预警请求：${title || secid} ${cond === 'price_above' ? '≥' : '≤'} ${targetPrice.toFixed(2)}`);
+    } else {
+      onToast?.('当前图元未绑定标的代码，无法添加价格预警');
+    }
+    closeCtxMenu();
+  };
+
+  const handleCtxMoveToGroup = async (group: { id?: string; name: string }) => {
+    if (!secid || ctxBusy) return;
+    if (isReplayingRef.current) {
+      onToast?.(`历史回溯态（${replayCutoffDateRef.current || '回溯中'}）下已静默自选分组变更，请退出回溯后再试`);
+      closeCtxMenu();
+      return;
+    }
+    const expectedWs = chartWorkspaceRef.current || readStoredWorkspaceRoot();
+    const currentClientWs = readStoredWorkspaceRoot();
+    if (expectedWs && currentClientWs && normalizeWorkspacePath(expectedWs) !== normalizeWorkspacePath(currentClientWs)) {
+      onToast?.('当前图表所属工作空间已切换，已阻止过期自选分组操作，请刷新页面后重试');
+      closeCtxMenu();
+      return;
+    }
+    const hasWorkspaceMismatch = (liveWs?: string) => {
+      const curWs = readStoredWorkspaceRoot();
+      if (expectedWs && curWs && normalizeWorkspacePath(expectedWs) !== normalizeWorkspacePath(curWs)) {
+        onToast?.('当前图表所属工作空间已切换，已阻止过期自选分组操作，请刷新页面后重试');
+        return true;
+      }
+      if (liveWs !== undefined) {
+        const trimmedLive = String(liveWs || '').trim();
+        if (expectedWs && trimmedLive && normalizeWorkspacePath(trimmedLive) !== normalizeWorkspacePath(expectedWs)) {
+          onToast?.('当前图表所属工作空间与实时自选工作空间不一致，已阻止过期分组操作，请刷新页面后重试');
+          return true;
+        }
+      }
+      return false;
+    };
+    setCtxBusy(true);
+    try {
+      const live = await api.getWatchlistLive(false);
+      if (isReplayingRef.current) {
+        onToast?.(`历史回溯态（${replayCutoffDateRef.current || '回溯中'}）下已静默自选分组变更，请退出回溯后再试`);
+        return;
+      }
+      if (hasWorkspaceMismatch(live?.workspaceRoot)) return;
+      const exists = (live.items || []).some((it) => it.secid === secid);
+      if (!exists) {
+        const search = await api.searchSecurities(secid);
+        if (isReplayingRef.current) {
+          onToast?.(`历史回溯态（${replayCutoffDateRef.current || '回溯中'}）下已静默自选分组变更，请退出回溯后再试`);
+          return;
+        }
+        if (hasWorkspaceMismatch()) return;
+        const cand = (search.items || []).find((c) => c.secid === secid) || (search.items || [])[0];
+        if (cand) {
+          await api.addWatchlistItem(
+            {
+              secid: cand.secid,
+              code: cand.code,
+              secuCode: cand.secuCode,
+              name: cand.name,
+              marketKind: cand.marketKind,
+              currency: cand.currency,
+              group: group.name,
+              note: cand.boardType,
+            },
+            true,
+            expectedWs || undefined
+          );
+          if (isReplayingRef.current) {
+            onToast?.(`历史回溯态（${replayCutoffDateRef.current || '回溯中'}）下已静默自选分组变更，请退出回溯后再试`);
+            return;
+          }
+          if (hasWorkspaceMismatch()) return;
+        }
+      }
+      await v4Api.moveWatchlistItemsToGroup(
+        {
+          secids: [secid],
+          ...(group.id ? { groupId: group.id } : {}),
+          groupName: group.name,
+        },
+        expectedWs || undefined
+      );
+      if (isReplayingRef.current) {
+        onToast?.(`历史回溯态（${replayCutoffDateRef.current || '回溯中'}）下已静默自选分组变更，请退出回溯后再试`);
+        return;
+      }
+      if (hasWorkspaceMismatch()) return;
+      window.dispatchEvent(new CustomEvent('srw:watchlist-updated', { detail: { secid, groupId: group.id ?? null, action: 'group_move' } }));
+      onToast?.(`已将 ${title || secid} 加入/移入分组「${group.name}」`);
+    } catch (err: any) {
+      if (isReplayingRef.current) {
+        onToast?.(`历史回溯态（${replayCutoffDateRef.current || '回溯中'}）下已静默自选分组变更，请退出回溯后再试`);
+      } else {
+        onToast?.(`自选分组操作失败：${err?.message || '未知错误'}`);
+      }
+    } finally {
+      setCtxBusy(false);
+      closeCtxMenu();
+    }
+  };
+
+  const handleCtxRemoveFromWatchlist = async () => {
+    if (!secid || ctxBusy) return;
+    if (isReplayingRef.current) {
+      onToast?.(`历史回溯态（${replayCutoffDateRef.current || '回溯中'}）下已静默移出自选操作，请退出回溯后再试`);
+      closeCtxMenu();
+      return;
+    }
+    const expectedWs = chartWorkspaceRef.current || readStoredWorkspaceRoot();
+    const currentClientWs = readStoredWorkspaceRoot();
+    if (expectedWs && currentClientWs && normalizeWorkspacePath(expectedWs) !== normalizeWorkspacePath(currentClientWs)) {
+      onToast?.('当前图表所属工作空间已切换，已阻止过期移出自选操作，请刷新页面后重试');
+      closeCtxMenu();
+      return;
+    }
+    const hasWorkspaceMismatch = (liveWs?: string) => {
+      const curWs = readStoredWorkspaceRoot();
+      if (expectedWs && curWs && normalizeWorkspacePath(expectedWs) !== normalizeWorkspacePath(curWs)) {
+        onToast?.('当前图表所属工作空间已切换，已阻止过期移出自选操作，请刷新页面后重试');
+        return true;
+      }
+      if (liveWs !== undefined) {
+        const trimmedLive = String(liveWs || '').trim();
+        if (expectedWs && trimmedLive && normalizeWorkspacePath(trimmedLive) !== normalizeWorkspacePath(expectedWs)) {
+          onToast?.('当前图表所属工作空间与实时自选工作空间不一致，已阻止过期移出操作，请刷新页面后重试');
+          return true;
+        }
+      }
+      return false;
+    };
+    setCtxBusy(true);
+    try {
+      const live = await api.getWatchlistLive(false);
+      if (isReplayingRef.current) {
+        onToast?.(`历史回溯态（${replayCutoffDateRef.current || '回溯中'}）下已静默移出自选操作，请退出回溯后再试`);
+        return;
+      }
+      if (hasWorkspaceMismatch(live?.workspaceRoot)) return;
+      const remaining = (live.items || [])
+        .filter((x) => x.secid !== secid)
+        .map((x) => ({
+          secid: x.secid,
+          code: x.code,
+          secuCode: x.secuCode,
+          name: x.name,
+          marketKind: x.marketKind,
+          currency: x.currency,
+          group: x.group,
+          note: x.note,
+        }));
+      await api.saveWatchlist({
+        items: remaining,
+        ...(expectedWs ? { workspaceRoot: expectedWs } : {}),
+      });
+      if (isReplayingRef.current) {
+        onToast?.(`历史回溯态（${replayCutoffDateRef.current || '回溯中'}）下已静默移出自选操作，请退出回溯后再试`);
+        return;
+      }
+      if (hasWorkspaceMismatch()) return;
+      window.dispatchEvent(new CustomEvent('srw:watchlist-updated', { detail: { secid, action: 'remove' } }));
+      onToast?.(`已从自选移出：${title || secid}`);
+    } catch (err: any) {
+      if (isReplayingRef.current) {
+        onToast?.(`历史回溯态（${replayCutoffDateRef.current || '回溯中'}）下已静默移出自选操作，请退出回溯后再试`);
+      } else {
+        onToast?.(`移出自选失败：${err?.message || '未知错误'}`);
+      }
+    } finally {
+      setCtxBusy(false);
+      closeCtxMenu();
+    }
+  };
+
+  const handleCtxOpenFullscreen = () => {
+    closeCtxMenu();
+    if (onRequestFullscreen) {
+      onRequestFullscreen();
+    } else if (secid) {
+      window.dispatchEvent(new CustomEvent('srw:open-fullscreen-stock', { detail: { secid } }));
+    } else {
+      setIsFullscreen(true);
+    }
+  };
+
+  const handleCtxResetView = () => {
+    setYAxisScale('normal');
+    setMainIndicators(['MA']);
+    setSubIndicators(['VOL']);
+    clearActiveTemplateSelection();
+    setCrosshairMode('normal');
+    setShowCurrentPriceLine(true);
+    setActiveDrawTool('none');
+    try {
+      chartApiRef.current?.overrideYAxis({ paneId: 'candle_pane', name: 'normal', gap: { top: 0.24, bottom: 0.1 } });
+    } catch {
+      // ignore
+    }
+    chartApiRef.current?.scrollToRealTime(160);
+    onToast?.('已重置为默认看盘视图');
+    closeCtxMenu();
+  };
 
   const renderChartBody = (bodyH: number, isFs: boolean, useFill: boolean) => {
     const isUltraCompact = compact && !isFs;
@@ -1483,22 +3032,26 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
     const showSideToolbar = !isUltraCompact && (isFs || bodyH >= 200);
     const extraSubH = isUltraCompact ? 0 : Math.max(0, (subIndicators.length - 1) * 76);
     const effectiveH = useFill
-      ? Math.max(160, isFs ? fsMeasuredH : measuredH)
+      ? Math.max(isUltraCompact ? 110 : 140, isFs ? fsMeasuredH : measuredH)
       : Math.max(isUltraCompact ? 150 : 210, bodyH + (isFs ? 0 : Math.min(extraSubH, 150)));
 
     return (
       <div
+        data-chart-blind-replay={replayActive || undefined}
         style={{
           display: 'flex',
           flexDirection: 'column',
           gap: isUltraCompact || useSingleRowBar ? 3 : 5,
-          ...(useFill ? { flex: 1, height: '100%', minHeight: 0 } : {}),
+          minWidth: 0,
+          width: '100%',
+          maxWidth: '100%',
+          ...(useFill ? { flex: 1, height: '100%', minHeight: 0, overflow: 'hidden' } : {}),
         }}
       >
         {/* Single-Row Slim Toolbar for Embedded Cockpit Panes (reclaims ~85px pure K-line height!) */}
         {!isUltraCompact && useSingleRowBar && (
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4, flexWrap: 'nowrap', overflowX: 'auto', scrollbarWidth: 'none' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 3, flexShrink: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4, flexWrap: 'wrap', rowGap: 3 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 3, flexWrap: 'wrap', minWidth: 0 }}>
               {onChangeTimeframe && (
                 <div style={{ display: 'inline-flex', gap: 1, padding: 1, borderRadius: 5, background: 'var(--bg-soft)', border: '1px solid var(--border)' }}>
                   {TIMEFRAME_OPTIONS.map((opt) => (
@@ -1508,12 +3061,17 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
                       className={`btn btn-sm ${timeframe === opt.key ? 'btn-primary' : 'btn-ghost'}`}
                       style={{ padding: '1px 5px', fontSize: 10.5, height: 20 }}
                       disabled={loadingTimeframe}
-                      onClick={() => onChangeTimeframe(opt.key)}
+                      onClick={() => onChangeTimeframe(opt.key as TF)}
                     >
                       {opt.short}
                     </button>
                   ))}
                 </div>
+              )}
+              {replayCutoffDate && (
+                <span className="badge badge-amber mono" style={{ fontSize: 10, padding: '0 5px' }} title="当前 K 线已严格截断至历史回溯截面日">
+                  ◷ {replayCutoffDate}
+                </span>
               )}
               {loadingTimeframe && <Loader2 size={12} className="spin" color="var(--navy)" />}
               <span style={{ width: 1, height: 12, background: 'var(--border)', margin: '0 2px' }} />
@@ -1521,9 +3079,9 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
                 <button
                   key={m}
                   type="button"
-                  className={`btn btn-sm ${mainIndicator === m ? 'btn-primary' : 'btn-ghost'}`}
+                  className={`btn btn-sm ${mainIndicators.includes(m) ? 'btn-primary' : 'btn-ghost'}`}
                   style={{ height: 20, padding: '0 5px', fontSize: 10 }}
-                  onClick={() => setMainIndicator(mainIndicator === m ? 'NONE' : m)}
+                  onClick={() => toggleMainIndicator(m)}
                 >
                   {m}
                 </button>
@@ -1543,7 +3101,16 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
                 );
               })}
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexWrap: 'wrap', minWidth: 0 }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${tooltipShowType === 'rect' ? 'btn-primary' : 'btn-ghost'}`}
+                style={{ height: 20, padding: '0 5px', fontSize: 10 }}
+                onClick={handleToggleTooltipMode}
+                title="切换悬停单根涨跌幅显示方式：TradingView 顶部栏 / 跟随光标浮窗"
+              >
+                {tooltipShowType === 'rect' ? '浮窗' : '顶栏'}
+              </button>
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
@@ -1567,8 +3134,12 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
                   type="button"
                   className="btn btn-ghost btn-sm"
                   style={{ height: 20, padding: '0 5px' }}
-                  onClick={() => setIsFullscreen(true)}
-                  title="纯 K 线铺满全屏（ESC 退出）"
+                  onClick={() => (onRequestFullscreen ? onRequestFullscreen() : setIsFullscreen(true))}
+                  title={
+                    onRequestFullscreen
+                      ? '打开全屏研股工作台（K线 / 分时 / 公司投研 / 6流派点位 / AI识图）'
+                      : '纯 K 线铺满全屏（ESC 退出）'
+                  }
                 >
                   <Maximize2 size={11} />
                 </button>
@@ -1590,29 +3161,34 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
                     className={`btn btn-sm ${timeframe === opt.key ? 'btn-primary' : 'btn-ghost'}`}
                     style={{ padding: '2px 7px', fontSize: 11, height: 22 }}
                     disabled={loadingTimeframe}
-                    onClick={() => onChangeTimeframe(opt.key)}
+                    onClick={() => onChangeTimeframe(opt.key as TF)}
                   >
                     {opt.short}
                   </button>
                 ))}
               </div>
             )}
-            {loadingTimeframe && <Loader2 size={13} className="spin" color="var(--navy)" />}
-            {countdownText && !replayActive && (
-              <span className="badge badge-amber mono" style={{ fontSize: 10.5, padding: '1px 6px' }} title="当前分钟级别 K 线收线倒计时">
-                ⏱ {countdownText}
+            {replayCutoffDate && (
+              <span className="badge badge-amber mono" style={{ fontSize: 10.5, padding: '1px 6px' }} title="当前 K 线已严格截断至历史回溯截面日，杜绝未来函数">
+                <Clock size={10} /> 截面 {replayCutoffDate}
               </span>
             )}
+            {loadingTimeframe && <Loader2 size={13} className="spin" color="var(--navy)" />}
+            <CandleCountdownBadge
+              timeframe={timeframe}
+              isActive={isActive}
+              hidden={Boolean(replayActive || replayCutoffDate)}
+            />
             {/* Template Preset Dropdown */}
             <select
               className="input"
               style={{ width: 'auto', height: 24, fontSize: 11, padding: '0 6px' }}
-              value=""
+              value={currentTemplateId || ''}
               onChange={(e) => {
                 const hit = allTemplates.find((x) => x.id === e.target.value);
                 if (hit) applyTemplate(hit);
               }}
-              title="一键套用预设或自定义指标模板"
+              title="一键套用方法论子体系预设或自定义指标模板"
             >
               <option value="" disabled>
                 指标模板...
@@ -1675,10 +3251,19 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
             </button>
             <button
               type="button"
+              className={`btn btn-sm ${tooltipShowType === 'rect' ? 'btn-primary' : 'btn-ghost'}`}
+              style={{ height: 24, padding: '0 6px', fontSize: 10.5 }}
+              onClick={handleToggleTooltipMode}
+              title="切换 K 线单根涨跌幅悬停样式：TradingView 顶部条 / 跟随光标浮窗"
+            >
+              {tooltipShowType === 'rect' ? '浮窗提示' : '顶栏提示'}
+            </button>
+            <button
+              type="button"
               className="btn btn-ghost btn-sm"
               style={{ height: 24, padding: '0 6px', fontSize: 10.5 }}
               onClick={() => chartApiRef.current?.scrollToRealTime(160)}
-              title="自动复位视图（也可双击图表复位）"
+              title="自动复位视图（也可双击图表或价格轴复位）"
             >
               Auto
             </button>
@@ -1721,8 +3306,12 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
                 type="button"
                 className="btn btn-ghost btn-sm"
                 style={{ height: 24, padding: '0 6px' }}
-                onClick={() => setIsFullscreen(true)}
-                title="纯 K 线铺满全屏（ESC 退出）"
+                onClick={() => (onRequestFullscreen ? onRequestFullscreen() : setIsFullscreen(true))}
+                title={
+                  onRequestFullscreen
+                    ? '打开全屏研股工作台（K线 / 分时 / 公司投研 / 6流派点位 / AI识图）'
+                    : '纯 K 线铺满全屏（ESC 退出）'
+                }
               >
                 <Maximize2 size={12} />
               </button>
@@ -1736,17 +3325,21 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap', fontSize: 11 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
             <span style={{ color: 'var(--text-muted)', fontSize: 10.5 }}>主图:</span>
-            {(['MA', 'EMA', 'BOLL', 'NONE'] as MainIndicatorKey[]).map((m) => (
-              <button
-                key={m}
-                type="button"
-                className={`btn btn-sm ${mainIndicator === m ? 'btn-primary' : 'btn-ghost'}`}
-                style={{ height: 21, padding: '0 6px', fontSize: 10.5 }}
-                onClick={() => setMainIndicator(m)}
-              >
-                {m === 'NONE' ? '无' : m}
-              </button>
-            ))}
+            {(['MA', 'EMA', 'BOLL', 'NONE'] as MainIndicatorKey[]).map((m) => {
+              const active = m === 'NONE' ? mainIndicators.length === 0 : mainIndicators.includes(m);
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  className={`btn btn-sm ${active ? 'btn-primary' : 'btn-ghost'}`}
+                  style={{ height: 21, padding: '0 6px', fontSize: 10.5 }}
+                  onClick={() => toggleMainIndicator(m)}
+                  title={m === 'NONE' ? '清空所有主图指标' : `点击叠加或取消 ${m}（支持与布林带/均线同显）`}
+                >
+                  {m === 'NONE' ? '无' : m}
+                </button>
+              );
+            })}
 
             <span style={{ color: 'var(--text-muted)', fontSize: 10.5, marginLeft: 4 }}>副图(1-3):</span>
             {SUB_INDICATOR_OPTIONS.map((opt) => {
@@ -1781,7 +3374,10 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
                   type="button"
                   className={`btn btn-sm ${showSR ? 'btn-primary' : 'btn-ghost'}`}
                   style={{ height: 21, padding: '0 6px', fontSize: 10.5 }}
-                  onClick={() => setShowSR((v) => !v)}
+                  onClick={() => {
+                    clearActiveTemplateSelection();
+                    setShowSR((v) => !v);
+                  }}
                 >
                   <Layers size={10} /> 6流派/筹码
                 </button>
@@ -1791,7 +3387,10 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
                   type="button"
                   className={`btn btn-sm ${showVictor ? 'btn-primary' : 'btn-ghost'}`}
                   style={{ height: 21, padding: '0 6px', fontSize: 10.5 }}
-                  onClick={() => setShowVictor((v) => !v)}
+                  onClick={() => {
+                    clearActiveTemplateSelection();
+                    setShowVictor((v) => !v);
+                  }}
                 >
                   维克多
                 </button>
@@ -1801,7 +3400,10 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
                   type="button"
                   className={`btn btn-sm ${showDemark ? 'btn-primary' : 'btn-ghost'}`}
                   style={{ height: 21, padding: '0 6px', fontSize: 10.5 }}
-                  onClick={() => setShowDemark((v) => !v)}
+                  onClick={() => {
+                    clearActiveTemplateSelection();
+                    setShowDemark((v) => !v);
+                  }}
                 >
                   德马克
                 </button>
@@ -1811,7 +3413,10 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
                   type="button"
                   className={`btn btn-sm ${showRegression ? 'btn-primary' : 'btn-ghost'}`}
                   style={{ height: 21, padding: '0 6px', fontSize: 10.5 }}
-                  onClick={() => setShowRegression((v) => !v)}
+                  onClick={() => {
+                    clearActiveTemplateSelection();
+                    setShowRegression((v) => !v);
+                  }}
                 >
                   回归通道
                 </button>
@@ -1821,7 +3426,10 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
                   type="button"
                   className={`btn btn-sm ${showTradeMarkers ? 'btn-primary' : 'btn-ghost'}`}
                   style={{ height: 21, padding: '0 6px', fontSize: 10.5 }}
-                  onClick={() => setShowTradeMarkers((v) => !v)}
+                  onClick={() => {
+                    clearActiveTemplateSelection();
+                    setShowTradeMarkers((v) => !v);
+                  }}
                 >
                   B/S账本({tradeMarkers.markers.length})
                 </button>
@@ -1915,7 +3523,7 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
             <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
               <strong style={{ color: '#f59e0b' }}>盲测回放中</strong>
               <span className="mono">
-                {effectiveKlines[effectiveKlines.length - 1]?.date} ({replayCutIdx + 1}/{klines.length})
+                {effectiveKlines[effectiveKlines.length - 1]?.date} ({replayCutIdx + 1}/{truncatedKlines.length})
               </span>
               <button type="button" className="btn btn-sm btn-primary" style={{ height: 24 }} onClick={() => setReplayPlaying((v) => !v)}>
                 {replayPlaying ? <Pause size={12} /> : <Play size={12} />} {replayPlaying ? '暂停' : '播放'}
@@ -1924,7 +3532,8 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
                 type="button"
                 className="btn btn-sm"
                 style={{ height: 24 }}
-                onClick={() => setReplayCutIdx((prev) => Math.min(klines.length - 1, prev + 1))}
+                disabled={replayCutIdx >= truncatedKlines.length - 1}
+                onClick={() => setReplayCutIdx((prev) => Math.min(Math.max(0, truncatedKlines.length - 1), prev + 1))}
               >
                 <SkipForward size={12} /> +1根
               </button>
@@ -1980,7 +3589,7 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
         )}
 
         {/* Persistent Drawing Breakout Alerts */}
-        {!replayActive && drawingAlerts.length > 0 && (
+        {!effectiveReplayActive && drawingAlerts.length > 0 && (
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             {drawingAlerts.map((al, i) => (
               <span key={al.id || i} className="badge badge-crimson" style={{ fontSize: 11 }} title={al.actionAdvice}>
@@ -1997,10 +3606,13 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
             display: 'flex',
             gap: 5,
             alignItems: 'stretch',
-            ...(useFill ? { flex: 1, minHeight: 160 } : {}),
+            minWidth: 0,
+            width: '100%',
+            overflow: 'hidden',
+            ...(useFill ? { flex: 1, minHeight: 0 } : {}),
           }}
         >
-          {showSideToolbar && !replayActive && (
+          {showSideToolbar && !effectiveReplayActive && (
             <div
               style={{
                 width: 30,
@@ -2027,6 +3639,7 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
                 <button
                   key={tool.id}
                   type="button"
+                  disabled={tool.id !== 'none' && drawingMutationsDisabled}
                   onClick={() => setActiveDrawTool(tool.id)}
                   title={tool.title}
                   style={{
@@ -2091,7 +3704,7 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
               <button
                 type="button"
                 onClick={handleClearAllDrawings}
-                disabled={savingDrawing}
+                disabled={drawingMutationsDisabled}
                 title="清空画线"
                 style={{
                   width: 24,
@@ -2117,6 +3730,7 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
             </div>
           ) : (
             <KlineCanvasCore
+              key={drawingScope}
               chartHeight={effectiveH}
               bars={bars}
               timeframe={timeframe}
@@ -2124,7 +3738,7 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
               currencySymbol={currencySymbol}
               upColor={upColor}
               downColor={downColor}
-              mainIndicator={mainIndicator}
+              mainIndicators={mainIndicators}
               subIndicators={subIndicators}
               indicatorParams={storedPrefs.params}
               yAxisScale={yAxisScale}
@@ -2132,7 +3746,10 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
               activeDrawTool={activeDrawTool}
               onDrawToolConsumed={() => setActiveDrawTool('none')}
               drawingsVisible={drawingsVisible}
+              crosshairMode={crosshairMode}
+              showCurrentPriceLine={showCurrentPriceLine}
               replayActive={replayActive}
+              effectiveReplayActive={effectiveReplayActive}
               showSR={showSR}
               showVictor={showVictor}
               showDemark={showDemark}
@@ -2144,22 +3761,115 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
               volumeProfileBins={volumeProfileBins}
               turtleStop2N={turtleStop2N}
               trendlines={trendlines}
-              tradeMarkers={tradeMarkers}
+              tradeMarkers={effectiveTradeMarkers}
               strategySignals={strategySignals}
               simTrades={simTrades}
               simPosPrice={simPosPrice}
               persistedDrawings={drawings}
               onDrawingCreated={handleDrawingCreated}
-              botPriceAlerts={botPriceAlerts}
-              onAddBotPriceAlert={onAddBotPriceAlert}
-              onDeleteBotPriceAlert={onDeleteBotPriceAlert}
+              botPriceAlerts={effectiveReplayActive ? EMPTY_BOT_ALERTS : botPriceAlerts}
+              onAddBotPriceAlert={effectiveReplayActive ? undefined : onAddBotPriceAlert}
+              onDeleteBotPriceAlert={effectiveReplayActive ? undefined : onDeleteBotPriceAlert}
+              tooltipShowType={tooltipShowType}
+              isActive={isActive}
+              onActivateRuler={drawingMutationsDisabled ? undefined : () => {
+                setActiveDrawTool('measureRuler');
+                onToast?.('已激活区间测距尺：点击 K 线起点与终点即可查看区间涨跌幅与 K 线根数');
+              }}
+              onQuickHlineAtPrice={drawingMutationsDisabled ? undefined : handleQuickHlineAtPrice}
+              onQuickTimeframe={onChangeTimeframe ? (tf) => onChangeTimeframe(tf as TF) : undefined}
+              onCanvasContextMenu={openCanvasContextMenu}
+              onFreehandChanged={handleFreehandChanged}
+              onDrawingDeleted={handleDrawingDeleted}
+              drawingMutationsDisabled={drawingMutationsDisabled}
               chartApiRef={chartApiRef}
             />
           )}
         </div>
 
+        {/* 26px Compact Methodology Preset Strip (S1-S5 + Naked K + Card Jumps + Manage Templates) */}
+        {!isUltraCompact && (() => {
+          const activeTpl = allTemplates.find((x) => x.id === currentTemplateId) || null;
+          const activeCards = resolveTemplateVisibleCards(activeTpl, availableMethodologyIds);
+          return (
+            <div className="kline-preset-bar no-print">
+              <div className="kline-preset-pills">
+                <span style={{ fontSize: 10, color: 'var(--text-muted)', whiteSpace: 'nowrap', marginRight: 2 }}>
+                  方法论预设:
+                </span>
+                {BUILTIN_CHART_TEMPLATES.map((tpl) => {
+                  const isSel = currentTemplateId === tpl.id;
+                  const visibleCards = resolveTemplateVisibleCards(tpl, availableMethodologyIds);
+                  const cardHint = visibleCards.length ? ` [${visibleCards.join(' / ')}]` : '';
+                  const tfHint = tpl.recommendedTimeframes?.length ? ` · 推荐周期: ${tpl.recommendedTimeframes.join('/')}` : '';
+                  const descText = resolveTemplateDescription(tpl, availableMethodologyIds);
+                  return (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      className={`kline-preset-btn ${isSel ? 'active' : ''}`}
+                      onClick={() => applyTemplate(tpl)}
+                      title={`${tpl.name}${cardHint}${tfHint}${descText ? `\n${descText}` : ''}`}
+                    >
+                      {tpl.shortLabel || tpl.name}
+                    </button>
+                  );
+                })}
+                {storedPrefs.customTemplates.slice(0, 3).map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    className={`kline-preset-btn ${currentTemplateId === tpl.id ? 'active' : ''}`}
+                    onClick={() => applyTemplate(tpl)}
+                    title={`自定义模板：${tpl.name}`}
+                  >
+                    ● {tpl.name}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="kline-preset-btn"
+                  onClick={handleSaveCustomTemplate}
+                  title="管理预设与保存自定义指标模板"
+                >
+                  <BookmarkPlus size={10} /> 管理模板
+                </button>
+              </div>
+              {activeCards.length > 0 ? (
+                <div className="kline-preset-cards">
+                  {activeCards.map((cid) => (
+                    <button
+                      key={cid}
+                      type="button"
+                      className="kline-preset-card-chip mono"
+                      onClick={() => openMethodologyCard(cid)}
+                      title={`打开方法论原卡 ${cid}`}
+                    >
+                      {cid}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                activeTpl &&
+                activeTpl.subsystemTag &&
+                activeTpl.subsystemTag !== '裸K' && (
+                  <div className="kline-preset-cards">
+                    <span
+                      className="badge badge-muted mono"
+                      style={{ fontSize: 10, padding: '0 6px' }}
+                      title="当前工作区未收录该子体系关联卡片，已套用指标与图层组合"
+                    >
+                      {activeTpl.subsystemTag} 子体系
+                    </span>
+                  </div>
+                )
+              )}
+            </div>
+          );
+        })()}
+
         {/* Active Persisted Drawings & Bot Alert Chips Bar (click × to remove effortlessly) */}
-        {!replayActive && (drawings.length > 0 || botPriceAlerts.length > 0) && (
+        {!effectiveReplayActive && (drawings.length > 0 || botPriceAlerts.length > 0) && (
           <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center', fontSize: 10.5 }}>
             {botPriceAlerts.map((al) => (
               <span
@@ -2178,7 +3888,8 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
                 key={`chip-dr-${d.id}`}
                 className="badge badge-navy mono"
                 style={{ fontSize: 10, padding: '1px 6px', cursor: 'pointer' }}
-                onClick={() => persistDrawings(drawings.filter((x) => x.id !== d.id), `已删除画线「${d.label}」`)}
+                onClick={() => handleDrawingDeleted(d.id)}
+                aria-disabled={drawingMutationsDisabled}
                 title="点击删除该持久化预警画线"
               >
                 ★ {d.label || (d.type === 'hline' ? `水平线 ${d.price}` : '趋势线')} ×
@@ -2187,7 +3898,10 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
           </div>
         )}
 
-        {activeDrawTool !== 'none' && (
+        {drawingsError?.scope === drawingScope && <div role="alert">{drawingsError.message}</div>}
+        {!effectiveReplayActive && !currentDrawings && drawingsError?.scope !== drawingScope && <div role="status">正在同步当前周期的画线…</div>}
+
+        {activeDrawTool !== 'none' && !drawingMutationsDisabled && (
           <div style={{ fontSize: 11, color: '#f59e0b', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span>
               画线模式已激活：请在 K 线图上点击定位锚点（当前磁吸：
@@ -2213,7 +3927,7 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
             inset: 0,
             width: '100vw',
             height: '100vh',
-            zIndex: 1550,
+            zIndex: 'var(--z-fullscreen)' as unknown as number,
             background: 'var(--bg-elev)',
             display: 'flex',
             flexDirection: 'column',
@@ -2252,37 +3966,552 @@ export const InteractiveKlineChart: React.FC<InteractiveKlineChartProps> = ({
       )}
 
       {templateModalOpen && (
-        <div className="modal-backdrop" style={{ zIndex: 1700 }} onClick={() => setTemplateModalOpen(false)}>
-          <div className="modal-box" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()}>
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 'var(--z-modal)' as unknown as number }}
+          onClick={() => setTemplateModalOpen(false)}
+        >
+          <div className="modal-box" style={{ maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <strong style={{ fontSize: 14 }}>保存自定义图表指标模板</strong>
+              <strong style={{ fontSize: 14 }}>图表方法论预设与模板管理</strong>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => setTemplateModalOpen(false)}>
                 <X size={15} />
               </button>
             </div>
-            <div className="modal-body">
-              <label className="field-label">模板名称（例如：龙头低吸模板）</label>
-              <input
-                className="input"
-                autoFocus
-                value={templateNameDraft}
-                onChange={(e) => setTemplateNameDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleConfirmSaveTemplate();
-                }}
-              />
+            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div>
+                <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-secondary)', marginBottom: 6 }}>
+                  保存当前组合为自定义模板（主图: {mainIndicatorSummaryLabel} · 副图: {subIndicators.join('/') || '无'}）
+                </div>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    className="input"
+                    autoFocus
+                    placeholder="模板名称（例如：龙头低吸模板）"
+                    value={templateNameDraft}
+                    onChange={(e) => setTemplateNameDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleConfirmSaveTemplate();
+                    }}
+                  />
+                  <button type="button" className="btn btn-primary btn-sm" onClick={handleConfirmSaveTemplate}>
+                    保存模板
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-secondary)', marginBottom: 6 }}>
+                  五大方法论子体系预设（点击套用，点击卡号直达原卡）
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 5, maxHeight: 220, overflowY: 'auto' }}>
+                  {BUILTIN_CHART_TEMPLATES.map((tpl) => {
+                    const visibleCards = resolveTemplateVisibleCards(tpl, availableMethodologyIds);
+                    const descText = resolveTemplateDescription(tpl, availableMethodologyIds);
+                    return (
+                    <div
+                      key={tpl.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '6px 8px',
+                        borderRadius: 6,
+                        border: `1px solid ${currentTemplateId === tpl.id ? 'var(--navy)' : 'var(--border)'}`,
+                        background: currentTemplateId === tpl.id ? 'color-mix(in srgb, var(--navy) 6%, var(--bg-elev))' : 'var(--bg-soft)',
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text)' }}>{tpl.name}</div>
+                        <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{descText}</div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                        {visibleCards.length > 0 ? (
+                          visibleCards.slice(0, 3).map((cid) => (
+                            <button
+                              key={cid}
+                              type="button"
+                              className="kline-preset-card-chip mono"
+                              onClick={() => openMethodologyCard(cid)}
+                            >
+                              {cid}
+                            </button>
+                          ))
+                        ) : (
+                          tpl.subsystemTag &&
+                          tpl.subsystemTag !== '裸K' && (
+                            <span className="badge badge-muted mono" style={{ fontSize: 10 }}>
+                              {tpl.subsystemTag}
+                            </span>
+                          )
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ height: 22, fontSize: 11 }}
+                          onClick={() => {
+                            applyTemplate(tpl);
+                            setTemplateModalOpen(false);
+                          }}
+                        >
+                          套用
+                        </button>
+                      </div>
+                    </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {storedPrefs.customTemplates.length > 0 && (
+                <div>
+                  <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-secondary)', marginBottom: 6 }}>
+                    我的自定义模板 ({storedPrefs.customTemplates.length})
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 130, overflowY: 'auto' }}>
+                    {storedPrefs.customTemplates.map((tpl) => (
+                      <div
+                        key={tpl.id}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          padding: '5px 8px',
+                          borderRadius: 5,
+                          border: '1px solid var(--border)',
+                          background: 'var(--bg-elev)',
+                        }}
+                      >
+                        <span style={{ fontSize: 12, fontWeight: 600 }}>
+                          {tpl.name}{' '}
+                          <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                            ({resolveTemplateMainIndicators(tpl).join('+') || '裸K'})
+                          </span>
+                        </span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{ height: 22, fontSize: 11 }}
+                            onClick={() => {
+                              applyTemplate(tpl);
+                              setTemplateModalOpen(false);
+                            }}
+                          >
+                            套用
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            style={{ height: 22, fontSize: 11, color: 'var(--crimson)' }}
+                            onClick={() => handleDeleteCustomTemplate(tpl.id)}
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
             <div className="modal-footer">
               <button type="button" className="btn btn-sm" onClick={() => setTemplateModalOpen(false)}>
-                取消
-              </button>
-              <button type="button" className="btn btn-primary btn-sm" onClick={handleConfirmSaveTemplate}>
-                保存模板
+                关闭
               </button>
             </div>
           </div>
         </div>
       )}
+      {ctxMenu && (() => {
+        const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+        const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+        const menuW = 264;
+        const menuH = 440;
+        const left = Math.max(8, Math.min(ctxMenu.x, vw - menuW - 8));
+        const top = Math.max(8, Math.min(ctxMenu.y, vh - menuH - 8));
+        const itemBtnStyle: React.CSSProperties = {
+          width: '100%',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          padding: '6px 10px',
+          border: 'none',
+          background: 'transparent',
+          color: 'var(--text)',
+          fontSize: 12,
+          textAlign: 'left',
+          cursor: 'pointer',
+          borderRadius: 5,
+        };
+        const quickTfs: { key: KlineTimeframeV4; label: string }[] = [
+          { key: '5m', label: '5分' },
+          { key: '15m', label: '15分' },
+          { key: '30m', label: '30分' },
+          { key: '60m', label: '60分' },
+          { key: 'day', label: '日K' },
+          { key: 'week', label: '周K' },
+          { key: 'month', label: '月K' },
+        ];
+        return (
+          <div
+            ref={ctxMenuRef}
+            className="no-print"
+            role="menu"
+            aria-label="K线画布快捷菜单"
+            style={{
+              position: 'fixed',
+              left,
+              top,
+              width: menuW,
+              maxHeight: vh - 16,
+              overflowY: 'auto',
+              zIndex: 'var(--z-confirm)' as unknown as number,
+              background: 'var(--bg-elev)',
+              border: '1px solid var(--border-strong)',
+              borderRadius: 8,
+              boxShadow: 'var(--shadow-lg)',
+              padding: 5,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 2,
+            }}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            {/* 1. 切换周期 */}
+            <div style={{ padding: '4px 6px' }}>
+              <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginBottom: 4, display: 'flex', alignItems: 'center', gap: 4 }}>
+                <Clock size={11} /> 1. 切换周期
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
+                {quickTfs.map((tfItem) => (
+                  <button
+                    key={tfItem.key}
+                    type="button"
+                    disabled={!onChangeTimeframe}
+                    onClick={() => {
+                      onChangeTimeframe?.(tfItem.key as TF);
+                      closeCtxMenu();
+                    }}
+                    className={`btn btn-sm ${timeframe === tfItem.key ? 'btn-primary' : 'btn-ghost'}`}
+                    style={{ height: 21, padding: '0 6px', fontSize: 10.5 }}
+                  >
+                    {tfItem.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ height: 1, background: 'var(--border)', margin: '2px 4px' }} />
+
+            {/* 2. 应用指标组 / 模板 */}
+            <button
+              type="button"
+              style={itemBtnStyle}
+              onClick={() => setCtxSubPanel((p) => (p === 'template' ? 'none' : 'template'))}
+              onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--bg-hover)')}
+              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Layers size={13} color="var(--navy)" /> 2. 应用指标组 / 模板
+              </span>
+              <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                {mainIndicatorSummaryLabel} {ctxSubPanel === 'template' ? '▾' : '▸'}
+              </span>
+            </button>
+            {ctxSubPanel === 'template' && (
+              <div style={{ padding: '4px 8px 6px', background: 'var(--bg-soft)', borderRadius: 6, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                {allTemplates.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ justifyContent: 'flex-start', height: 24, fontSize: 11.5 }}
+                    onClick={() => {
+                      applyTemplate(tpl);
+                      closeCtxMenu();
+                    }}
+                  >
+                    {tpl.builtin ? '★ ' : '● '}
+                    {tpl.name}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* 3. 切换十字线模式 */}
+            <button
+              type="button"
+              style={itemBtnStyle}
+              onClick={handleCtxCycleCrosshair}
+              onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--bg-hover)')}
+              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <CrosshairIcon size={13} /> 3. 十字线模式
+              </span>
+              <span className="mono" style={{ fontSize: 10.5, color: 'var(--navy)', fontWeight: 700 }}>
+                {crosshairMode === 'normal' ? '常规' : crosshairMode === 'follow' ? '跟随' : '关闭'}
+              </span>
+            </button>
+
+            {/* 4. 显隐现价线 */}
+            <button
+              type="button"
+              style={itemBtnStyle}
+              onClick={() => {
+                setShowCurrentPriceLine((v) => !v);
+                closeCtxMenu();
+              }}
+              onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--bg-hover)')}
+              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Minus size={13} /> 4. 显隐现价线
+              </span>
+              <span style={{ fontSize: 11, color: showCurrentPriceLine ? 'var(--emerald)' : 'var(--text-muted)' }}>
+                {showCurrentPriceLine ? '已显示' : '已隐藏'}
+              </span>
+            </button>
+
+            {/* 5. 显隐筹码峰 */}
+            <button
+              type="button"
+              style={itemBtnStyle}
+              onClick={() => {
+                const next = !showSR;
+                clearActiveTemplateSelection();
+                setShowSR(next);
+                if (next && volumeProfileBins.length === 0 && poc == null && resistances.length === 0 && supports.length === 0) {
+                  onToast?.('已开启筹码峰/支撑压力图层（当前视图暂无筹码分布数据，可打开全屏深研查看）');
+                }
+                closeCtxMenu();
+              }}
+              onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--bg-hover)')}
+              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                {showSR ? <Eye size={13} /> : <EyeOff size={13} />} 5. 显隐筹码峰 / 支撑压力
+              </span>
+              <span style={{ fontSize: 11, color: showSR ? 'var(--emerald)' : 'var(--text-muted)' }}>
+                {showSR ? '已开启' : '已关闭'}
+              </span>
+            </button>
+
+            {/* 6. 显隐买卖点 */}
+            <button
+              type="button"
+              style={itemBtnStyle}
+              onClick={() => {
+                clearActiveTemplateSelection();
+                setShowTradeMarkers((v) => !v);
+                closeCtxMenu();
+              }}
+              onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--bg-hover)')}
+              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Check size={13} /> 6. 显隐 B/S 买卖点
+              </span>
+              <span style={{ fontSize: 11, color: showTradeMarkers ? 'var(--emerald)' : 'var(--text-muted)' }}>
+                {showTradeMarkers ? '已开启' : '已关闭'}
+              </span>
+            </button>
+
+            <div style={{ height: 1, background: 'var(--border)', margin: '2px 4px' }} />
+
+            {/* 7. 开启画线工具（趋势线/水平线） */}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '4px 10px', gap: 6 }}>
+              <span style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <TrendingUp size={13} /> 7. 画线工具
+              </span>
+              <div style={{ display: 'flex', gap: 4 }}>
+                <button
+                  type="button"
+                  disabled={drawingMutationsDisabled}
+                  title={effectiveReplayActive ? `历史回溯态（${replayCutoffDate || '回溯中'}）下画线工具已禁用` : undefined}
+                  className={`btn btn-sm ${activeDrawTool === 'trendline' ? 'btn-primary' : 'btn-ghost'}`}
+                  style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                  onClick={() => {
+                    if (drawingMutationsDisabled) return;
+                    setActiveDrawTool('trendline');
+                    closeCtxMenu();
+                  }}
+                >
+                  趋势线
+                </button>
+                <button
+                  type="button"
+                  disabled={drawingMutationsDisabled}
+                  title={effectiveReplayActive ? `历史回溯态（${replayCutoffDate || '回溯中'}）下画线工具已禁用` : undefined}
+                  className={`btn btn-sm ${activeDrawTool === 'hline' ? 'btn-primary' : 'btn-ghost'}`}
+                  style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                  onClick={() => {
+                    if (drawingMutationsDisabled) return;
+                    setActiveDrawTool('hline');
+                    closeCtxMenu();
+                  }}
+                >
+                  水平线
+                </button>
+              </div>
+            </div>
+
+            {/* 8. 添加价格预警 */}
+            <button
+              type="button"
+              disabled={isReplaying}
+              title={
+                isReplaying
+                  ? `历史回溯态（${replayCutoffDate || '回溯中'}）下已静默价格预警创建`
+                  : undefined
+              }
+              style={{
+                ...itemBtnStyle,
+                opacity: isReplaying ? 0.45 : 1,
+                cursor: isReplaying ? 'not-allowed' : 'pointer',
+              }}
+              onClick={handleCtxAddPriceAlert}
+              onMouseEnter={(e) => !isReplaying && (e.currentTarget.style.background = 'var(--bg-hover)')}
+              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <BellPlus size={13} color="var(--amber)" /> 8. 添加价格预警
+              </span>
+              <span
+                className="mono"
+                style={{
+                  fontSize: 11,
+                  color: isReplaying ? 'var(--text-muted)' : 'var(--amber)',
+                  fontWeight: isReplaying ? 400 : 700,
+                }}
+              >
+                {isReplaying
+                  ? '回溯禁用'
+                  : ctxMenu.clickPrice != null
+                  ? ctxMenu.clickPrice.toFixed(2)
+                  : bars[bars.length - 1]?.close?.toFixed(2) ?? '--'}
+              </span>
+            </button>
+
+            {/* 9. 加入 / 移动自选分组 */}
+            <button
+              type="button"
+              disabled={!secid || ctxBusy || isReplaying}
+              title={
+                isReplaying
+                  ? `历史回溯态（${replayCutoffDate || '回溯中'}）下已静默自选分组变更`
+                  : undefined
+              }
+              style={{
+                ...itemBtnStyle,
+                opacity: !secid || isReplaying ? 0.45 : 1,
+                cursor: !secid || isReplaying ? 'not-allowed' : 'pointer',
+              }}
+              onClick={() => {
+                if (isReplaying) return;
+                setCtxSubPanel((p) => (p === 'group' ? 'none' : 'group'));
+              }}
+              onMouseEnter={(e) => secid && !isReplaying && (e.currentTarget.style.background = 'var(--bg-hover)')}
+              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <FolderPlus size={13} color="var(--teal)" /> 9. 加入 / 移动自选分组
+              </span>
+              <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                {isReplaying ? '回溯禁用' : ctxSubPanel === 'group' ? '▾' : '▸'}
+              </span>
+            </button>
+            {ctxSubPanel === 'group' && secid && !isReplaying && (
+              <div style={{ padding: '4px 8px 6px', background: 'var(--bg-soft)', borderRadius: 6, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                {loadingGroups ? (
+                  <span style={{ fontSize: 11, color: 'var(--text-muted)', padding: '2px 4px' }}>读取分组中…</span>
+                ) : watchlistGroups.length === 0 ? (
+                  <button
+                    type="button"
+                    disabled={ctxBusy || isReplaying}
+                    className="btn btn-ghost btn-sm"
+                    style={{ justifyContent: 'flex-start', height: 24, fontSize: 11.5 }}
+                    onClick={() => handleCtxMoveToGroup({ name: '默认自选' })}
+                  >
+                    默认自选
+                  </button>
+                ) : (
+                  watchlistGroups.map((g) => (
+                    <button
+                      key={g.id}
+                      type="button"
+                      disabled={ctxBusy || isReplaying}
+                      className="btn btn-ghost btn-sm"
+                      style={{ justifyContent: 'space-between', height: 24, fontSize: 11.5 }}
+                      onClick={() => handleCtxMoveToGroup(g)}
+                    >
+                      <span>{g.name}</span>
+                      {g.count != null && <span className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>{g.count}</span>}
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+
+            {/* 10. 移出自选 */}
+            <button
+              type="button"
+              disabled={!secid || ctxBusy || isReplaying}
+              title={
+                isReplaying
+                  ? `历史回溯态（${replayCutoffDate || '回溯中'}）下已静默移出自选操作`
+                  : undefined
+              }
+              style={{
+                ...itemBtnStyle,
+                color: 'var(--crimson)',
+                opacity: !secid || isReplaying ? 0.45 : 1,
+                cursor: !secid || isReplaying ? 'not-allowed' : 'pointer',
+              }}
+              onClick={handleCtxRemoveFromWatchlist}
+              onMouseEnter={(e) => secid && !isReplaying && (e.currentTarget.style.background = 'var(--bg-hover)')}
+              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Trash2 size={13} /> 10. 移出自选
+              </span>
+              {isReplaying && <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>回溯禁用</span>}
+            </button>
+
+            <div style={{ height: 1, background: 'var(--border)', margin: '2px 4px' }} />
+
+            {/* 11. 打开全屏深研 */}
+            <button
+              type="button"
+              style={itemBtnStyle}
+              onClick={handleCtxOpenFullscreen}
+              onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--bg-hover)')}
+              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Maximize2 size={13} color="var(--navy)" /> 11. 打开全屏深研
+              </span>
+            </button>
+
+            {/* 12. 重置默认视图 */}
+            <button
+              type="button"
+              style={itemBtnStyle}
+              onClick={handleCtxResetView}
+              onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--bg-hover)')}
+              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <RotateCcw size={13} /> 12. 重置默认视图
+              </span>
+            </button>
+          </div>
+        );
+      })()}
     </>
   );
-};
+}

@@ -3,6 +3,8 @@
 const { routeCryptoTickers, routeGlobalEquityQuotes } = require('./data-source-router.cjs');
 const { getEditionInfo } = require('./edition.cjs');
 const { getMarketExtension } = require('./extensions/index.cjs');
+const { fetchEastmoneyJson, isEastmoneyUrl } = require('./eastmoney-rate-limiter.cjs');
+const { evaluateMarketSession } = require('./equity-session-calendar.cjs');
 
 /**
  * 全球股票交易所 & 世界各地期货交易所统一市场协议层
@@ -67,6 +69,7 @@ const FUTURES_EXCHANGE_BY_MKT = {
 };
 
 const CURATED_GLOBAL_STOCKS = [
+  { secid: '105.AAPL', code: 'AAPL', secuCode: 'AAPL.US', name: '苹果', nameEn: 'Apple Inc.', marketKind: 'US', currency: 'USD', exchange: 'NASDAQ', group: '美股 · 纳斯达克', usF10Code: 'AAPL.O', classify: 'UsStock', aliases: ['aapl.us'] },
   // Taiwan (TWSE m:178)
   { secid: '178.2330', code: '2330', secuCode: '2330.TW', name: '台积电', nameEn: 'TSMC', marketKind: 'TW', currency: 'TWD', exchange: 'TWSE', group: '台股 · 台湾证交所', aliases: ['tsmc', 'taiwan semiconductor', '2330.tw', '台积电'] },
   { secid: '178.2317', code: '2317', secuCode: '2317.TW', name: '鸿海', nameEn: 'Hon Hai (Foxconn)', marketKind: 'TW', currency: 'TWD', exchange: 'TWSE', group: '台股 · 台湾证交所', aliases: ['foxconn', 'hon hai', '2317.tw', '鸿海', '富士康'] },
@@ -119,7 +122,7 @@ const CURATED_GLOBAL_FUTURES = [
 
   // Industrial Metals & New Energy
   { secid: '101.HG00Y', code: 'HG00Y', secuCode: 'COMEX.HG', name: 'COMEX铜', nameEn: 'COMEX Copper', category: 'metals', categoryZh: '工业金属与新能源', categoryEn: 'Industrial Metals', exchange: 'COMEX', currency: 'USD', aliases: ['copper', 'hg=f', '美铜', 'comex铜'] },
-  { secid: '109.LCAD', code: 'LCAD', secuCode: 'LME.CA', name: 'LME伦铜3月', nameEn: 'LME Copper 3M', category: 'metals', categoryZh: '工业金属与新能源', categoryEn: 'Industrial Metals', exchange: 'LME', currency: 'USD', aliases: ['lme copper', '伦铜'] },
+  { secid: '109.LCPT', code: 'LCPT', secuCode: 'LME.CA', name: 'LME伦铜3月', nameEn: 'LME Copper 3M', category: 'metals', categoryZh: '工业金属与新能源', categoryEn: 'Industrial Metals', exchange: 'LME', currency: 'USD', aliases: ['lme copper', '伦铜', 'lcad', 'lcpt'] },
   { secid: '109.LZNT', code: 'LZNT', secuCode: 'LME.ZN', name: 'LME伦锌3月', nameEn: 'LME Zinc 3M', category: 'metals', categoryZh: '工业金属与新能源', categoryEn: 'Industrial Metals', exchange: 'LME', currency: 'USD', aliases: ['lme zinc', '伦锌'] },
   { secid: '109.LTNT', code: 'LTNT', secuCode: 'LME.SN', name: 'LME伦锡3月', nameEn: 'LME Tin 3M', category: 'metals', categoryZh: '工业金属与新能源', categoryEn: 'Industrial Metals', exchange: 'LME', currency: 'USD', aliases: ['lme tin', '伦锡'] },
   { secid: '113.cum', code: 'cum', secuCode: 'SHFE.CU', name: '沪铜主连', nameEn: 'SHFE Copper', category: 'metals', categoryZh: '工业金属与新能源', categoryEn: 'Industrial Metals', exchange: 'SHFE', currency: 'CNY', aliases: ['shfe copper', '沪铜'] },
@@ -277,11 +280,11 @@ function searchCuratedGlobalCatalog(query) {
         market: item.exchange,
         secuCode: item.secuCode,
         f10Code: '',
-        usF10Code: '',
+        usF10Code: item.usF10Code || '',
         name: item.name,
         nameEn: item.nameEn || item.name,
         boardType: `${item.exchange} · ${item.marketKind === 'FUT' ? '期货' : item.marketKind}`,
-        classify: item.marketKind,
+        classify: item.classify || item.marketKind,
       });
     }
   }
@@ -293,7 +296,740 @@ function round2(v) {
   return Number.isFinite(n) ? Number(n.toFixed(2)) : null;
 }
 
+// ============================================================================
+// Row-level Quote Provenance & Cross-Market Timing Warning (Phase 2 Lane A-1)
+// ============================================================================
+
+const QUOTE_TIME_KIND_LABELS = {
+  direct_quote: '直接报价',
+  intraday_last: '分时末点',
+  prev_close: '上次收盘',
+  time_unknown: '时点未知',
+};
+
+const PRICE_SOURCE_LABELS = {
+  eastmoney_direct: '东财直接报价',
+  tencent_intraday: '腾讯分时末点回退',
+  sina_intraday: '新浪美股分时末点回退',
+  eastmoney_intraday: '东财分时末点回退',
+  crypto_intraday: '加密分时末点回退',
+  cnbc_us_supplement: 'CNBC 美股公开补充',
+  sina_us_supplement: '新浪美股公开补充',
+  xueqiu_supplement: '雪球补充行情',
+  xueqiu_cookie: '雪球行情源（复用 Cookie）',
+  finnhub: 'Finnhub 自定义行情源',
+  polygon_snapshot: 'Polygon Snapshot 行情源',
+  polygon_prev: 'Polygon 上日聚合收盘源',
+  alpha_vantage: 'Alpha Vantage 行情源',
+  custom_global: '自定义全球行情源',
+  custom_ws: '自定义 WebSocket 行情源',
+  custom_provider: '自定义行情源',
+  crypto_ticker: '加密现货行情通道',
+  kline_close_fallback: 'K 线末根收盘回退',
+  replay_muted: '历史回放态（已静默实时源）',
+  unavailable: '暂无可用行情',
+};
+
+const MARKET_TIMEZONE_BY_KIND = {
+  CN: 'Asia/Shanghai',
+  HK: 'Asia/Hong_Kong',
+  US: 'America/New_York',
+  TW: 'Asia/Taipei',
+  KR: 'Asia/Seoul',
+  JP: 'Asia/Tokyo',
+  FR: 'Europe/Paris',
+  UK: 'Europe/London',
+  DE: 'Europe/Berlin',
+  CRYPTO: 'UTC',
+};
+
+const FUTURES_TIMEZONE_BY_EXCHANGE = {
+  SHFE: 'Asia/Shanghai',
+  DCE: 'Asia/Shanghai',
+  CZCE: 'Asia/Shanghai',
+  SGE: 'Asia/Shanghai',
+  INE: 'Asia/Shanghai',
+  CFFEX: 'Asia/Shanghai',
+  GFEX: 'Asia/Shanghai',
+  SGX: 'Asia/Singapore',
+  LME: 'Europe/London',
+  'ICE-EU': 'Europe/London',
+  COMEX: 'America/New_York',
+  NYMEX: 'America/New_York',
+  CBOT: 'America/New_York',
+  CME: 'America/New_York',
+  ICE: 'America/New_York',
+  CBOE: 'America/New_York',
+  UST: 'America/New_York',
+};
+
+const provTzFmtCache = new Map();
+function getProvTzFormatter(timeZone) {
+  const tz = String(timeZone || 'UTC');
+  let fmt = provTzFmtCache.get(tz);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    provTzFmtCache.set(tz, fmt);
+  }
+  return fmt;
+}
+
+function isValidIsoDateStr(str) {
+  if (typeof str !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(str)) return false;
+  const [y, m, d] = str.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+function getQuoteTimezoneForMarket(marketKind, exchangeOrSecid = '') {
+  const mk = String(marketKind || '').trim().toUpperCase();
+  if (MARKET_TIMEZONE_BY_KIND[mk]) return MARKET_TIMEZONE_BY_KIND[mk];
+  if (mk === 'FUT') {
+    const ex = String(exchangeOrSecid || '').trim().toUpperCase();
+    if (FUTURES_TIMEZONE_BY_EXCHANGE[ex]) return FUTURES_TIMEZONE_BY_EXCHANGE[ex];
+    const mktNum = String(exchangeOrSecid || '').split('.')[0];
+    if (FUTURES_EXCHANGE_BY_MKT[mktNum]) {
+      const mappedEx = FUTURES_EXCHANGE_BY_MKT[mktNum].exchange;
+      if (FUTURES_TIMEZONE_BY_EXCHANGE[mappedEx]) return FUTURES_TIMEZONE_BY_EXCHANGE[mappedEx];
+    }
+    return 'America/New_York';
+  }
+  return 'UTC';
+}
+
+function formatOffsetStr(offsetMin, timeZone) {
+  if (timeZone === 'UTC' && offsetMin === 0) return 'Z';
+  const pad = (x) => String(x).padStart(2, '0');
+  const sign = offsetMin >= 0 ? '+' : '-';
+  const absMin = Math.abs(offsetMin);
+  return `${sign}${pad(Math.floor(absMin / 60))}:${pad(absMin % 60)}`;
+}
+
+function getTzLocalParts(epochMs, timeZone) {
+  const parts = getProvTzFormatter(timeZone).formatToParts(new Date(epochMs));
+  const byType = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') byType[p.type] = p.value;
+  }
+  const hour = Number(byType.hour === '24' ? 0 : byType.hour);
+  const minute = Number(byType.minute);
+  const second = Number(byType.second);
+  const localAsUtcMs = Date.UTC(
+    Number(byType.year),
+    Number(byType.month) - 1,
+    Number(byType.day),
+    hour,
+    minute,
+    second
+  );
+  return { year: byType.year, month: byType.month, day: byType.day, hour, minute, second, localAsUtcMs };
+}
+
+function formatEpochInTimeZone(epochInput, timeZone = 'Asia/Shanghai') {
+  if (epochInput === null || epochInput === undefined || epochInput === '' || epochInput === '-' || typeof epochInput === 'boolean') {
+    return null;
+  }
+  const n = Number(epochInput);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  let ms = n;
+  if (n >= 1e17) ms = Math.trunc(n / 1e6);
+  else if (n >= 1e14) ms = Math.trunc(n / 1e3);
+  else if (n < 1e12) ms = Math.trunc(n * 1000);
+  // Reject pre-2000 placeholder timestamps (0, small integers, etc.)
+  if (ms < 946684800000) return null;
+  const tz = String(timeZone || 'UTC');
+  try {
+    const p = getTzLocalParts(ms, tz);
+    const offsetMin = Math.round((p.localAsUtcMs - Math.floor(ms / 1000) * 1000) / 60000);
+    const pad = (x) => String(x).padStart(2, '0');
+    return `${p.year}-${p.month}-${p.day}T${pad(p.hour)}:${pad(p.minute)}:${pad(p.second)}${formatOffsetStr(offsetMin, tz)}`;
+  } catch {
+    return null;
+  }
+}
+
+function parseIsoWithOffset(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim().replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(s)) return null;
+  const ms = Date.parse(s);
+  if (!Number.isFinite(ms) || ms < 946684800000) return null;
+  const m = s.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/);
+  return m ? `${m[1]}${m[2]}` : s;
+}
+
+function combineDateAndTimeInTimeZone(dateStr, timeStr, timeZone = 'Asia/Shanghai') {
+  if (!isValidIsoDateStr(dateStr)) return null;
+  const tm = String(timeStr || '').trim().match(/^(\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (!tm) return null;
+  const hh = Number(tm[1]);
+  const mm = Number(tm[2]);
+  const ss = Number(tm[3] || 0);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) return null;
+  const [y, mo, da] = dateStr.split('-').map(Number);
+  const tz = String(timeZone || 'UTC');
+  try {
+    const guessUtc = Date.UTC(y, mo - 1, da, hh, mm, ss);
+    const p1 = getTzLocalParts(guessUtc, tz);
+    const off1 = Math.round((p1.localAsUtcMs - guessUtc) / 60000);
+    const refinedUtc = guessUtc - off1 * 60000;
+    const p2 = getTzLocalParts(refinedUtc, tz);
+    const off2 = Math.round((p2.localAsUtcMs - refinedUtc) / 60000);
+    const pad = (x) => String(x).padStart(2, '0');
+    return `${dateStr}T${pad(hh)}:${pad(mm)}:${pad(ss)}${formatOffsetStr(off2, tz)}`;
+  } catch {
+    return null;
+  }
+}
+
+function parseEastmoneyDateField(raw) {
+  if (raw === null || raw === undefined || raw === '' || raw === '-' || raw === 0 || raw === '0') return null;
+  const s = String(raw).trim();
+  if (/^\d{8}$/.test(s)) {
+    const iso = `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+    return isValidIsoDateStr(iso) ? iso : null;
+  }
+  const m = s.match(/^(\d{4})[-/](\d{2})[-/](\d{2})$/);
+  if (m) {
+    const iso = `${m[1]}-${m[2]}-${m[3]}`;
+    return isValidIsoDateStr(iso) ? iso : null;
+  }
+  return null;
+}
+
+const EASTMONEY_F292_MAP = {
+  1: { closed: false, timeKind: 'direct_quote', note: '集合竞价/盘前' },
+  2: { closed: false, timeKind: 'direct_quote', note: null },
+  3: { closed: false, timeKind: 'direct_quote', note: '午间休市' },
+  4: { closed: true, timeKind: 'prev_close', note: '已收盘' },
+  5: { closed: true, timeKind: 'prev_close', note: '休市' },
+  6: { closed: true, timeKind: 'prev_close', note: '停牌' },
+  7: { closed: true, timeKind: 'prev_close', note: '退市' },
+  8: { closed: true, timeKind: 'prev_close', note: '临时停牌' },
+  10: { closed: false, timeKind: 'direct_quote', note: '盘前交易' },
+  11: { closed: false, timeKind: 'direct_quote', note: '盘后交易' },
+  13: { closed: true, timeKind: 'prev_close', note: '已收盘（盘后定盘）' },
+  14: { closed: true, timeKind: 'prev_close', note: '休市' },
+};
+
+function classifySessionClosedState(marketKind, quoteDate, now = new Date()) {
+  const mk = String(marketKind || '').trim().toUpperCase();
+  if (mk === 'CRYPTO') {
+    return { isMarketClosed: false, timeKind: 'direct_quote', note: null };
+  }
+  if (!['CN', 'HK', 'US'].includes(mk)) {
+    return { isMarketClosed: null, timeKind: 'direct_quote', note: null };
+  }
+  try {
+    const session = evaluateMarketSession({ market: mk, now });
+    if (session.status === 'unknown_calendar') {
+      return { isMarketClosed: null, timeKind: 'direct_quote', note: '交易日历待核' };
+    }
+    if (session.status === 'open') {
+      if (quoteDate && session.localDate && quoteDate < session.localDate) {
+        return { isMarketClosed: true, timeKind: 'prev_close', note: '非当日最新成交（停牌或上一收盘）' };
+      }
+      return { isMarketClosed: false, timeKind: 'direct_quote', note: null };
+    }
+    if (session.phase === 'lunch') {
+      if (quoteDate && session.localDate && quoteDate < session.localDate) {
+        return { isMarketClosed: true, timeKind: 'prev_close', note: '上一收盘' };
+      }
+      return { isMarketClosed: false, timeKind: 'direct_quote', note: '午间休市' };
+    }
+    const note = session.phase === 'preopen' ? '盘前未开盘（上一收盘）' : '已收盘';
+    return { isMarketClosed: true, timeKind: 'prev_close', note };
+  } catch {
+    return { isMarketClosed: null, timeKind: 'direct_quote', note: null };
+  }
+}
+
+function makeProvenance({
+  timeKind = 'time_unknown',
+  quoteTime = null,
+  quoteDate = null,
+  quoteTimezone = null,
+  priceSource = 'unavailable',
+  priceSourceLabel = null,
+  fallbackChain = [],
+  isMarketClosed = null,
+  note = null,
+} = {}) {
+  const safeKind = Object.prototype.hasOwnProperty.call(QUOTE_TIME_KIND_LABELS, timeKind)
+    ? timeKind
+    : 'time_unknown';
+  return {
+    timeKind: safeKind,
+    timeKindLabel: QUOTE_TIME_KIND_LABELS[safeKind],
+    quoteTime: safeKind === 'time_unknown' ? null : quoteTime || null,
+    quoteDate: quoteDate && isValidIsoDateStr(quoteDate) ? quoteDate : null,
+    quoteTimezone: quoteTimezone || null,
+    priceSource: priceSource || 'unavailable',
+    priceSourceLabel: priceSourceLabel || PRICE_SOURCE_LABELS[priceSource] || priceSource || '未知来源',
+    fallbackChain: Array.isArray(fallbackChain) ? fallbackChain.filter(Boolean) : [],
+    isMarketClosed: typeof isMarketClosed === 'boolean' ? isMarketClosed : null,
+    note: note || null,
+  };
+}
+
+function buildWatchlistRowProvenance({
+  item = {},
+  price = null,
+  emRow = null,
+  customQuote = null,
+  intraday = null,
+  usFree = null,
+  xueqiu = null,
+  cryptoLive = null,
+  klineFallbackDate = null,
+  selectedSource = null, // 'eastmoney_direct' | 'intraday_last' | 'us_free' | 'xueqiu' | 'custom' | 'crypto' | 'kline_close_fallback' | 'none'
+  fallbackChain = [],
+  now = new Date(),
+} = {}) {
+  const marketKind = String(item.marketKind || '').trim().toUpperCase() || 'CN';
+  const tz = getQuoteTimezoneForMarket(marketKind, item.exchange || item.secid || '');
+
+  // 1. Crypto
+  if (selectedSource === 'crypto') {
+    const rawTs = cryptoLive?.quoteTime ?? cryptoLive?.timestamp ?? cryptoLive?.ts ?? null;
+    const quoteTime =
+      typeof rawTs === 'string' ? parseIsoWithOffset(rawTs) : formatEpochInTimeZone(rawTs, 'UTC');
+    const quoteDate = quoteTime ? quoteTime.slice(0, 10) : parseEastmoneyDateField(cryptoLive?.barDate || cryptoLive?.quoteDate);
+    if (quoteTime) {
+      return makeProvenance({
+        timeKind: 'direct_quote',
+        quoteTime,
+        quoteDate,
+        quoteTimezone: 'UTC',
+        priceSource: cryptoLive?.priceSource || 'crypto_ticker',
+        fallbackChain,
+        isMarketClosed: false,
+        note: null,
+      });
+    }
+    return makeProvenance({
+      timeKind: 'time_unknown',
+      quoteTime: null,
+      quoteDate,
+      quoteTimezone: 'UTC',
+      priceSource: cryptoLive?.priceSource || 'crypto_ticker',
+      fallbackChain,
+      isMarketClosed: false,
+      note: '加密行情通道未返回可核验时间戳',
+    });
+  }
+
+  // 2. Custom primary source (Finnhub / Polygon / Alpha Vantage / Xueqiu cookie / custom HTTP / WS)
+  if (selectedSource === 'custom' && customQuote) {
+    const providerKey = String(customQuote.provider || (customQuote.sourceTier === 'custom_ws' ? 'custom_ws' : 'custom_provider'));
+    const customTz = customQuote.quoteTimezone || tz;
+    const rawTs = customQuote.quoteTime ?? customQuote.timestamp ?? null;
+    const quoteTime =
+      typeof rawTs === 'string' ? parseIsoWithOffset(rawTs) : formatEpochInTimeZone(rawTs, customTz);
+    const quoteDate =
+      parseEastmoneyDateField(customQuote.quoteDate ?? customQuote.barDate) ||
+      (quoteTime ? quoteTime.slice(0, 10) : null);
+
+    if (!quoteTime) {
+      return makeProvenance({
+        timeKind: 'time_unknown',
+        quoteTime: null,
+        quoteDate,
+        quoteTimezone: customTz,
+        priceSource: providerKey,
+        fallbackChain,
+        isMarketClosed: customQuote.isPrevClose ? true : null,
+        note: customQuote.quoteNote || '自定义主源未返回可核验时间戳',
+      });
+    }
+
+    if (customQuote.isPrevClose) {
+      return makeProvenance({
+        timeKind: 'prev_close',
+        quoteTime,
+        quoteDate,
+        quoteTimezone: customTz,
+        priceSource: providerKey,
+        fallbackChain,
+        isMarketClosed: true,
+        note: customQuote.quoteNote || '上一交易日收盘聚合口径',
+      });
+    }
+
+    const calState = classifySessionClosedState(marketKind, quoteDate, now);
+    return makeProvenance({
+      timeKind: calState.timeKind,
+      quoteTime,
+      quoteDate,
+      quoteTimezone: customTz,
+      priceSource: providerKey,
+      fallbackChain,
+      isMarketClosed: calState.isMarketClosed,
+      note: customQuote.quoteNote || calState.note,
+    });
+  }
+
+  // 3. EastMoney direct quote
+  if (selectedSource === 'eastmoney_direct' && emRow) {
+    const f124Valid = formatEpochInTimeZone(emRow.f124, tz);
+    const f297Date = parseEastmoneyDateField(emRow.f297);
+    const quoteDate = f297Date || (f124Valid ? f124Valid.slice(0, 10) : null);
+    const f292Num = emRow.f292 !== undefined && emRow.f292 !== null && emRow.f292 !== '' && emRow.f292 !== '-' ? Number(emRow.f292) : null;
+    const f292Info = Number.isInteger(f292Num) && EASTMONEY_F292_MAP[f292Num] ? EASTMONEY_F292_MAP[f292Num] : null;
+
+    if (!f124Valid) {
+      return makeProvenance({
+        timeKind: 'time_unknown',
+        quoteTime: null,
+        quoteDate,
+        quoteTimezone: tz,
+        priceSource: 'eastmoney_direct',
+        fallbackChain,
+        isMarketClosed: f292Info ? f292Info.closed : null,
+        note: '上游未返回可核验逐股时间戳 (f124 缺失)',
+      });
+    }
+
+    if (f292Info) {
+      // Even if f292 says open, check whether quoteDate is stale vs trading day calendar
+      if (!f292Info.closed && ['CN', 'HK', 'US'].includes(marketKind)) {
+        const calState = classifySessionClosedState(marketKind, quoteDate, now);
+        if (calState.isMarketClosed && calState.timeKind === 'prev_close' && quoteDate) {
+          // If exchange explicitly reports active session (f292=2/1/10/11) and quoteDate matches localDate, trust direct_quote
+          const session = evaluateMarketSession({ market: marketKind, now });
+          if (session.localDate && quoteDate < session.localDate) {
+            return makeProvenance({
+              timeKind: 'prev_close',
+              quoteTime: f124Valid,
+              quoteDate,
+              quoteTimezone: tz,
+              priceSource: 'eastmoney_direct',
+              fallbackChain,
+              isMarketClosed: true,
+              note: '报价交易日早于当前交易日（上一收盘）',
+            });
+          }
+        }
+      }
+      return makeProvenance({
+        timeKind: f292Info.timeKind,
+        quoteTime: f124Valid,
+        quoteDate,
+        quoteTimezone: tz,
+        priceSource: 'eastmoney_direct',
+        fallbackChain,
+        isMarketClosed: f292Info.closed,
+        note: f292Info.note,
+      });
+    }
+
+    const calState = classifySessionClosedState(marketKind, quoteDate, now);
+    return makeProvenance({
+      timeKind: calState.timeKind,
+      quoteTime: f124Valid,
+      quoteDate,
+      quoteTimezone: tz,
+      priceSource: 'eastmoney_direct',
+      fallbackChain,
+      isMarketClosed: calState.isMarketClosed,
+      note: calState.note,
+    });
+  }
+
+  // 4. Intraday last point fallback
+  if (selectedSource === 'intraday_last' && intraday) {
+    const intraSource = intraday.source || (marketKind === 'US' ? 'sina_intraday' : marketKind === 'CRYPTO' ? 'crypto_intraday' : 'tencent_intraday');
+    const verifiedDate =
+      intraday.tradeDateVerified !== false && isValidIsoDateStr(intraday.tradeDate) ? intraday.tradeDate : null;
+    const lastTime = typeof intraday.lastTime === 'string' ? intraday.lastTime.trim() : '';
+    const quoteTime = verifiedDate && lastTime ? combineDateAndTimeInTimeZone(verifiedDate, lastTime, tz) : null;
+    const calState = classifySessionClosedState(marketKind, verifiedDate, now);
+    if (quoteTime) {
+      return makeProvenance({
+        timeKind: 'intraday_last',
+        quoteTime,
+        quoteDate: verifiedDate,
+        quoteTimezone: tz,
+        priceSource: intraSource,
+        fallbackChain,
+        isMarketClosed: calState.isMarketClosed,
+        note: '直接报价缺失，已回退至分时曲线末点',
+      });
+    }
+    return makeProvenance({
+      timeKind: 'time_unknown',
+      quoteTime: null,
+      quoteDate: verifiedDate,
+      quoteTimezone: tz,
+      priceSource: intraSource,
+      fallbackChain,
+      isMarketClosed: calState.isMarketClosed,
+      note: '分时回退缺少可核验交易日期或末点时刻',
+    });
+  }
+
+  // 5. US Free Supplement (CNBC / Sina)
+  if (selectedSource === 'us_free' && usFree) {
+    const srcKey = usFree.source === 'sina' ? 'sina_us_supplement' : 'cnbc_us_supplement';
+    const quoteTime = parseIsoWithOffset(usFree.quoteTime);
+    const quoteDate = parseEastmoneyDateField(usFree.quoteDate) || (quoteTime ? quoteTime.slice(0, 10) : null);
+    if (!quoteTime) {
+      return makeProvenance({
+        timeKind: 'time_unknown',
+        quoteTime: null,
+        quoteDate,
+        quoteTimezone: usFree.quoteTimezone || 'America/New_York',
+        priceSource: srcKey,
+        fallbackChain,
+        isMarketClosed: null,
+        note: '美股公开补充源未返回可核验时间戳',
+      });
+    }
+    const rawSt = String(usFree.rawMarketStatus || '').toUpperCase();
+    if (rawSt === 'CLOSED') {
+      return makeProvenance({
+        timeKind: 'prev_close',
+        quoteTime,
+        quoteDate,
+        quoteTimezone: usFree.quoteTimezone || 'America/New_York',
+        priceSource: srcKey,
+        fallbackChain,
+        isMarketClosed: true,
+        note: '美股休市（CNBC）',
+      });
+    }
+    if (rawSt === 'PRE_MKT' || rawSt === 'POST_MKT' || rawSt === 'AFTER_HOURS' || rawSt === 'REG_MKT') {
+      const noteMap = { PRE_MKT: '美股盘前交易（CNBC）', POST_MKT: '美股盘后交易（CNBC）', AFTER_HOURS: '美股盘后交易（CNBC）', REG_MKT: null };
+      return makeProvenance({
+        timeKind: 'direct_quote',
+        quoteTime,
+        quoteDate,
+        quoteTimezone: usFree.quoteTimezone || 'America/New_York',
+        priceSource: srcKey,
+        fallbackChain,
+        isMarketClosed: false,
+        note: noteMap[rawSt] ?? null,
+      });
+    }
+    const calState = classifySessionClosedState('US', quoteDate, now);
+    return makeProvenance({
+      timeKind: calState.timeKind,
+      quoteTime,
+      quoteDate,
+      quoteTimezone: usFree.quoteTimezone || 'America/New_York',
+      priceSource: srcKey,
+      fallbackChain,
+      isMarketClosed: calState.isMarketClosed,
+      note: calState.note,
+    });
+  }
+
+  // 6. Xueqiu Supplement
+  if (selectedSource === 'xueqiu' && xueqiu) {
+    const xqTz = xueqiu.quoteTimezone || tz;
+    const quoteTime =
+      parseIsoWithOffset(xueqiu.quoteTime) ||
+      (xueqiu.rawTimestamp != null ? formatEpochInTimeZone(xueqiu.rawTimestamp, xqTz) : null);
+    const quoteDate = parseEastmoneyDateField(xueqiu.quoteDate) || (quoteTime ? quoteTime.slice(0, 10) : null);
+    if (!quoteTime) {
+      return makeProvenance({
+        timeKind: 'time_unknown',
+        quoteTime: null,
+        quoteDate,
+        quoteTimezone: xqTz,
+        priceSource: 'xueqiu_supplement',
+        fallbackChain,
+        isMarketClosed: null,
+        note: '雪球补充源未返回可核验时间戳',
+      });
+    }
+    const statusId = Number(xueqiu.marketStatusId);
+    const isClosedByXq = xueqiu.extendedSession === 'closed' || statusId === 8 || /休市|已收盘/i.test(String(xueqiu.marketStatus || ''));
+    const isActiveByXq =
+      ['regular', 'pre', 'post', 'overnight'].includes(xueqiu.extendedSession) ||
+      [2, 5, 7, 9].includes(statusId);
+    if (isClosedByXq) {
+      return makeProvenance({
+        timeKind: 'prev_close',
+        quoteTime,
+        quoteDate,
+        quoteTimezone: xqTz,
+        priceSource: 'xueqiu_supplement',
+        fallbackChain,
+        isMarketClosed: true,
+        note: xueqiu.marketStatus || '休市',
+      });
+    }
+    if (isActiveByXq) {
+      return makeProvenance({
+        timeKind: 'direct_quote',
+        quoteTime,
+        quoteDate,
+        quoteTimezone: xqTz,
+        priceSource: 'xueqiu_supplement',
+        fallbackChain,
+        isMarketClosed: false,
+        note: xueqiu.extendedLabel && xueqiu.extendedSession !== 'regular' ? `雪球${xueqiu.extendedLabel}` : null,
+      });
+    }
+    const calState = classifySessionClosedState(marketKind, quoteDate, now);
+    return makeProvenance({
+      timeKind: calState.timeKind,
+      quoteTime,
+      quoteDate,
+      quoteTimezone: xqTz,
+      priceSource: 'xueqiu_supplement',
+      fallbackChain,
+      isMarketClosed: calState.isMarketClosed,
+      note: calState.note,
+    });
+  }
+
+  // 7. Kline close fallback (used by detail chart when direct quote is absent)
+  if (selectedSource === 'kline_close_fallback') {
+    const kDate = parseEastmoneyDateField(klineFallbackDate);
+    return makeProvenance({
+      timeKind: 'time_unknown',
+      quoteTime: null,
+      quoteDate: kDate,
+      quoteTimezone: tz,
+      priceSource: 'kline_close_fallback',
+      fallbackChain,
+      isMarketClosed: true,
+      note: kDate ? `直接报价缺失，已回退至 ${kDate} K线收盘价` : '直接报价缺失，已回退至最近K线收盘价',
+    });
+  }
+
+  // 8. Unavailable / price missing
+  return makeProvenance({
+    timeKind: 'time_unknown',
+    quoteTime: null,
+    quoteDate: null,
+    quoteTimezone: tz,
+    priceSource: price != null ? 'unknown' : 'unavailable',
+    fallbackChain,
+    isMarketClosed: null,
+    note: price != null ? '上游未返回可核验行情时间戳' : '暂无可用行情',
+  });
+}
+
+function buildCrossPairTimingWarning(usLegs = [], cnLegs = []) {
+  const validUs = (Array.isArray(usLegs) ? usLegs : []).filter(Boolean);
+  const validCn = (Array.isArray(cnLegs) ? cnLegs : []).filter(Boolean);
+  const allLegs = [...validUs, ...validCn];
+
+  const extractDates = (legs) =>
+    Array.from(
+      new Set(
+        legs
+          .map((x) => x?.quoteProvenance?.quoteDate || (isValidIsoDateStr(x?.barDate) ? x.barDate : null))
+          .filter((d) => isValidIsoDateStr(d))
+      )
+    ).sort();
+
+  const usDates = extractDates(validUs);
+  const cnDates = extractDates(validCn);
+
+  const hasUnknownLeg = allLegs.some((x) => {
+    if (x.price == null && x.pct == null) return true;
+    const prov = x.quoteProvenance;
+    if (!prov) return true;
+    return prov.timeKind === 'time_unknown';
+  });
+  const hasFallbackLeg = allLegs.some((x) => {
+    const prov = x.quoteProvenance;
+    if (!prov) return false;
+    return prov.timeKind === 'intraday_last' || (Array.isArray(prov.fallbackChain) && prov.fallbackChain.length > 0);
+  });
+
+  if (validUs.length === 0 || validCn.length === 0) {
+    return {
+      level: 'none',
+      reason: null,
+      usDates,
+      cnDates,
+      hasUnknownLeg: false,
+      hasFallbackLeg: false,
+    };
+  }
+
+  const sameSideMixedDates = usDates.length > 1 || cnDates.length > 1;
+  const crossDateDiff =
+    usDates.length > 0 &&
+    cnDates.length > 0 &&
+    (usDates.length !== cnDates.length || usDates.some((d, i) => d !== cnDates[i]));
+
+  const usClosedFlags = new Set(validUs.map((x) => x?.quoteProvenance?.isMarketClosed).filter((v) => typeof v === 'boolean'));
+  const cnClosedFlags = new Set(validCn.map((x) => x?.quoteProvenance?.isMarketClosed).filter((v) => typeof v === 'boolean'));
+  const sessionMismatch =
+    usClosedFlags.size === 1 &&
+    cnClosedFlags.size === 1 &&
+    [...usClosedFlags][0] !== [...cnClosedFlags][0];
+
+  const warnReasons = [];
+  if (hasUnknownLeg) warnReasons.push('含时点未知腿');
+  if (hasFallbackLeg) warnReasons.push('含分时回退/备源补价腿');
+  if (sameSideMixedDates) warnReasons.push('同侧成分存在跨日口径不一致');
+
+  if (warnReasons.length > 0) {
+    if (crossDateDiff) {
+      warnReasons.push(`跨日口径差异（美股 ${usDates.join('/')} vs A股 ${cnDates.join('/')}）`);
+    }
+    return {
+      level: 'warn',
+      reason: warnReasons.join('；'),
+      usDates,
+      cnDates,
+      hasUnknownLeg,
+      hasFallbackLeg,
+    };
+  }
+
+  if (crossDateDiff) {
+    return {
+      level: 'info',
+      reason: `中美两腿交易日不同（美股 ${usDates.join('/')} vs A股 ${cnDates.join('/')}）`,
+      usDates,
+      cnDates,
+      hasUnknownLeg,
+      hasFallbackLeg,
+    };
+  }
+
+  if (sessionMismatch) {
+    return {
+      level: 'info',
+      reason: '中美两腿盘态不同步（一侧已收盘、一侧交易中）',
+      usDates,
+      cnDates,
+      hasUnknownLeg,
+      hasFallbackLeg,
+    };
+  }
+
+  return {
+    level: 'none',
+    reason: null,
+    usDates,
+    cnDates,
+    hasUnknownLeg,
+    hasFallbackLeg,
+  };
+}
+
 async function fetchJson(url, timeoutMs = 8000) {
+  if (isEastmoneyUrl(url)) {
+    return fetchEastmoneyJson(url, { headers: HEADERS, timeoutMs });
+  }
   const res = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
@@ -302,17 +1038,73 @@ async function fetchJson(url, timeoutMs = 8000) {
 /**
  * 拉取全球期货大宗 + 亚欧美核心个股实时矩阵看板
  */
-async function fetchGlobalMarketsOverview() {
-  const futureSecids = CURATED_GLOBAL_FUTURES.map((x) => x.secid);
-  const fields = 'f2,f3,f4,f5,f6,f7,f12,f13,f14,f15,f16,f17,f18';
+async function fetchGlobalMarketsOverview(options = {}) {
+  const fetchedAt = new Date().toISOString();
+  const ext = getCryptoExt();
+  const replayCutoff =
+    options?.replayAsOfDate || options?.asOfDate
+      ? String(options.replayAsOfDate || options.asOfDate).trim().replace(/\//g, '-').slice(0, 10)
+      : null;
+  const replayBlocked = Boolean(
+    replayCutoff || options?.replayOnly === true || options?.isReplaying === true || options?.replayActive === true
+  );
+  if (replayBlocked) {
+    const muteItem = (item) => ({
+      ...item,
+      price: null,
+      pct: null,
+      chg: null,
+      high: null,
+      low: null,
+      open: null,
+      preClose: null,
+      volume: null,
+      amplitudePct: null,
+      barDate: null,
+      quoteNote: replayCutoff ? `历史回放态（截至 ${replayCutoff}）已静默实时行情` : '历史回放态已静默实时行情',
+      sourceTier: 'replay_muted',
+      extendedQuote: null,
+      xueqiuFollowers: null,
+      quoteProvenance: makeProvenance({
+        timeKind: 'time_unknown',
+        quoteTime: null,
+        quoteDate: null,
+        quoteTimezone: getQuoteTimezoneForMarket(item.marketKind, item.exchange || item.secid),
+        priceSource: 'replay_muted',
+        note: replayCutoff ? `回放截点 ${replayCutoff}，严禁返回未来实时行情` : '回放态严禁返回实时行情',
+      }),
+    });
+    return {
+      ok: true,
+      fetchedAt,
+      replayMode: true,
+      replayBlocked: true,
+      asOfDate: replayCutoff,
+      futures: CURATED_GLOBAL_FUTURES.map((f) => muteItem({ ...f, marketKind: 'FUT' })),
+      globalStocks: CURATED_GLOBAL_STOCKS.map(muteItem),
+      cryptos: ext ? ext.curatedAssets.map(muteItem) : [],
+      exchanges: [
+        { code: 'TW', nameZh: '台湾证交所 (TWSE)', nameEn: 'Taiwan (TWSE)', currency: 'TWD' },
+        { code: 'KR', nameZh: '韩国交易所 (KRX)', nameEn: 'Korea (KRX)', currency: 'KRW' },
+        { code: 'FR', nameZh: '法国泛欧巴黎 (XPAR)', nameEn: 'France (Euronext Paris)', currency: 'EUR' },
+        { code: 'UK', nameZh: '英国伦敦交易所 (LSE)', nameEn: 'UK (LSE)', currency: 'GBp' },
+        { code: 'JP', nameZh: '日本东京证交所 (JPX)', nameEn: 'Japan (JPX)', currency: 'JPY' },
+        { code: 'DE', nameZh: '德国法兰克福 (XETR)', nameEn: 'Germany (XETRA)', currency: 'EUR' },
+        { code: 'FUT', nameZh: '全球期货 (COMEX/NYMEX/CME/LME/ICE/SGX/国内五所)', nameEn: 'World Futures (COMEX/NYMEX/CME/LME/ICE/SGX/CN)', currency: 'MULTI' },
+        ...(ext ? [ext.MARKET_DIRECTORY_ENTRY] : []),
+      ],
+    };
+  }
+
+  const fields = 'f2,f3,f4,f5,f6,f7,f12,f13,f14,f15,f16,f17,f18,f124,f148,f292,f297';
 
   const fetchEmQuoteMap = async (items) => {
     const m = new Map();
     const secids = (items || []).map((x) => x.secid).filter(Boolean);
     if (!secids.length) return m;
-    const res = await fetchJson(
+    const res = await fetchEastmoneyJson(
       `https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&fields=${fields}&secids=${encodeURIComponent(secids.join(','))}`,
-      8500
+      { headers: HEADERS, timeoutMs: 8500 }
     ).catch(() => null);
     for (const q of res?.data?.diff || []) {
       const price = q && q.f2 !== '-' ? round2(q.f2) : null;
@@ -328,43 +1120,117 @@ async function fetchGlobalMarketsOverview() {
         open: q && q.f17 !== '-' ? round2(q.f17) : null,
         volume: q && q.f5 !== '-' ? Number(q.f5) : null,
         amplitudePct: q && q.f7 !== '-' ? round2(q.f7) : null,
+        f124: q.f124,
+        f148: q.f148,
+        f292: q.f292,
+        f297: q.f297,
+        _isEastmoney: true,
       });
     }
     return m;
   };
 
-  const ext = getCryptoExt();
-  const [futMap, stkMap, cryptoMap] = await Promise.all([
+  const { fetchXueqiuSupplementQuotes } = require('./xueqiu-service.cjs');
+  const { fetchUsExtendedQuotesBatch, pickBestExtendedQuote } = require('./us-extended-quote.cjs');
+  const [futMap, stkMap, cryptoMap, xqSuppMap, usFreeMap] = await Promise.all([
     fetchEmQuoteMap(CURATED_GLOBAL_FUTURES),
     routeGlobalEquityQuotes(CURATED_GLOBAL_STOCKS, fetchEmQuoteMap).catch(() => new Map()),
     ext ? fetchCryptoTickers().catch(() => new Map()) : Promise.resolve(new Map()),
+    fetchXueqiuSupplementQuotes(
+      CURATED_GLOBAL_STOCKS.map((x) => x.secid),
+      { timeoutMs: 3600 }
+    ).catch(() => new Map()),
+    fetchUsExtendedQuotesBatch(CURATED_GLOBAL_STOCKS, { timeoutMs: 4200 }).catch(() => new Map()),
   ]);
 
   const bySecid = new Map([...futMap.entries(), ...stkMap.entries()]);
+  const refNow = options?.now ? new Date(options.now) : new Date();
 
   const mapLive = (item) => {
     const q = bySecid.get(item.secid) || {};
+    const xq = xqSuppMap.get(item.secid) || null;
+    const usFree = usFreeMap.get(item.secid) || null;
+    const isCustom = q.sourceTier === 'custom';
+    const hasPrimary = q.price != null;
+    const usedUsFree = !hasPrimary && usFree?.price != null;
+    const usedXq = !hasPrimary && !usedUsFree && xq?.price != null;
+    const price = hasPrimary ? q.price : usedUsFree ? usFree.price : usedXq ? xq.price : null;
+    const preClose = q.preClose ?? usFree?.preClose ?? xq?.preClose ?? null;
+    const pct = q.pct ?? usFree?.pct ?? xq?.pct ?? null;
+    const chg = q.chg ?? usFree?.chg ?? xq?.chg ?? null;
+
+    const fallbackChain = [];
+    let selectedSource = 'none';
+    if (hasPrimary) {
+      selectedSource = isCustom ? 'custom' : 'eastmoney_direct';
+    } else if (usedUsFree) {
+      fallbackChain.push('eastmoney_direct:empty', `${usFree.source === 'sina' ? 'sina_us_supplement' : 'cnbc_us_supplement'}:ok`);
+      selectedSource = 'us_free';
+    } else if (usedXq) {
+      fallbackChain.push('eastmoney_direct:empty', 'xueqiu_supplement:ok');
+      selectedSource = 'xueqiu';
+    }
+
+    const quoteProvenance = buildWatchlistRowProvenance({
+      item,
+      price,
+      emRow: !isCustom && hasPrimary ? q : null,
+      customQuote: isCustom ? q : null,
+      usFree: usedUsFree ? usFree : null,
+      xueqiu: usedXq ? xq : null,
+      selectedSource,
+      fallbackChain,
+      now: refNow,
+    });
+
+    const xqExtQuote =
+      xq && (xq.extendedPrice != null || (item.marketKind === 'US' && xq.marketStatus))
+        ? {
+            session: xq.extendedSession,
+            label: xq.extendedLabel || (xq.extendedPrice != null ? '盘前/盘后' : ''),
+            price: xq.extendedPrice,
+            pct: xq.extendedPct,
+            chg: xq.extendedChg,
+            time: xq.extendedTime || '',
+            quoteTime: xq.extendedQuoteTime || null,
+            marketStatus: xq.marketStatus || '',
+            delayDesc: xq.delayDesc || '雪球补充',
+            source: 'xueqiu',
+          }
+        : null;
+    const extendedQuote = pickBestExtendedQuote(usFree?.extendedQuote || null, xqExtQuote);
     return {
       ...item,
-      name: item.name || q.name || item.code,
-      price: q.price ?? null,
-      pct: q.pct ?? null,
-      chg: q.chg ?? null,
-      high: q.high ?? null,
-      low: q.low ?? null,
-      open: q.open ?? null,
-      preClose: q.preClose ?? null,
-      volume: q.volume ?? null,
-      amplitudePct: q.amplitudePct ?? null,
-      barDate: q.barDate ?? null,
-      quoteNote: q.quoteNote ?? null,
-      sourceTier: q.sourceTier || 'free',
+      name: item.name || q.name || xq?.name || item.code,
+      price,
+      pct,
+      chg,
+      high: q.high ?? xq?.high ?? null,
+      low: q.low ?? xq?.low ?? null,
+      open: q.open ?? xq?.open ?? null,
+      preClose,
+      volume: q.volume ?? xq?.volume ?? null,
+      amplitudePct: q.amplitudePct ?? xq?.amplitudePct ?? null,
+      barDate: quoteProvenance.quoteDate,
+      quoteProvenance,
+      quoteNote: q.quoteNote ?? (usedXq ? '雪球补充行情' : null),
+      sourceTier: q.sourceTier || (usedXq ? 'xueqiu_supplement' : 'free'),
+      extendedQuote,
+      xueqiuFollowers: xq?.followers ?? null,
     };
   };
 
   const cryptos = ext
     ? ext.curatedAssets.map((c) => {
         const live = cryptoMap.get(c.pair) || {};
+        const quoteProvenance = buildWatchlistRowProvenance({
+          item: c,
+          price: live.price ?? null,
+          cryptoLive: live,
+          selectedSource: live.price != null ? 'crypto' : 'none',
+          fallbackChain: [],
+          now: refNow,
+        });
         return {
           ...c,
           price: live.price ?? null,
@@ -377,13 +1243,15 @@ async function fetchGlobalMarketsOverview() {
           volume: live.volume ?? null,
           amountUsdM: live.amountUsdM ?? null,
           amplitudePct: live.amplitudePct ?? null,
+          barDate: quoteProvenance.quoteDate,
+          quoteProvenance,
         };
       })
     : [];
 
   return {
     ok: true,
-    fetchedAt: new Date().toISOString(),
+    fetchedAt,
     futures: CURATED_GLOBAL_FUTURES.map((f) => mapLive({ ...f, marketKind: 'FUT' })),
     globalStocks: CURATED_GLOBAL_STOCKS.map(mapLive),
     cryptos,
@@ -416,4 +1284,14 @@ module.exports = {
   inferMarketMetaFromSecid,
   searchCuratedGlobalCatalog,
   fetchGlobalMarketsOverview,
+  QUOTE_TIME_KIND_LABELS,
+  PRICE_SOURCE_LABELS,
+  getQuoteTimezoneForMarket,
+  formatEpochInTimeZone,
+  parseIsoWithOffset,
+  combineDateAndTimeInTimeZone,
+  parseEastmoneyDateField,
+  makeProvenance,
+  buildWatchlistRowProvenance,
+  buildCrossPairTimingWarning,
 };

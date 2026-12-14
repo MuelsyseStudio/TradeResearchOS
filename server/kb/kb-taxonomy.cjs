@@ -126,7 +126,7 @@ const KNOWN_TICKERS = [
   { code: 'AMAT.US', name: '应用材料', aliases: ['AMAT', '应用材料'] },
   { code: 'LRCX.US', name: '泛林', aliases: ['LRCX', '泛林'] },
   { code: 'KLAC.US', name: 'KLA', aliases: ['KLA', 'KLAC'] },
-  { code: 'ORCL.US', name: 'Oracle', aliases: ['Oracle', 'ORCL'] },
+  { code: 'ORCL.US', name: 'Oracle', aliases: ['Oracle', 'ORCL', '甲骨文'] },
   { code: 'AAPL.US', name: '苹果', aliases: ['苹果', 'Apple', 'AAPL'] },
   { code: 'MSFT.US', name: '微软', aliases: ['微软', 'Microsoft', 'MSFT'] },
   { code: 'AMZN.US', name: '亚马逊', aliases: ['亚马逊', 'AWS', 'Amazon'] },
@@ -379,15 +379,24 @@ function inferCognitionTopicsAndNodes(card) {
  * 构建投研双字 + 专词 FTS5 索引词串（零插件支持中文高精度 BM25）
  */
 const DICT_TERMS = [...new Set(SYNONYM_GROUPS.flat().map((x) => x.toLowerCase()))].sort((a, b) => b.length - a.length);
-const SYNONYM_MAP = new Map();
-for (const group of SYNONYM_GROUPS) {
-  const lowerGroup = group.map((x) => x.toLowerCase());
-  for (const term of lowerGroup) {
-    if (!SYNONYM_MAP.has(term)) SYNONYM_MAP.set(term, new Set());
-    for (const peer of lowerGroup) {
-      if (peer !== term) SYNONYM_MAP.get(term).add(peer);
-    }
-  }
+// The historical groups remain a segmentation dictionary and a topic index,
+// never a list of interchangeable search terms.
+const ALIAS_GROUPS = [
+  ['cpu', '中央处理器'], ['gpu', '图形处理器'], ['cpo', '共封装光学', '光电共封装'],
+  ['hbm', '高带宽内存'], ['capex', '资本开支', '资本支出'], ['nvda', 'nvidia', '英伟达'],
+  ['tsmc', '台积电'], ['etf', '交易所交易基金'], ['roe', '净资产收益率'],
+  ['roic', '投入资本回报率'], ['cpi', '居民消费价格指数'], ['fed', '美联储'],
+  ['pmi', '采购经理指数'], ['fcf', '自由现金流'], ['dcf', '现金流折现'],
+];
+const PARENTS = { '光模块': ['光通信'], 'cpo': ['光通信'], 'cpu': ['处理器'], 'gpu': ['处理器'],
+  '人形机器人': ['机器人'], 'hbm': ['存储芯片'] };
+
+function parseKbLookupId(raw) {
+  const match = String(raw ?? '').normalize('NFKC').trim().toUpperCase()
+    .match(/^#?\s*(CF|M|C|方法论?|(?:产业)?认知|冲突(?:矩阵)?)(?:卡片|卡)?\s*[:_#-]?\s*(\d{1,3})$/);
+  if (!match || Number(match[2]) === 0) return null;
+  const prefix = /^(?:CF|冲突)/.test(match[1]) ? 'CF' : /^(?:M|方法)/.test(match[1]) ? 'M' : 'C';
+  return prefix + ':' + String(Number(match[2])).padStart(prefix === 'CF' ? 2 : 3, '0');
 }
 
 function tokenizeForFts(text) {
@@ -420,23 +429,42 @@ function tokenizeForFts(text) {
   return out.join(' ');
 }
 
+// Polysemous tickers/initialisms remain literal unless the question supplies
+// a domain. Do not attach an industry or a synonym to an ambiguous short code.
+const ABBREVIATION_DOMAINS = {
+  cpo: /光学|光电|光通信|光互[联连]|光模块|硅光|光引擎|光器件|光芯片|可插拔|交换机|共封装|co.packaged optics/,
+  cpi: /物价|居民消费|消费者价格|通货膨胀|通胀|通缩|价格指数|核心cpi|consumer price/,
+};
 function expandQuerySynonyms(queryText) {
   const q = String(queryText || '').toLowerCase();
-  const matchedTerms = [];
-  const expandedPeers = [];
-  for (const term of DICT_TERMS) {
-    if (q.includes(term)) {
-      matchedTerms.push(term);
-      const peers = SYNONYM_MAP.get(term);
-      if (peers) {
-        for (const p of peers) expandedPeers.push(p);
-      }
-    }
+  const words = new Set(q.match(/[a-z0-9._-]+/g) || []);
+  const has = t => /[a-z0-9]/.test(t) ? words.has(t) : q.includes(t);
+  const canExpand = term => has(term) &&
+    (!Object.hasOwn(ABBREVIATION_DOMAINS,term) || ABBREVIATION_DOMAINS[term].test(q));
+  const matchedTerms = new Set(DICT_TERMS.filter(has));
+  const expandedPeers = new Set();
+  for (const group of ALIAS_GROUPS) {
+    if (!group.some(canExpand)) continue;
+    for (const term of group) (has(term) ? matchedTerms : expandedPeers).add(term);
   }
-  return {
-    matchedTerms: [...new Set(matchedTerms)],
-    expandedPeers: [...new Set(expandedPeers)].slice(0, 18),
-  };
+  const broader = new Set(Object.keys(PARENTS).filter(canExpand).flatMap(term => PARENTS[term]));
+  const neighbors = new Set();
+  for (const group of SYNONYM_GROUPS) {
+    const terms = group.map(t => t.toLowerCase());
+    if (!terms.some(canExpand)) continue;
+    for (const term of terms) if (!has(term) && !broader.has(term) && !expandedPeers.has(term)) neighbors.add(term);
+  }
+  return { matchedTerms: [...matchedTerms], expandedPeers: [...expandedPeers].slice(0,18),
+    broader: [...broader], topicNeighbors: [...neighbors].slice(0,18) };
+}
+
+// Avoid treating a shared metric as the topic in short subject + measure
+// lookups. A comparison or a full question can legitimately name both.
+function metricSubject(text) {
+  const q = String(text || '').normalize('NFKC').trim();
+  const m = q.match(/^(?:[A-Za-z]{2,8}\s+)?([\u4e00-\u9fa5]{2,8}?)(?:的)?(?:产能利用率|毛利率|净利率|库存|开工率|渗透率|良率|销量|产量|产能|收入|价格)[？?]?$/);
+  if (!m || /与|及|和|或|比较|对比|哪些|如何|分析|多少|最新|行业|全球|全国|市场|季度|今年|明年/.test(m[1])) return '';
+  return m[1];
 }
 
 module.exports = {
@@ -449,4 +477,6 @@ module.exports = {
   inferCognitionTopicsAndNodes,
   tokenizeForFts,
   expandQuerySynonyms,
+  metricSubject,
+  parseKbLookupId,
 };

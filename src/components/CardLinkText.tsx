@@ -15,9 +15,9 @@ interface CardLinkTextProps {
 export const CardLinkText: React.FC<CardLinkTextProps> = ({ text, onOpenEntity }) => {
   if (!text) return null;
 
-  // 先按加粗、行内代码、Markdown外链、Markdown锚点和卡片引用做单遍切分
+  // 先按加粗、行内代码、Markdown外链、Markdown锚点、KB v2 卡号 (M:073/C:044/CF:17) 和中文卡片引用做单遍切分
   const tokenRe =
-    /(\*\*[^*]+\*\*|`[^`]+`|\[([^\]]+)\]\(<?(https?:\/\/[^)>\s]+)>?\)|\[(\d{3})\]\(#(cognition|method)-(\d{3})\)|(?:认知卡|认知)\s*(\d{3})|(?:方法论)?卡片\s*(\d{3})|冲突\s*(\d{1,2}))/g;
+    /(\*\*[^*]+\*\*|`[^`]+`|\[([^\]]+)\]\(<?(https?:\/\/[^)>\s]+)>?\)|\[(\d{3})\]\(#(cognition|method)-(\d{3})\)|\[?(?:M|m):(\d{3})\]?|\[?(?:C|c):(\d{3})\]?|\[?(?:CF|cf):(\d{1,2})\]?|(?:认知卡|认知)\s*(\d{3})|(?:方法论)?卡片\s*(\d{3})|冲突\s*(\d{1,2}))/g;
 
   const nodes: React.ReactNode[] = [];
   let lastIdx = 0;
@@ -58,7 +58,15 @@ export const CardLinkText: React.FC<CardLinkTextProps> = ({ text, onOpenEntity }
           href={match[3]}
           target="_blank"
           rel="noopener noreferrer"
-          style={{ color: 'var(--navy)', textDecoration: 'underline', textUnderlineOffset: 2 }}
+          style={{
+            color: 'var(--navy)',
+            textDecoration: 'underline',
+            textUnderlineOffset: 2,
+            display: 'inline-block',
+            maxWidth: '100%',
+            verticalAlign: 'baseline',
+            overflowWrap: 'anywhere',
+          }}
           onClick={(e) => e.stopPropagation()}
         >
           {match[2]}
@@ -86,6 +94,51 @@ export const CardLinkText: React.FC<CardLinkTextProps> = ({ text, onOpenEntity }
         <button
           key={keyCounter++}
           type="button"
+          className="ref-chip ref-chip-method"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenEntity?.({ kind: 'methodology', id });
+          }}
+        >
+          M:{id}
+        </button>
+      );
+    } else if (match[8]) {
+      const id = match[8];
+      nodes.push(
+        <button
+          key={keyCounter++}
+          type="button"
+          className="ref-chip ref-chip-cognition"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenEntity?.({ kind: 'cognition', id });
+          }}
+        >
+          C:{id}
+        </button>
+      );
+    } else if (match[9]) {
+      const id = String(Number(match[9]));
+      nodes.push(
+        <button
+          key={keyCounter++}
+          type="button"
+          className="ref-chip ref-chip-conflict"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenEntity?.({ kind: 'conflict', id });
+          }}
+        >
+          CF:{match[9].padStart(2, '0')}
+        </button>
+      );
+    } else if (match[10]) {
+      const id = match[10];
+      nodes.push(
+        <button
+          key={keyCounter++}
+          type="button"
           className="ref-chip ref-chip-cognition"
           onClick={(e) => {
             e.stopPropagation();
@@ -95,8 +148,8 @@ export const CardLinkText: React.FC<CardLinkTextProps> = ({ text, onOpenEntity }
           认知卡 {id}
         </button>
       );
-    } else if (match[8]) {
-      const id = match[8];
+    } else if (match[11]) {
+      const id = match[11];
       nodes.push(
         <button
           key={keyCounter++}
@@ -110,8 +163,8 @@ export const CardLinkText: React.FC<CardLinkTextProps> = ({ text, onOpenEntity }
           卡片 {id}
         </button>
       );
-    } else if (match[9]) {
-      const id = String(Number(match[9]));
+    } else if (match[12]) {
+      const id = String(Number(match[12]));
       nodes.push(
         <button
           key={keyCounter++}

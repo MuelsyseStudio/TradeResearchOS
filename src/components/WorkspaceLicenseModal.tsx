@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
   Copy,
   FolderGit2,
@@ -8,14 +9,27 @@ import {
   KeyRound,
   Layers,
   Loader2,
+  Lock,
+  Minus,
   ShieldCheck,
   Sparkles,
+  Table2,
   Trash2,
   X,
 } from 'lucide-react';
 import { api } from '../api';
 import { useI18n } from '../i18n';
-import { APP_EDITION, EDITION_DISPLAY_LABEL, IS_OPEN_SOURCE_EDITION } from '../config/edition';
+import { APP_EDITION, EDITION_DISPLAY_LABEL, IS_COMMERCIAL_EDITION, IS_OPEN_SOURCE_EDITION, IS_EMAIL_APPROVAL_EDITION } from '../config/edition';
+import {
+  getClientEntitlementDomains,
+  getClientEntitlements,
+  getClientFeatureMatrix,
+  getClientFreeCoreFeatures,
+  getClientNormalizedTier,
+  setClientEntitlements,
+  type EntitlementTierKey,
+  type EntitlementsSnapshotV4,
+} from '../config/entitlements';
 import type { EntitlementsSnapshot, LicenseStatusInfo, WorkspaceProfileInfo } from '../types';
 import { ComplianceDisclaimerBanner } from './ComplianceDisclaimerBanner';
 
@@ -50,9 +64,10 @@ function localizeSystemHolder(holder: string | undefined, t: (zh: string, en: st
 
 interface WorkspaceLicenseModalProps {
   open: boolean;
-  initialTab?: 'workspace' | 'license';
+  initialTab?: 'workspace' | 'license' | 'matrix';
   workspaceProfile: WorkspaceProfileInfo | null;
   license: LicenseStatusInfo | null;
+  entitlements?: EntitlementsSnapshot | null;
   onClose: () => void;
   onProfileUpdated: (profile: WorkspaceProfileInfo) => void;
   onLicenseUpdated: (license: LicenseStatusInfo, entitlements?: EntitlementsSnapshot) => void;
@@ -60,105 +75,25 @@ interface WorkspaceLicenseModalProps {
   onToast: (msg: string, level?: 'success' | 'error' | 'warning' | 'info') => void;
 }
 
-const PRO_FEATURE_LABELS: Record<string, { titleZh: string; titleEn: string; descZh: string; descEn: string; tier?: 'pro' | 'max' }> = {
-  multi_workspace: {
-    titleZh: '多工作空间 & Obsidian / Git 自由挂载',
-    titleEn: 'Multi-Workspace & Obsidian / Git Mount',
-    descZh: '隔离个人实盘、模拟训练与专题研究三库，纯文本永不锁死',
-    descEn: 'Isolate live trading, paper practice & thematic workspaces in plain Markdown',
-    tier: 'pro',
-  },
-  ai_daily_review: {
-    titleZh: 'AI 全自动日度复盘与数值防幻觉对账',
-    titleEn: 'AI Daily Review & Numerical Reconciliation',
-    descZh: '基于真实 1 分钟数据自动生成十节复盘草稿、校验数值并归档 HTML',
-    descEn: 'Generate structured daily reviews from 1m data with strict numerical checks & HTML export',
-    tier: 'pro',
-  },
-  ic_adversarial_debate: {
-    titleZh: 'AI 标的研判与红队反驳辩论',
-    titleEn: 'AI Thesis Synthesis & Red-Team Debate',
-    descZh: '自动整理公开财务/公告与可证伪假设，多空对称红队校验',
-    descEn: 'Compile public filings & falsifiable hypotheses with symmetric bull/bear stress tests',
-    tier: 'pro',
-  },
-  ai_batch_ingest: {
-    titleZh: '文献 / 语音 / 情报中心 / 存量库批量提纯',
-    titleEn: 'Document / Voice / Intel Hub Batch Ingestion',
-    descZh: 'PDF/Word/音频与存量资料批量提纯入候选收件箱',
-    descEn: 'Batch distill PDFs, docs, audio & local vaults into structured candidate cards',
-    tier: 'pro',
-  },
-  trade_ledger_ai_import: {
-    titleZh: '交割单 CSV/AI 解析与坏习惯成本归因',
-    titleEn: 'Broker CSV/AI Trade Import & Attribution',
-    descZh: '券商交割单批量入账、做T拆解、卖飞/逃顶质量审计',
-    descEn: 'Batch broker statements, intraday swing breakdown & behavioral cost analytics',
-    tier: 'pro',
-  },
-  custom_chart_drawings: {
-    titleZh: 'K 线手工画线持久化与穿线预警',
-    titleEn: 'Persistent Chart Drawings & Breakout Alerts',
-    descZh: '支撑/压力水平线与趋势射线本地存档并纳入盘中雷达监控',
-    descEn: 'Persist S/R lines & trend rays locally with live breakout radar alerts',
-    tier: 'pro',
-  },
-  scheduler_webhooks: {
-    titleZh: '自动化定时巡检与多通道推送',
-    titleEn: 'Scheduled Scans & Push Notifications',
-    descZh: '盘中/盘后定时巡检任务及飞书/企微/钉钉通知推送（合规数据源与本地 Webhook 免费开放）',
-    descEn: 'Scheduled intraday/close scans & push alerts (custom compliant feeds remain free)',
-    tier: 'pro',
-  },
-  periodic_meta_review: {
-    titleZh: '周报 / 月报聚合复盘与独立 HTML 导出',
-    titleEn: 'Weekly / Monthly Meta-Review & HTML Reports',
-    descZh: '跨日评分曲线、预测锚命中率统计、AI 元复盘与卡片进化建议',
-    descEn: 'Cross-session score curves, anchor hit-rate stats & rule evolution proposals',
-    tier: 'pro',
-  },
-  slime_bot_autonomous: {
-    titleZh: 'AI 助手提案确认/自动写库与桌面悬浮挂件',
-    titleEn: 'Autonomous Assistant & Desktop Companion',
-    descZh: '授权助手按确认模式或自动模式写库，及桌面独立挂件联动',
-    descEn: 'Diff-gated library proposals & desktop companion sync',
-    tier: 'pro',
-  },
-  brand_custom: {
-    titleZh: '工作台个性化品牌图标与 AI 重绘',
-    titleEn: 'Custom Workspace Branding & Icon Styling',
-    descZh: '自定义左上角图标、标题与专属工作台视觉标识',
-    descEn: 'Customize brand emblem, title & visual identity',
-    tier: 'pro',
-  },
-  bar_replay_trainer: {
-    titleZh: 'K 线历史盲测回放训练器',
-    titleEn: 'Historical Bar Replay Trainer',
-    descZh: '隐去右侧未来行情逐根推演，模拟下单并实时算盈亏与回撤',
-    descEn: 'Step bar-by-bar through hidden future candles with simulated orders & P&L',
-    tier: 'pro',
-  },
-  multi_chart: {
-    titleZh: '短线多图同屏盯盘（2 屏 / 4 屏）',
-    titleEn: 'Multi-Chart Tape Layout (2x / 4x)',
-    descZh: '多标的同屏分时/K 线对照与联动切换',
-    descEn: 'Side-by-side intraday & K-line monitoring with linked switching',
-    tier: 'pro',
-  },
-  quant_backtest: {
-    titleZh: 'Python + DuckDB 策略回测实验室（Max）',
-    titleEn: 'Python + DuckDB Backtest Lab (Max)',
-    descZh: '本地 DuckDB 行情仓、多市场撮合回测内核与 K 线 B/S 复盘',
-    descEn: 'Local DuckDB market store, multi-market simulator & K-line B/S replay',
-    tier: 'max',
-  },
-};
+const MATRIX_TIER_COLUMNS: {
+  key: EntitlementTierKey;
+  labelZh: string;
+  labelEn: string;
+  subZh: string;
+  subEn: string;
+}[] = [
+  { key: 'free', labelZh: 'Free', labelEn: 'Free', subZh: '免费基础版', subEn: 'Free Core' },
+  { key: 'pro', labelZh: 'Pro', labelEn: 'Pro', subZh: '专业版', subEn: 'Pro' },
+  { key: 'max', labelZh: 'Max', labelEn: 'Max', subZh: '量化版', subEn: 'Max Quant' },
+  { key: 'partner', labelZh: 'Partner', labelEn: 'Partner', subZh: '机构合作版', subEn: 'Partner' },
+];
 
 export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
   open,
   initialTab = 'workspace',
   workspaceProfile,
   license,
+  entitlements: entitlementsProp = null,
   onClose,
   onProfileUpdated,
   onLicenseUpdated,
@@ -166,7 +101,16 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
   onToast,
 }) => {
   const { t } = useI18n();
-  const [tab, setTab] = useState<'workspace' | 'license'>(initialTab);
+  const emailApproval = IS_EMAIL_APPROVAL_EDITION;
+  const showCommercialLicensing = IS_COMMERCIAL_EDITION && !emailApproval;
+  const visibleInitialTab = !showCommercialLicensing ? 'workspace' : initialTab;
+  const [tab, setTab] = useState<'workspace' | 'license' | 'matrix'>(visibleInitialTab);
+  const [fetchedEntitlements, setFetchedEntitlements] = useState<EntitlementsSnapshotV4 | null>(null);
+  const [fetchedLicense, setFetchedLicense] = useState<LicenseStatusInfo | null>(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [profileFetchError, setProfileFetchError] = useState<string | null>(null);
+  const profileFetchAttemptedRef = useRef(false);
+  const profileFetchSeqRef = useRef(0);
 
   // Create sub-workspace form
   const [newName, setNewName] = useState('');
@@ -190,16 +134,97 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
 
   useEffect(() => {
     if (!open) return;
-    setTab(initialTab);
+    setTab(visibleInitialTab);
     setActionError(null);
     setActionSuccess(null);
-  }, [open, initialTab]);
+  }, [open, visibleInitialTab]);
 
   useEffect(() => {
     if (!open) return;
     setActionError(null);
     setActionSuccess(null);
   }, [tab]);
+
+  const propMatrixOk =
+    Array.isArray((entitlementsProp as EntitlementsSnapshotV4 | null)?.featureMatrix) &&
+    ((entitlementsProp as EntitlementsSnapshotV4).featureMatrix?.length || 0) > 0;
+  const fetchedMatrixOk =
+    Array.isArray(fetchedEntitlements?.featureMatrix) &&
+    (fetchedEntitlements.featureMatrix?.length || 0) > 0;
+  const effectiveEntitlements =
+    (fetchedMatrixOk ? fetchedEntitlements : null) ||
+    (propMatrixOk ? (entitlementsProp as EntitlementsSnapshotV4) : null) ||
+    fetchedEntitlements ||
+    (entitlementsProp as EntitlementsSnapshotV4 | null) ||
+    getClientEntitlements();
+  const effectiveLicense = license || fetchedLicense;
+
+  const domains = useMemo(
+    () => getClientEntitlementDomains(effectiveEntitlements),
+    [effectiveEntitlements]
+  );
+  const freeFeatures = useMemo(
+    () => getClientFreeCoreFeatures(effectiveEntitlements),
+    [effectiveEntitlements]
+  );
+  const matrixRows = useMemo(
+    () => getClientFeatureMatrix(effectiveEntitlements),
+    [effectiveEntitlements]
+  );
+  const activeNormalizedTier = useMemo(
+    () => getClientNormalizedTier(effectiveEntitlements, effectiveLicense),
+    [effectiveEntitlements, effectiveLicense]
+  );
+
+  const fetchStandaloneProfile = useCallback(async () => {
+    const seq = ++profileFetchSeqRef.current;
+    setProfileLoading(true);
+    setProfileFetchError(null);
+    try {
+      const res = await api.getAppProfile();
+      if (seq !== profileFetchSeqRef.current) return;
+      const hasMatrix =
+        Array.isArray((res?.entitlements as EntitlementsSnapshotV4 | undefined)?.featureMatrix) &&
+        ((res?.entitlements as EntitlementsSnapshotV4).featureMatrix?.length || 0) > 0;
+      if (res?.entitlements && hasMatrix) {
+        setClientEntitlements(res.entitlements, res.license?.machineCode);
+        setFetchedEntitlements(res.entitlements as EntitlementsSnapshotV4);
+      }
+      if (res?.license) {
+        setFetchedLicense(res.license);
+      }
+      if (!res || !hasMatrix) {
+        setProfileFetchError(t('服务端未返回完整的授权与权限矩阵配置', 'Server returned incomplete license and feature matrix data'));
+      }
+    } catch (err: any) {
+      if (seq !== profileFetchSeqRef.current) return;
+      setProfileFetchError(err?.message || t('无法连接本地服务获取授权与权限矩阵', 'Failed to fetch license & feature matrix from local server'));
+    } finally {
+      if (seq === profileFetchSeqRef.current) {
+        setProfileLoading(false);
+      }
+    }
+  }, [t]);
+
+  useEffect(() => {
+    if (!open || !showCommercialLicensing) {
+      profileFetchAttemptedRef.current = false;
+      profileFetchSeqRef.current += 1;
+      setProfileLoading(false);
+      setProfileFetchError(null);
+      return;
+    }
+    const currentRows = getClientFeatureMatrix(effectiveEntitlements);
+    if (currentRows.length > 0 && effectiveLicense) {
+      setProfileFetchError(null);
+      return;
+    }
+    if (profileFetchAttemptedRef.current) return;
+    profileFetchAttemptedRef.current = true;
+    void fetchStandaloneProfile();
+  }, [open, showCommercialLicensing, entitlementsProp, fetchedEntitlements, effectiveLicense, fetchStandaloneProfile]);
+
+  const effectiveMatrixRows = matrixRows;
 
   if (!open) return null;
 
@@ -316,6 +341,10 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
     setActivating(true);
     try {
       const res = await api.activateLicense(licenseInput.trim());
+      if (res.entitlements) {
+        setClientEntitlements(res.entitlements, res.license?.machineCode);
+        setFetchedEntitlements(res.entitlements as EntitlementsSnapshotV4);
+      }
       onLicenseUpdated(res.license, res.entitlements);
       setLicenseInput('');
       const tierDisplay = t(res.license.tierLabel, TIER_LABEL_EN_MAP[res.license.tier] || res.license.tierLabel);
@@ -349,6 +378,10 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
     setDeactivating(true);
     try {
       const res = await api.deactivateLicense();
+      if (res.entitlements) {
+        setClientEntitlements(res.entitlements, res.license?.machineCode);
+        setFetchedEntitlements(res.entitlements as EntitlementsSnapshotV4);
+      }
       onLicenseUpdated(res.license, res.entitlements);
       setActionSuccess(t('已移除本机保存的授权码', 'Local license key removed'));
       if (res.auditRecorded === false) {
@@ -370,9 +403,9 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
   };
 
   const tierTone =
-    license?.tier === 'pro_lifetime' || license?.tier === 'max_lifetime' || license?.tier === 'developer'
+    effectiveLicense?.tier === 'pro_lifetime' || effectiveLicense?.tier === 'max_lifetime' || effectiveLicense?.tier === 'developer'
       ? 'badge-emerald'
-      : license?.tier === 'pro_annual' || license?.tier === 'max_annual' || license?.tier === 'friend_trial' || license?.tier === 'partner'
+      : effectiveLicense?.tier === 'pro_annual' || effectiveLicense?.tier === 'max_annual' || effectiveLicense?.tier === 'friend_trial' || effectiveLicense?.tier === 'partner'
       ? 'badge-navy'
       : 'badge-amber';
 
@@ -381,19 +414,21 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label={t('工作空间与离线授权中心', 'Workspaces & Offline Licensing')}
+      aria-label={showCommercialLicensing ? t('工作空间与离线授权中心', 'Workspaces & Offline Licensing') : t('本地工作空间管理', 'Local Workspaces')}
       onClick={onClose}
     >
-      <div className="modal-box" style={{ maxWidth: 820 }} onClick={(e) => e.stopPropagation()}>
+      <div className="modal-box" style={{ maxWidth: tab === 'matrix' ? 920 : 820, width: '94vw' }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <Layers size={19} color="var(--navy)" />
             <div>
               <div style={{ fontWeight: 700, fontSize: 15 }}>
-                {IS_OPEN_SOURCE_EDITION
+                {emailApproval
+                  ? t(`本地工作空间与账户（v${workspaceProfile?.appVersion || '2.0.12'}）`, `Local Workspaces & Account (v${workspaceProfile?.appVersion || '2.0.12'})`)
+                  : !showCommercialLicensing
                   ? t(
-                      `本地工作空间管理（开源社区版 v${workspaceProfile?.appVersion || '2.0.0'}）`,
-                      `Local Workspaces (Open-Source v${workspaceProfile?.appVersion || '2.0.0'})`
+                      `本地工作空间管理（v${workspaceProfile?.appVersion || '2.0.12'}）`,
+                      `Local Workspaces (v${workspaceProfile?.appVersion || '2.0.12'})`
                     )
                   : t(
                       `工作空间与离线授权中心（纯本地桌面版 v${workspaceProfile?.appVersion || '2.0.0'}）`,
@@ -401,10 +436,12 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
                     )}
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                {IS_OPEN_SOURCE_EDITION
+                {emailApproval
+                  ? t('所有三库均为纯文本 Markdown 存于本机目录 · 全功能开放，邮箱访问由管理员管理', 'All libraries stay local as Markdown · Full features enabled')
+                  : !showCommercialLicensing
                   ? t(
-                      '所有三库均为纯文本 Markdown 存于本机目录 · Apache-2.0 开源版本，全部本地研究与回测功能免费开放',
-                      'All 3 libraries live as plain Markdown locally · Apache-2.0 Open-Source edition with all local features unlocked'
+                      '所有三库均为纯文本 Markdown 存于本机目录 · 全功能开放，支持自由新建与切换工作空间',
+                      'All 3 libraries live as plain Markdown locally · All features unlocked'
                     )
                   : t(
                       '所有三库均为纯文本 Markdown 存于本机目录 · 支持自由切换空间与离线数字签名授权验证',
@@ -425,6 +462,7 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
 
         <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           {/* Tab Switcher */}
+          {(showCommercialLicensing || emailApproval) && (
           <div style={{ display: 'flex', gap: 8, borderBottom: '1px solid var(--border)', paddingBottom: 10 }}>
             <button
               type="button"
@@ -436,7 +474,12 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
                 {t('本地工作空间', 'Local Workspaces')} ({workspaceProfile?.workspaces.length || 1})
               </span>
             </button>
-            {!IS_OPEN_SOURCE_EDITION && (
+            {emailApproval && (
+              <a className="btn btn-sm" href="/access?manage=1">
+                <KeyRound size={14} />{t('管理邮箱与退出登录', 'Manage account & sign out')}
+              </a>
+            )}
+            {showCommercialLicensing && (
               <button
                 type="button"
                 className={`btn btn-sm ${tab === 'license' ? 'btn-primary' : ''}`}
@@ -444,14 +487,60 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
               >
                 <KeyRound size={14} />
                 <span>{t('离线授权与版本', 'Offline License & Edition')}</span>
-                {license && (
+                {effectiveLicense && (
                   <span className={`badge ${tierTone}`} style={{ fontSize: 10, padding: '0 5px' }}>
-                    {license.activated ? t('已激活', 'Active') : license.tier === 'developer' ? t('主理人', 'Dev') : t('体验态', 'Trial')}
+                    {effectiveLicense.activated ? t('已激活', 'Active') : effectiveLicense.tier === 'developer' ? t('主理人', 'Dev') : t('体验态', 'Trial')}
                   </span>
                 )}
               </button>
             )}
+            {showCommercialLicensing && (
+              <button
+                type="button"
+                className={`btn btn-sm ${tab === 'matrix' ? 'btn-primary' : ''}`}
+                onClick={() => setTab('matrix')}
+              >
+                <Table2 size={14} />
+                <span>{t('权限明细对照表', 'Feature Matrix')}</span>
+              </button>
+            )}
           </div>
+          )}
+
+          {profileFetchError && (
+            <div
+              role="alert"
+              style={{
+                padding: '9px 12px',
+                borderRadius: 8,
+                background: 'var(--crimson-soft)',
+                border: '1px solid color-mix(in srgb, var(--crimson) 35%, transparent)',
+                color: 'var(--crimson)',
+                fontSize: 12.5,
+                fontWeight: 600,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span>
+                {t('授权与权限矩阵加载失败：', 'Failed to load license & feature matrix: ')}
+                {profileFetchError}
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={profileLoading}
+                onClick={() => {
+                  void fetchStandaloneProfile();
+                }}
+              >
+                {profileLoading ? t('重试中...', 'Retrying...') : t('重试', 'Retry')}
+              </button>
+            </div>
+          )}
 
           {actionError && (
             <div
@@ -489,6 +578,18 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
 
           {tab === 'workspace' && workspaceProfile && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {workspaceProfile.buildInfo && (
+                <section className="panel panel-pad" aria-label={t('关于工作台', 'About the workbench')}>
+                  <strong>{t('关于工作台', 'About the workbench')}</strong>
+                  <p className="mono" style={{ overflowWrap: 'anywhere' }}>
+                    {workspaceProfile.buildInfo.version} · {workspaceProfile.buildInfo.channel} · {workspaceProfile.buildInfo.revision?.slice(0, 12) || t('提交未知', 'Unknown revision')}
+                  </p>
+                  <button type="button" className="btn btn-sm" onClick={() => copyPath([
+                    workspaceProfile.buildInfo?.version, workspaceProfile.buildInfo?.channel, workspaceProfile.buildInfo?.revision,
+                    workspaceProfile.buildInfo?.builtAt, workspaceProfile.activeProjectRoot,
+                  ].filter(Boolean).join(' · '))}>{t('复制版本与工作区', 'Copy build and workspace')}</button>
+                </section>
+              )}
               {/* Current Active Directory Card */}
               <div className="panel panel-pad" style={{ background: 'var(--bg-subtle)' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
@@ -708,7 +809,17 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
             </div>
           )}
 
-          {tab === 'license' && license && (
+          {tab === 'license' && !effectiveLicense && (
+            <div className="panel panel-pad" style={{ fontSize: 12.5, color: 'var(--text-muted)', textAlign: 'center' }}>
+              {profileLoading
+                ? t('正在加载当前授权状态与权限目录...', 'Loading license status & entitlements...')
+                : profileFetchError
+                ? t('授权状态加载失败，请点击上方「重试」按钮。', 'Failed to load license status. Please click Retry above.')
+                : t('暂未获取到授权状态。', 'License status unavailable.')}
+            </div>
+          )}
+
+          {tab === 'license' && effectiveLicense && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               {/* Current License Status Card */}
               <div className="panel panel-pad" style={{ background: 'var(--bg-subtle)' }}>
@@ -717,13 +828,13 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <ShieldCheck size={18} color="var(--emerald)" />
                       <span style={{ fontWeight: 700, fontSize: 15 }}>
-                        {t(license.tierLabel, TIER_LABEL_EN_MAP[license.tier] || license.tierLabel)}
+                        {t(effectiveLicense.tierLabel, TIER_LABEL_EN_MAP[effectiveLicense.tier] || effectiveLicense.tierLabel)}
                       </span>
                       <span className="badge badge-navy">
                         {t(EDITION_DISPLAY_LABEL, EDITION_LABEL_EN_MAP[APP_EDITION] || EDITION_DISPLAY_LABEL)}
                       </span>
                       <span className="badge badge-muted">
-                        {license.enforcementMode === 'enforced'
+                        {effectiveLicense.enforcementMode === 'enforced'
                           ? t('正式授权校验模式', 'Standard License Check')
                           : t('体验友好模式', 'Permissive Mode')}
                       </span>
@@ -731,32 +842,32 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
                     <div style={{ marginTop: 8, display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 10, fontSize: 12 }}>
                       <div>
                         <span style={{ color: 'var(--text-muted)' }}>{t('授权持有人：', 'License Holder: ')}</span>
-                        <strong>{localizeSystemHolder(license.holder, t)}</strong>
+                        <strong>{localizeSystemHolder(effectiveLicense.holder, t)}</strong>
                       </div>
                       <div>
                         <span style={{ color: 'var(--text-muted)' }}>{t('授权编号：', 'License ID: ')}</span>
-                        <span className="mono">{license.licenseId || '—'}</span>
+                        <span className="mono">{effectiveLicense.licenseId || '—'}</span>
                       </div>
                       <div>
                         <span style={{ color: 'var(--text-muted)' }}>{t('更新 / 永久回退截止日：', 'Updates / Fallback Until: ')}</span>
                         <strong>
-                          {license.activated
-                            ? license.updatesUntil || license.expiresAt
-                              ? `${license.updatesUntil || license.expiresAt}${
-                                  license.perpetualFallback
-                                    ? license.perpetualFallbackActive
+                          {effectiveLicense.activated
+                            ? effectiveLicense.updatesUntil || effectiveLicense.expiresAt
+                              ? `${effectiveLicense.updatesUntil || effectiveLicense.expiresAt}${
+                                  effectiveLicense.perpetualFallback
+                                    ? effectiveLicense.perpetualFallbackActive
                                       ? t(' (永久回退有效)', ' (Perpetual fallback active)')
                                       : t(' (含永久回退权)', ' (Perpetual fallback included)')
-                                    : license.daysRemaining !== null
-                                    ? t(` (剩 ${license.daysRemaining} 天)`, ` (${license.daysRemaining}d left)`)
+                                    : effectiveLicense.daysRemaining !== null
+                                    ? t(` (剩 ${effectiveLicense.daysRemaining} 天)`, ` (${effectiveLicense.daysRemaining}d left)`)
                                     : ''
                                 }`
-                              : t(`永久有效 (v${license.fallbackMajor || 2}.x 买断)`, `Perpetual (v${license.fallbackMajor || 2}.x Lifetime)`)
+                              : t(`永久有效 (v${effectiveLicense.fallbackMajor || 2}.x 买断)`, `Perpetual (v${effectiveLicense.fallbackMajor || 2}.x Lifetime)`)
                             : t('未绑定授权码', 'Unlicensed')}
                         </strong>
                       </div>
                     </div>
-                    {license.machineCode && (
+                    {effectiveLicense.machineCode && (
                       <div
                         style={{
                           marginTop: 8,
@@ -776,11 +887,11 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
                             {t('本机设备识别码（最多支持绑定 2 台电脑）：', 'Device Code (max 2 devices): ')}
                           </span>
                           <strong className="mono" style={{ color: 'var(--navy)', letterSpacing: '0.06em' }}>
-                            {license.machineCode}
+                            {effectiveLicense.machineCode}
                           </strong>
-                          {license.buildDate && (
+                          {effectiveLicense.buildDate && (
                             <span className="mono" style={{ color: 'var(--text-muted)', marginLeft: 10 }}>
-                              {t('构建日', 'Build')} {license.buildDate}
+                              {t('构建日', 'Build')} {effectiveLicense.buildDate}
                             </span>
                           )}
                         </div>
@@ -788,24 +899,24 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
                           type="button"
                           className="btn btn-sm"
                           style={{ height: 22, padding: '0 7px', fontSize: 11 }}
-                          onClick={() => copyPath(license.machineCode || '')}
+                          onClick={() => copyPath(effectiveLicense.machineCode || '')}
                         >
                           <Copy size={11} /> {t('复制设备码', 'Copy Code')}
                         </button>
                       </div>
                     )}
-                    {license.keyPreview && (
+                    {effectiveLicense.keyPreview && (
                       <div style={{ marginTop: 6, fontSize: 11.5, color: 'var(--text-muted)' }}>
-                        {t(`已验签密钥 (SRW${license.schemaVersion || 2})：`, `Verified Key (SRW${license.schemaVersion || 2}): `)}
-                        <span className="mono">{license.keyPreview}</span>
-                        {license.boundDevicesCount
-                          ? t(` · 已绑设备 ${license.boundDevicesCount}/${license.maxDevices || 2}`, ` · Bound ${license.boundDevicesCount}/${license.maxDevices || 2}`)
+                        {t(`已验签密钥 (SRW${effectiveLicense.schemaVersion || 2})：`, `Verified Key (SRW${effectiveLicense.schemaVersion || 2}): `)}
+                        <span className="mono">{effectiveLicense.keyPreview}</span>
+                        {effectiveLicense.boundDevicesCount
+                          ? t(` · 已绑设备 ${effectiveLicense.boundDevicesCount}/${effectiveLicense.maxDevices || 2}`, ` · Bound ${effectiveLicense.boundDevicesCount}/${effectiveLicense.maxDevices || 2}`)
                           : ''}
-                        {license.note ? ` · ${license.note}` : ''}
+                        {effectiveLicense.note ? ` · ${effectiveLicense.note}` : ''}
                       </div>
                     )}
                   </div>
-                  {license.activated && (
+                  {effectiveLicense.activated && (
                     confirmDeactivate ? (
                       <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                         <button
@@ -878,21 +989,47 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
                 </div>
               </div>
 
-              {/* Pro & Max Feature Matrix */}
+              {/* Pro, Max & Partner Feature Cards (Backend Single Source of Truth) */}
               <div>
-                <div style={{ fontWeight: 700, fontSize: 12.5, marginBottom: 8, color: 'var(--text-secondary)' }}>
-                  {t(
-                    `专业版 / 量化版高阶权益矩阵（Pro：${license.proUnlocked ? '已解锁' : '未解锁'} ｜ Max：${license.maxUnlocked ? '已解锁' : '未解锁'}）`,
-                    `Pro & Max Feature Entitlements (Pro: ${license.proUnlocked ? 'Unlocked' : 'Locked'} | Max: ${license.maxUnlocked ? 'Unlocked' : 'Locked'})`
-                  )}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ fontWeight: 700, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                    {t(
+                      `四档高阶权益总览（Pro：${effectiveLicense.proUnlocked ? '已解锁' : '未解锁'} ｜ Max：${effectiveLicense.maxUnlocked ? '已解锁' : '未解锁'} ｜ Partner：${effectiveLicense.partnerUnlocked ? '已解锁' : '未解锁'}）`,
+                      `Tier Entitlements (Pro: ${effectiveLicense.proUnlocked ? 'Unlocked' : 'Locked'} | Max: ${effectiveLicense.maxUnlocked ? 'Unlocked' : 'Locked'} | Partner: ${effectiveLicense.partnerUnlocked ? 'Unlocked' : 'Locked'})`
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ fontSize: 11.5, padding: '2px 8px' }}
+                    onClick={() => setTab('matrix')}
+                  >
+                    <Table2 size={12} />
+                    <span>{t('查看 6 域 × 4 档完整对照表', 'Open Full 4-Tier Matrix')}</span>
+                  </button>
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                  {[...license.proFeatures, ...(license.maxFeatures || ['quant_backtest'])].map((key) => {
-                    const info = PRO_FEATURE_LABELS[key] || { titleZh: key, titleEn: key, descZh: '', descEn: '', tier: 'pro' };
-                    const unlocked = info.tier === 'max' ? Boolean(license.maxUnlocked) : Boolean(license.proUnlocked);
+                {effectiveMatrixRows.length === 0 ? (
+                  <div className="panel panel-pad" style={{ fontSize: 12, color: 'var(--text-muted)', textAlign: 'center' }}>
+                    {profileLoading
+                      ? t('正在同步后端权限矩阵配置...', 'Loading feature matrix from server...')
+                      : profileFetchError
+                      ? t('未能获取权限矩阵，请点击上方「重试」按钮。', 'Feature matrix unavailable. Please click Retry above.')
+                      : t('暂无权限矩阵条目', 'No feature matrix rows available')}
+                  </div>
+                ) : (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: 8 }}>
+                  {effectiveMatrixRows.map((row) => {
+                    const badgeClass =
+                      row.requiredTier === 'partner'
+                        ? 'badge-emerald'
+                        : row.requiredTier === 'max'
+                        ? 'badge-amber'
+                        : 'badge-navy';
+                    const badgeText =
+                      row.requiredTier === 'partner' ? 'PARTNER' : row.requiredTier === 'max' ? 'MAX' : 'PRO';
                     return (
                       <div
-                        key={key}
+                        key={row.key}
                         style={{
                           padding: '8px 10px',
                           borderRadius: 8,
@@ -903,27 +1040,242 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
                           alignItems: 'flex-start',
                         }}
                       >
-                        <CheckCircle2
-                          size={15}
-                          style={{ marginTop: 2, flexShrink: 0 }}
-                          color={unlocked ? 'var(--emerald)' : 'var(--text-muted)'}
-                        />
-                        <div>
-                          <div style={{ fontSize: 12.5, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 5 }}>
-                            <span>{t(info.titleZh, info.titleEn)}</span>
-                            <span className={`badge ${info.tier === 'max' ? 'badge-amber' : 'badge-navy'}`} style={{ fontSize: 9.5, padding: '0 4px' }}>
-                              {info.tier === 'max' ? 'MAX' : 'PRO'}
+                        {row.unlocked ? (
+                          <CheckCircle2
+                            size={15}
+                            style={{ marginTop: 2, flexShrink: 0 }}
+                            color="var(--emerald)"
+                          />
+                        ) : (
+                          <Lock
+                            size={14}
+                            style={{ marginTop: 2, flexShrink: 0 }}
+                            color="var(--text-muted)"
+                          />
+                        )}
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                            <span>{t(row.label, row.labelEn)}</span>
+                            <span className={`badge ${badgeClass}`} style={{ fontSize: 9.5, padding: '0 4px' }}>
+                              {badgeText}
                             </span>
                           </div>
-                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 1 }}>{t(info.descZh, info.descEn)}</div>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 1 }}>{t(row.desc, row.descEn)}</div>
                         </div>
                       </div>
                     );
                   })}
                 </div>
+                )}
               </div>
 
               {/* 产品定位、数据来源与 A 股交易执行合规免责声明 */}
+              <ComplianceDisclaimerBanner variant="card" showExecutionBoundary />
+            </div>
+          )}
+
+          {tab === 'matrix' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div
+                className="panel panel-pad"
+                style={{
+                  background: 'var(--bg-subtle)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <ShieldCheck size={16} color="var(--emerald)" />
+                  <span style={{ fontWeight: 700, fontSize: 13 }}>
+                    {t('Free / Pro / Max / Partner 四档权益明细对照表', 'Free / Pro / Max / Partner Feature Matrix')}
+                  </span>
+                  <span className="badge badge-navy" style={{ fontSize: 11 }}>
+                    {t('当前档位：', 'Active Tier: ')}
+                    {activeNormalizedTier.toUpperCase()}
+                  </span>
+                  {effectiveEntitlements && !effectiveEntitlements.enforced && (
+                    <span className="badge badge-emerald" style={{ fontSize: 11 }}>
+                      {t('当前版本/体验态默认全量放行', 'Full Access Unlocked in Current Edition')}
+                    </span>
+                  )}
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                  {t(
+                    '覆盖 6 大功能域 · 基础三库、悬停 K 线迷你窗、自定义表头、任务中心、多指数总结与 A 股猎手永久免费',
+                    '6 functional domains · Core 3-library, hover K-line peek, custom tables, data center, index summary & CN hunter stay free'
+                  )}
+                </div>
+              </div>
+
+              {domains.length === 0 && effectiveMatrixRows.length === 0 ? (
+                <div className="panel panel-pad" style={{ fontSize: 12.5, color: 'var(--text-muted)', textAlign: 'center' }}>
+                  {profileFetchError
+                    ? t('后端权限矩阵加载失败，请点击上方「重试」按钮。', 'Failed to load feature matrix from server. Please click Retry above.')
+                    : t('正在加载后端权限矩阵配置...', 'Loading entitlement matrix from server...')}
+                </div>
+              ) : (
+                <div
+                  style={{
+                    border: '1px solid var(--border)',
+                    borderRadius: 10,
+                    overflowX: 'auto',
+                    background: 'var(--bg-card)',
+                  }}
+                >
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12, minWidth: 660 }}>
+                    <thead>
+                      <tr style={{ borderBottom: '1px solid var(--border)', background: 'var(--bg-subtle)' }}>
+                        <th style={{ textAlign: 'left', padding: '10px 12px', fontWeight: 700, width: '44%' }}>
+                          {t('功能域与能力项', 'Domain & Capability')}
+                        </th>
+                        {MATRIX_TIER_COLUMNS.map((col) => {
+                          const isCurrent = activeNormalizedTier === col.key;
+                          return (
+                            <th
+                              key={col.key}
+                              style={{
+                                textAlign: 'center',
+                                padding: '8px 8px',
+                                fontWeight: 700,
+                                width: '14%',
+                                background: isCurrent ? 'color-mix(in srgb, var(--navy) 10%, transparent)' : undefined,
+                                borderLeft: '1px solid var(--border)',
+                              }}
+                            >
+                              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}>
+                                <span style={{ color: isCurrent ? 'var(--navy)' : 'var(--text-primary)' }}>
+                                  {t(col.labelZh, col.labelEn)}
+                                </span>
+                                <span style={{ fontSize: 10.5, fontWeight: 500, color: 'var(--text-muted)' }}>
+                                  {t(col.subZh, col.subEn)}
+                                </span>
+                                {isCurrent && (
+                                  <span className="badge badge-navy" style={{ fontSize: 9.5, padding: '0 5px', marginTop: 1 }}>
+                                    {t('当前', 'Current')}
+                                  </span>
+                                )}
+                              </div>
+                            </th>
+                          );
+                        })}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(domains.length > 0
+                        ? domains
+                        : Array.from(new Set([...freeFeatures.map((f) => f.category), ...effectiveMatrixRows.map((r) => r.category)])).map(
+                            (k, idx) => ({ key: k, label: k, labelEn: k, order: idx + 1 })
+                          )
+                      ).map((domain) => {
+                        const domainFree = freeFeatures.filter((f) => f.category === domain.key);
+                        const domainPaid = effectiveMatrixRows.filter((r) => r.category === domain.key);
+                        if (domainFree.length === 0 && domainPaid.length === 0) return null;
+                        return (
+                          <React.Fragment key={domain.key}>
+                            <tr style={{ background: 'var(--bg-soft)', borderTop: '1px solid var(--border)', borderBottom: '1px solid var(--border)' }}>
+                              <td colSpan={5} style={{ padding: '7px 12px', fontWeight: 700, fontSize: 12, color: 'var(--navy)' }}>
+                                {String(domain.order).padStart(2, '0')} · {t(domain.label, domain.labelEn)}
+                              </td>
+                            </tr>
+                            {domainFree.map((ff) => (
+                              <tr key={ff.key} style={{ borderBottom: '1px solid var(--border)' }}>
+                                <td style={{ padding: '8px 12px', verticalAlign: 'top' }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontWeight: 600 }}>
+                                    <span>{t(ff.label, ff.labelEn)}</span>
+                                    <span className="badge badge-emerald" style={{ fontSize: 9.5, padding: '0 5px' }}>
+                                      {t('永久免费', 'Free')}
+                                    </span>
+                                  </div>
+                                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                                    {t(ff.desc, ff.descEn)}
+                                  </div>
+                                </td>
+                                {MATRIX_TIER_COLUMNS.map((col) => {
+                                  const isCurrent = activeNormalizedTier === col.key;
+                                  return (
+                                    <td
+                                      key={col.key}
+                                      style={{
+                                        textAlign: 'center',
+                                        padding: '8px 6px',
+                                        borderLeft: '1px solid var(--border)',
+                                        background: isCurrent ? 'color-mix(in srgb, var(--navy) 6%, transparent)' : undefined,
+                                      }}
+                                    >
+                                      <Check size={15} color="var(--emerald)" style={{ display: 'inline-block', verticalAlign: 'middle' }} />
+                                    </td>
+                                  );
+                                })}
+                              </tr>
+                            ))}
+                            {domainPaid.map((row) => {
+                              const badgeClass =
+                                row.requiredTier === 'partner'
+                                  ? 'badge-emerald'
+                                  : row.requiredTier === 'max'
+                                  ? 'badge-amber'
+                                  : 'badge-navy';
+                              const badgeText =
+                                row.requiredTier === 'partner' ? 'PARTNER' : row.requiredTier === 'max' ? 'MAX' : 'PRO';
+                              return (
+                                <tr key={row.key} style={{ borderBottom: '1px solid var(--border)' }}>
+                                  <td style={{ padding: '8px 12px', verticalAlign: 'top' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontWeight: 600 }}>
+                                      <span>{t(row.label, row.labelEn)}</span>
+                                      <span className={`badge ${badgeClass}`} style={{ fontSize: 9.5, padding: '0 5px' }}>
+                                        {badgeText}
+                                      </span>
+                                      {effectiveEntitlements?.enforced && (
+                                        <span
+                                          style={{
+                                            fontSize: 10.5,
+                                            color: row.unlocked ? 'var(--emerald)' : 'var(--text-muted)',
+                                            fontWeight: 600,
+                                          }}
+                                        >
+                                          {row.unlocked ? t('· 已解锁', '· Unlocked') : t('· 未解锁', '· Locked')}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                                      {t(row.desc, row.descEn)}
+                                    </div>
+                                  </td>
+                                  {MATRIX_TIER_COLUMNS.map((col) => {
+                                    const isCurrent = activeNormalizedTier === col.key;
+                                    const included = Boolean(row.tiers?.[col.key]);
+                                    return (
+                                      <td
+                                        key={col.key}
+                                        style={{
+                                          textAlign: 'center',
+                                          padding: '8px 6px',
+                                          borderLeft: '1px solid var(--border)',
+                                          background: isCurrent ? 'color-mix(in srgb, var(--navy) 6%, transparent)' : undefined,
+                                        }}
+                                      >
+                                        {included ? (
+                                          <Check size={15} color="var(--emerald)" style={{ display: 'inline-block', verticalAlign: 'middle' }} />
+                                        ) : (
+                                          <Minus size={14} color="var(--text-muted)" style={{ display: 'inline-block', verticalAlign: 'middle', opacity: 0.55 }} />
+                                        )}
+                                      </td>
+                                    );
+                                  })}
+                                </tr>
+                              );
+                            })}
+                          </React.Fragment>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
               <ComplianceDisclaimerBanner variant="card" showExecutionBoundary />
             </div>
           )}
