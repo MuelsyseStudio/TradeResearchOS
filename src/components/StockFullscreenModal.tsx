@@ -32,7 +32,7 @@ import { api } from '../api';
 import { chartEvidenceAtCapture, linkedAnswerEvidence, missingQuestionImageMessage } from './chartEvidenceTurn';
 import { useI18n } from '../i18n';
 import { ModuleHelp } from './ModuleHelp';
-import { CRYPTO_ENABLED } from '../config/edition';
+import { CRYPTO_ENABLED, RESEARCH_ONLY_MODE } from '../config/edition';
 import type { EntityRef, KlineTimeframe, SecuritySearchItem, XueqiuStockProfileResponse } from '../types';
 import { applyChartDrawingsEvent, InteractiveKlineChart, preserveNewerChartDrawings, type ChartDrawingFields } from './InteractiveKlineChart';
 import { IntradayVolumeChart } from './IntradayVolumeChart';
@@ -541,7 +541,7 @@ export const StockFullscreenModal: React.FC<StockFullscreenModalProps> = ({
   }, [isReplaying, runLiveChartVision, visionLoading, visionMessages.length]);
 
   useEffect(() => {
-    if (isReplaying) {
+    if (isReplaying || RESEARCH_ONLY_MODE) {
       setHotRanks([]);
       return;
     }

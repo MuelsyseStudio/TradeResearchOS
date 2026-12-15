@@ -2643,7 +2643,7 @@ def nb_run_panel_core(
         years = min_yr
     ann_ret = ((1.0 + total_ret) ** (1.0 / years) - 1.0) if total_ret > -0.999 else -1.0
 
-    rf_bar = 0.02 / float(annual_days)
+    rf_bar = 0.0
     if dc_cnt > 1:
         n_r = dc_cnt - 1
         rets_d = np.empty(n_r, dtype=np.float64)

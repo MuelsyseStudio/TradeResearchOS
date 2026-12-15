@@ -103,8 +103,8 @@ function makeLoopbackLookup(lookupFn = dns.lookup) {
   };
 }
 
-async function readMockedFetchHop(urlStr, { headers, signal, maxBytes }) {
-  const res = await globalThis.fetch(urlStr, {
+async function readMockedFetchHop(urlStr, { headers, signal, maxBytes, fetchFn }) {
+  const res = await fetchFn(urlStr, {
     headers,
     redirect: 'manual',
     signal,
@@ -178,11 +178,12 @@ async function readPublicWebContent(rawUrl, headers = {}, options = {}) {
   const allowedLocalPorts = normalizePortSet(options.allowedLocalPorts);
   const lookupFn = typeof options.lookupFn === 'function' ? options.lookupFn : dns.lookup;
   const signal = options.signal || AbortSignal.timeout(timeoutMs);
-  const useMockedFetch =
+  const mockFetch =
     !options.lookupFn &&
     options.forceSocket !== true &&
-    typeof globalThis.fetch === 'function' &&
-    Boolean(globalThis.fetch.mock);
+    typeof options.mockFetch === 'function'
+      ? options.mockFetch
+      : null;
 
   let startedAsAllowedLoopback = false;
 
@@ -218,8 +219,8 @@ async function readPublicWebContent(rawUrl, headers = {}, options = {}) {
       }
     }
 
-    if (useMockedFetch) {
-      const mocked = await readMockedFetchHop(url.toString(), { headers, signal, maxBytes });
+    if (mockFetch) {
+      const mocked = await readMockedFetchHop(url.toString(), { headers, signal, maxBytes, fetchFn: mockFetch });
       if (mocked.redirectLocation) {
         url = new URL(mocked.redirectLocation, url);
         continue;

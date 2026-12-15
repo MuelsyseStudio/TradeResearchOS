@@ -1965,6 +1965,7 @@ async function fetchRssFeeds(cfg, sinceDate, options = {}) {
     allowTunFakeIp: policy.allowTunFakeIp,
     allowedLocalPorts: policy.allowedLocalPorts,
     ...(typeof safeTransportOpts.lookupFn === 'function' ? { lookupFn: safeTransportOpts.lookupFn } : {}),
+    ...(typeof safeTransportOpts.mockFetch === 'function' ? { mockFetch: safeTransportOpts.mockFetch } : {}),
     ...(safeTransportOpts.signal ? { signal: safeTransportOpts.signal } : {}),
     ...(safeTransportOpts.forceSocket === true ? { forceSocket: true } : {}),
   };
@@ -2057,6 +2058,7 @@ async function fetchSinglePublicUrl(rawUrl, route = 'cognition', options = {}) {
     allowTunFakeIp: policy.allowTunFakeIp,
     allowedLocalPorts: policy.allowedLocalPorts,
     ...(typeof safeTransportOpts.lookupFn === 'function' ? { lookupFn: safeTransportOpts.lookupFn } : {}),
+    ...(typeof safeTransportOpts.mockFetch === 'function' ? { mockFetch: safeTransportOpts.mockFetch } : {}),
     ...(safeTransportOpts.signal ? { signal: safeTransportOpts.signal } : {}),
     ...(safeTransportOpts.forceSocket === true ? { forceSocket: true } : {}),
   });
@@ -2638,7 +2640,9 @@ async function collectIntelBatch(options, projectRoot) {
     selectedChannels.has('wechat') ? Promise.resolve(fetchWechatArchivedItems(cfg, sinceDate)) : Promise.resolve({ items: [], errors: [] }),
     selectedChannels.has('local_folder') ? fetchLocalFolderItems(cfg, sinceDate) : Promise.resolve({ items: [], errors: [] }),
     selectedChannels.has('public_feed') ? fetchPublicFeeds(cfg, sinceDate) : Promise.resolve({ items: [], errors: [] }),
-    selectedChannels.has('rss') ? fetchRssFeeds(cfg, sinceDate) : Promise.resolve({ items: [], errors: [] }),
+    selectedChannels.has('rss')
+      ? fetchRssFeeds(cfg, sinceDate, typeof options._mockFetch === 'function' ? { mockFetch: options._mockFetch } : {})
+      : Promise.resolve({ items: [], errors: [] }),
     selectedChannels.has('xueqiu') ? fetchXueqiuIntelItems(sinceDate).catch((err) => ({ items: [], errors: [`雪球信源异常: ${err.message}`] })) : Promise.resolve({ items: [], errors: [] }),
   ]);
 

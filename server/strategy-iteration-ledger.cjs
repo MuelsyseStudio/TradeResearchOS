@@ -5,12 +5,122 @@ const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 
+const LOCK_STALE_MS = 30_000;
+const LOCK_DEFAULT_TIMEOUT_MS = 30_000;
+const SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4));
+let warnedSqliteLockFallback = false;
+
 function getDatabaseSync() {
   try {
     const mod = require('node:sqlite');
     return typeof mod?.DatabaseSync === 'function' ? mod.DatabaseSync : null;
   } catch {
     return null;
+  }
+}
+
+function sleepSyncMs(ms) {
+  const waitMs = Math.max(1, Math.min(250, Math.trunc(Number(ms) || 10)));
+  try {
+    Atomics.wait(SLEEP_ARR, 0, 0, waitMs);
+  } catch {
+    const end = Date.now() + waitMs;
+    while (Date.now() < end) {
+      // spin fallback
+    }
+  }
+}
+
+function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function tryClearStaleLock(lockPath) {
+  try {
+    const st = fs.statSync(lockPath);
+    const ageMs = Date.now() - st.mtimeMs;
+    let ownerPid = null;
+    try {
+      const content = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      ownerPid = content?.pid;
+    } catch {
+      // unparseable lock file: wait until LOCK_STALE_MS before reclaiming
+    }
+    if (ownerPid != null) {
+      if (isPidAlive(ownerPid)) return false;
+      if (ageMs < 50) return false;
+    } else if (ageMs < LOCK_STALE_MS) {
+      return false;
+    }
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function renameSyncWithRetry(src, dest) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.renameSync(src, dest);
+      return;
+    } catch (err) {
+      if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES') && attempt < 4) {
+        sleepSyncMs(10 * (attempt + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+function withFileLockFallback(target, opts, work) {
+  if (!warnedSqliteLockFallback) {
+    warnedSqliteLockFallback = true;
+    console.warn(
+      '[SRW strategy-iteration-ledger] 当前环境未启用内置 node:sqlite，已降级为原子文件锁（.lock）保障跨进程互斥。'
+    );
+  }
+  const lockPath = target + '.lock';
+  const timeoutMs = Math.max(50, Number(opts?.lockTimeoutMs) || LOCK_DEFAULT_TIMEOUT_MS);
+  const deadline = Date.now() + timeoutMs;
+  let fd = null;
+  while (fd === null) {
+    try {
+      fd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }), 'utf8');
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        tryClearStaleLock(lockPath);
+        if (Date.now() >= deadline) {
+          fail('LEDGER_LOCK_TIMEOUT', '策略迭代台账文件锁获取超时', 503);
+        }
+        sleepSyncMs(12);
+        continue;
+      }
+      throw err;
+    }
+  }
+  try {
+    return work();
+  } finally {
+    try {
+      if (fd !== null) fs.closeSync(fd);
+    } catch {
+      // ignore close errors
+    }
+    try {
+      fs.rmSync(lockPath, { force: true });
+    } catch {
+      // ignore unlock errors
+    }
   }
 }
 const universeAliases = new Map(Object.entries(require('./routes/universe-scope-aliases.json')));
@@ -81,20 +191,30 @@ function getFamily(id, opts) {
 function mutate(opts, fn) {
   const target = file(opts);
   fs.mkdirSync(path.dirname(target), { recursive: true });
+  const runWrite = () => {
+    const tmp = target + '.' + randomUUID() + '.tmp';
+    try {
+      const families = listFamilies(opts);
+      const value = fn(families);
+      fs.writeFileSync(tmp, JSON.stringify({ families }), { flag: 'wx', flush: true });
+      renameSyncWithRetry(tmp, target);
+      return value;
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+  };
   const DatabaseSync = getDatabaseSync();
-  const db = DatabaseSync ? new DatabaseSync(target + '.gate') : null;
-  const tmp = target + '.' + randomUUID() + '.tmp';
+  if (!DatabaseSync) {
+    return withFileLockFallback(target, opts, runWrite);
+  }
+  const db = new DatabaseSync(target + '.gate');
   try {
-    if (db) db.exec('PRAGMA busy_timeout=30000; BEGIN IMMEDIATE');
-    const families = listFamilies(opts);
-    const value = fn(families);
-    fs.writeFileSync(tmp, JSON.stringify({ families }), { flag: 'wx', flush: true });
-    fs.renameSync(tmp, target);
-    if (db) db.exec('COMMIT');
+    db.exec('PRAGMA busy_timeout=30000; BEGIN IMMEDIATE');
+    const value = runWrite();
+    db.exec('COMMIT');
     return value;
   } finally {
-    fs.rmSync(tmp, { force: true });
-    if (db) db.close();
+    db.close();
   }
 }
 function canonicalUniverseScopeId(id) {

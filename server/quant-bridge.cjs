@@ -438,11 +438,11 @@ const BUILTIN_TEMPLATE_META = {
   rsi_rebound: {
     id: 'builtin_rsi_rebound',
     file: 'rsi_rebound.py',
-    name: 'RSI 超卖反弹',
+    name: 'RSI 超卖反弹 (带止损/趋势退出)',
     market: 'CN',
-    description: 'RSI(14) 不高于 30 时买入，不低于 72 时平仓。90% 目标总仓按可用持仓名额等分。',
+    description: 'RSI(14) 不高于 30 时买入，不低于 72 时平仓；内置 8% 硬止损与跌破 MA60 趋势止损退出，防止单边熊市深套。',
     cardRefs: ['054', '055'],
-    defaultParams: { rsi_period: 14, oversold: 30, overbought: 72, trend_ma: 60, weight: 0.45 },
+    defaultParams: { rsi_period: 14, oversold: 30, overbought: 72, trend_ma: 60, stop_loss_pct: 0.08, trend_exit: true, weight: 0.45 },
   },
   bias_2n_stop: {
     id: 'builtin_bias_2n_stop',
@@ -452,6 +452,24 @@ const BUILTIN_TEMPLATE_META = {
     description: '收盘站上走平或上行的 MA20、不低于 MA5，且 MA5 乖离不超过 8% 时买入。2×ATR(14) 跟踪止损，乖离达到 15% 或跌破 MA20 时退出。90% 目标总仓按可用持仓名额等分。',
     cardRefs: ['053', '054', '061', '196'],
     defaultParams: { ma_trend: 20, ma5_bias_max: 8, ma5_bias_take_profit: 15, atr_mult: 2, weight: 0.40 },
+  },
+  trend_filter_200: {
+    id: 'builtin_trend_filter_200',
+    file: 'trend_filter_200.py',
+    name: '200日均线趋势过滤',
+    market: 'CN',
+    description: '收盘站上 MA200 时顺势持有，跌破 MA200 时空仓避险；低换手、强回撤控制。单标运行建议调高单票仓位上限。',
+    cardRefs: ['053', '062'],
+    defaultParams: { trend_ma: 200, weight: 0.95 },
+  },
+  vol_targeted_trend: {
+    id: 'builtin_vol_targeted_trend',
+    file: 'vol_targeted_trend.py',
+    name: '目标波动率趋势择时 (MA200 + 12% Vol)',
+    market: 'CN',
+    description: '仅在收盘站上 MA200 时持仓，按近 20 日实现波动率动态缩放至 12% 年化目标波动率（10% 缓冲带降换手），兼顾趋势收益与极端回撤控制。',
+    cardRefs: ['001', '053', '061'],
+    defaultParams: { trend_ma: 200, vol_window: 20, target_annual_vol: 0.12, max_weight: 0.95, rebalance_band: 0.10 },
   },
 };
 

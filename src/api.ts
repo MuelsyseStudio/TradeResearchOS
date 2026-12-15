@@ -1864,7 +1864,7 @@ export const api = {
       body: JSON.stringify({ code }),
     }),
   getStockFullscreenDossier: (q: string, tf: KlineTimeframe = 'day') =>
-    requestJson<any>(`/api/short-term/stock-dossier?q=${encodeURIComponent(q)}&tf=${encodeURIComponent(tf)}`),
+    requestJson<any>(`/api/stock/dossier?q=${encodeURIComponent(q)}&tf=${encodeURIComponent(tf)}`),
   analyzeChartVision: (payload: {
     secid?: string;
     query?: string;
@@ -3097,7 +3097,57 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  // Open API / Stdio MCP 令牌管理（仅本机工作台同源上下文）
+  listOpenApiTokens: (includeRevoked = true) =>
+    requestJson<{
+      ok: boolean;
+      workspaceId: string;
+      grants: OpenApiTokenGrant[];
+      workspaceRoot?: string;
+      mcpEntry?: string;
+      draftEnabled?: boolean;
+    }>(`/api/open/v1/tokens?includeRevoked=${includeRevoked ? 'true' : 'false'}`, {
+      headers: getWorkspaceHeaders(),
+    }),
+
+  issueOpenApiToken: (payload: { label?: string; scopes: string[]; ttlSeconds?: number }) =>
+    requestJson<{
+      ok: boolean;
+      token: string;
+      grant: OpenApiTokenGrant;
+    }>('/api/open/v1/tokens', {
+      method: 'POST',
+      headers: getWorkspaceHeaders(),
+      body: JSON.stringify(payload),
+    }),
+
+  revokeOpenApiToken: (tokenId: string, reason = 'revoked_from_workbench_ui') =>
+    requestJson<{
+      ok: boolean;
+      grant?: OpenApiTokenGrant;
+    }>(`/api/open/v1/tokens/${encodeURIComponent(tokenId)}/revoke`, {
+      method: 'POST',
+      headers: getWorkspaceHeaders(),
+      body: JSON.stringify({ reason }),
+    }),
 };
+
+export interface OpenApiTokenGrant {
+  tokenId: string;
+  tokenPrefix: string;
+  emailPrincipal: string;
+  workspaceId: string;
+  workspaceRoot?: string | null;
+  scopes: string[];
+  label: string;
+  issuedAt: string;
+  expiresAt: string;
+  revokedAt: string | null;
+  revokedReason?: string | null;
+  approvalState?: string;
+  expired?: boolean;
+}
 
 export * as phase1Client from './services/phase1-client';
 export { quantV2 } from './services/quant-v2-client';

@@ -19,7 +19,7 @@ def compute_performance_metrics(
     total_fees: float,
     total_turnover: float,
     annual_days: int = 252,
-    risk_free_rate: float = 0.02,
+    risk_free_rate: float = 0.0,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Compute comprehensive metrics + Year×Month return heatmap rows."""
     if not equity_curve:
@@ -31,11 +31,16 @@ def compute_performance_metrics(
                 "excessReturnPct": None,
                 "sharpeRatio": 0.0,
                 "sortinoRatio": 0.0,
+                "riskFreeRate": round(float(risk_free_rate), 4),
                 "maxDrawdownPct": 0.0,
                 "maxDrawdownStart": None,
                 "maxDrawdownEnd": None,
                 "calmarRatio": 0.0,
                 "winRatePct": 0.0,
+                "avgWin": 0.0,
+                "avgLoss": 0.0,
+                "avgWinPct": 0.0,
+                "avgLossPct": 0.0,
                 "profitLossRatio": 0.0,
                 "tradeCount": 0,
                 "closedTradeCount": 0,
@@ -105,6 +110,10 @@ def compute_performance_metrics(
     win_rate = (len(wins) / len(closed) * 100.0) if closed else 0.0
     avg_win = float(np.mean([t.pnl for t in wins])) if wins else 0.0
     avg_loss = abs(float(np.mean([t.pnl for t in losses]))) if losses else 0.0
+    win_pcts = [float(t.pnlPct) for t in wins if t.pnlPct is not None]
+    loss_pcts = [abs(float(t.pnlPct)) for t in losses if t.pnlPct is not None]
+    avg_win_pct = float(np.mean(win_pcts)) if win_pcts else 0.0
+    avg_loss_pct = float(np.mean(loss_pcts)) if loss_pcts else 0.0
     pl_ratio = (avg_win / avg_loss) if avg_loss > 1e-9 else (avg_win if avg_win > 0 else 0.0)
 
     avg_eq = float(np.mean(equities)) if len(equities) > 0 else initial_cash
@@ -152,11 +161,16 @@ def compute_performance_metrics(
         "excessReturnPct": round(excess_ret * 100.0, 2) if excess_ret is not None else None,
         "sharpeRatio": round(sharpe, 2),
         "sortinoRatio": round(sortino, 2),
+        "riskFreeRate": round(float(risk_free_rate), 4),
         "maxDrawdownPct": round(max_dd * 100.0, 2),
         "maxDrawdownStart": dates[peak_idx] if dates else None,
         "maxDrawdownEnd": dates[min_dd_idx] if dates else None,
         "calmarRatio": round(calmar, 2),
         "winRatePct": round(win_rate, 2),
+        "avgWin": round(avg_win, 2),
+        "avgLoss": round(avg_loss, 2),
+        "avgWinPct": round(avg_win_pct, 2),
+        "avgLossPct": round(avg_loss_pct, 2),
         "tradePnlBasis": "round_trip_net",
         "profitLossRatio": round(pl_ratio, 2),
         "tradeCount": len(trades),

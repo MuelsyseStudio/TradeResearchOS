@@ -758,6 +758,24 @@ export const BacktestReportView: React.FC<BacktestReportViewProps> = ({ run, com
               <span>撮合：<b>{run.meta.matchMode === 'next_open' ? '次日开盘 (零未来函数)' : '当日收盘'}</b></span>
               <span>初始资金：<b className="mono">{fmtMoney(run.meta.initialCash, cur)}</b></span>
               <span>基准：<b className="mono">{run.meta.benchmark || '-'}</b></span>
+              {typeof run.meta.risk?.maxPositionPct === 'number' && (
+                <span>
+                  单票仓位上限：
+                  <b className="mono">{(run.meta.risk.maxPositionPct * 100).toFixed(0)}%</b>
+                  {(run.meta.symbols?.length ?? 0) === 1 && run.meta.risk.maxPositionPct < 0.9 && (
+                    <span
+                      style={{
+                        marginLeft: 4,
+                        color: 'var(--amber)',
+                        fontWeight: 600,
+                      }}
+                      title="单标的回测受单票上限约束，实际收益与最大回撤均按该仓位比例缩放"
+                    >
+                      （单标仓位受限，收益/回撤已按上限缩放）
+                    </span>
+                  )}
+                </span>
+              )}
               <span>数据源：<b className="mono">{(run.meta.sources || []).join(', ') || '本地行情仓'}</b></span>
               {run.meta.calcEngineVersion && (
                 <span>引擎口径：<b className="mono">{run.meta.calcEngineVersion}</b></span>
@@ -783,6 +801,11 @@ export const BacktestReportView: React.FC<BacktestReportViewProps> = ({ run, com
                 </span>
               )}
             </div>
+            {run.meta.benchmarkFallbackReason && (
+              <p style={{ margin: '6px 0 0', fontSize: 12, color: 'var(--amber)' }}>
+                基准提示：{run.meta.benchmarkFallbackReason}
+              </p>
+            )}
             {m.benchmarkCoverage && (
               <p style={{ margin: '6px 0 0', fontSize: 12, color: 'var(--text-secondary)' }}>
                 基准行情覆盖 {m.benchmarkCoverage.observed}/{m.benchmarkCoverage.total} 根
@@ -902,13 +925,16 @@ export const BacktestReportView: React.FC<BacktestReportViewProps> = ({ run, com
           {
             label: '夏普 / 索提诺',
             val: `${m.sharpeRatio.toFixed(2)} / ${m.sortinoRatio.toFixed(2)}`,
-            sub: `卡玛比率 ${m.calmarRatio.toFixed(2)}`,
+            sub: `卡玛 ${m.calmarRatio.toFixed(2)} · Rf ${((m.riskFreeRate ?? 0) * 100).toFixed(1)}%`,
             tone: 'var(--navy)',
           },
           {
             label: '胜率 / 盈亏比',
             val: `${m.winRatePct.toFixed(1)}% / ${m.profitLossRatio.toFixed(2)}`,
-            sub: `${m.closedTradeCount} 笔平仓 · ${m.tradePnlBasis ? '已扣双边费用' : '历史归档口径'}`,
+            sub:
+              m.avgWin != null && m.avgLoss != null
+                ? `均盈 +${fmtMoney(m.avgWin, cur)}${m.avgWinPct ? ` (+${m.avgWinPct.toFixed(1)}%)` : ''} · 均亏 -${fmtMoney(m.avgLoss, cur)}${m.avgLossPct ? ` (-${m.avgLossPct.toFixed(1)}%)` : ''} · ${m.closedTradeCount} 笔`
+                : `${m.closedTradeCount} 笔平仓 · ${m.tradePnlBasis ? '已扣双边费用' : '历史归档口径'}`,
             tone: 'var(--text-primary)',
           },
           {

@@ -26,12 +26,13 @@
   },
   "scripts": {
     "dev": "vite",
-    "server": "node server/index.cjs",
+    "server": "node --env-file-if-exists=.env server/index.cjs",
     "server:dev": "node -e \"process.env.SRW_DEV_ORIGIN='1'; require('./server/index.cjs')\"",
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build-edition.cjs open_source --research-only",
-    "start": "node server/index.cjs",
+    "start": "node --env-file-if-exists=.env server/index.cjs",
     "test": "node --test server/oss-research-lite.test.cjs server/bot-news-stream-push.test.cjs",
+    "test:all": "node scripts/run-all-tests.cjs",
     "test:security": "node server/security-cors.test.cjs",
     "test:kb": "node server/kb-v2.test.cjs",
     "test:memory": "node server/agent-memory.test.cjs"

@@ -17,22 +17,33 @@ def cmd_doctor(args):
     data_dir = Path(args.data_dir).expanduser().resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
     db_path = data_dir / "duckdb" / "market.duckdb"
-    required = ["duckdb", "numpy", "pandas", "requests"]
+    required = ["duckdb", "numpy", "pandas", "requests", "beautifulsoup4"]
     if os.environ.get("SRW_RESEARCH_DISTRIBUTION") == "1":
         required.extend(["baostock", "yfinance"])
     elif is_cn_commercial_edition():
         required.append("baostock")
     dependencies = {}
-    for name in ("duckdb", "numpy", "pandas", "requests", "baostock", "yfinance", "pytest"):
+    probe_specs = (
+        ("duckdb", "duckdb"),
+        ("numpy", "numpy"),
+        ("pandas", "pandas"),
+        ("requests", "requests"),
+        ("beautifulsoup4", "bs4"),
+        ("lxml", "lxml"),
+        ("baostock", "baostock"),
+        ("yfinance", "yfinance"),
+        ("pytest", "pytest"),
+    )
+    for dist_name, module_name in probe_specs:
         try:
-            importlib.import_module(name)
+            importlib.import_module(module_name)
             try:
-                version = importlib.metadata.version(name)
+                version = importlib.metadata.version(dist_name)
             except importlib.metadata.PackageNotFoundError:
                 version = "installed"
-            dependencies[name] = {"installed": True, "version": version}
+            dependencies[dist_name] = {"installed": True, "version": version}
         except Exception:
-            dependencies[name] = {"installed": False, "version": None}
+            dependencies[dist_name] = {"installed": False, "version": None}
     # Optional heavy accelerators: probe via find_spec + metadata to keep `doctor` sub-second
     for name in ("numba", "torch", "cupy"):
         try:

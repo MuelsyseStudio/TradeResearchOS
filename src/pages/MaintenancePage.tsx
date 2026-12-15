@@ -30,6 +30,7 @@ import { api, createCombinedTimeoutSignal, getWorkspaceHeaders } from '../api';
 import { useI18n } from '../i18n';
 import { sanitizeDisplayText } from '../utils/sanitizeDisplayText';
 import { WorkspaceRecoveryBanner } from '../components/WorkspaceRecoveryBanner';
+import { OpenApiMcpPanel } from '../components/OpenApiMcpPanel';
 import { usePaneActive } from '../components/KeepAlivePane';
 import {
   commitBackupVolumeRestore,
@@ -1508,6 +1509,13 @@ export const MaintenancePage: React.FC<MaintenancePageProps> = ({
             </div>
           </section>
         )}
+
+        {/* Open API / Stdio MCP 与 CLI 统一接入中心 */}
+        <OpenApiMcpPanel
+          projectRoot={workspace.paths.projectRoot}
+          isActive={effectiveActive}
+          onToast={onToast}
+        />
 
         {/* 机构级结构化操作审计日志时间线（audit-trail.local.jsonl） */}
         <div className="panel">

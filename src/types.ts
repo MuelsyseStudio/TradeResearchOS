@@ -3561,11 +3561,16 @@ export interface BacktestMetrics {
   excessReturnPct: number | null;
   sharpeRatio: number;
   sortinoRatio: number;
+  riskFreeRate?: number;
   maxDrawdownPct: number;
   maxDrawdownStart: string;
   maxDrawdownEnd: string;
   calmarRatio: number;
   winRatePct: number;
+  avgWin?: number;
+  avgLoss?: number;
+  avgWinPct?: number;
+  avgLossPct?: number;
   profitLossRatio: number;
   tradeCount: number;
   closedTradeCount: number;
@@ -3955,6 +3960,11 @@ export interface BacktestRunMeta extends QuantSnapshotDisclosure {
   matchMode: 'next_open' | 'close';
   initialCash: number;
   benchmark: string;
+  benchmarkFallbackReason?: string | null;
+  riskFreeRate?: number;
+  warmupPeriod?: number;
+  warmupBarsPreloaded?: number;
+  effectiveWarmupBarsSkipped?: number;
   sources: string[];
   gapWarnings: BacktestGapWarning[];
   listingCoverage?: BacktestListingCoverage;

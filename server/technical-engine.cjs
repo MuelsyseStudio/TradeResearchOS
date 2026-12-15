@@ -2106,9 +2106,9 @@ const {
 
 async function analyzeSecurityTechnicals(rawQueryOrSecid, timeframe = 'day') {
   const input = String(rawQueryOrSecid || '').trim();
-  if (!input) throw new Error('请输入标的名称、代码或 secid');
+  if (!input) throw Object.assign(new Error('请输入标的名称、代码或 secid'), { statusCode: 400, code: 'MISSING_QUERY' });
   if (isUnsupportedAssetSecid(input)) {
-    throw new Error('当前版本不支持该资产类型');
+    throw Object.assign(new Error('当前版本不支持该资产类型'), { statusCode: 400, code: 'UNSUPPORTED_ASSET' });
   }
   const tf = String(timeframe).trim().toLowerCase();
   if (!SUPPORTED_KLINE_TIMEFRAMES.includes(tf)) {
@@ -2124,7 +2124,7 @@ async function analyzeSecurityTechnicals(rawQueryOrSecid, timeframe = 'day') {
     secid = input;
     const inferred = inferMarketMetaFromSecid(secid);
     if (!cryptoEnabled && inferred.marketKind === 'CRYPTO') {
-      throw new Error('当前版本不支持该资产类型');
+      throw Object.assign(new Error('当前版本不支持该资产类型'), { statusCode: 400, code: 'UNSUPPORTED_ASSET' });
     }
     targetMeta = {
       secid,

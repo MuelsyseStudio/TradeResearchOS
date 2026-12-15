@@ -24,6 +24,14 @@ const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const { URL } = require('node:url');
 const { spawn } = require('node:child_process');
+{
+  const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
+  if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 13)) {
+    console.warn(
+      `[SRW startup] 检测到 Node.js v${process.versions.node}（推荐使用 >= 22.13.0 以获得原生 node:sqlite 支持）；当前将以降级模式启动。`
+    );
+  }
+}
 const { onlineEdition, bakedUrl, bakedProject, createOnlineApprovalGate } = require('./online-approval.cjs');
 const { sessionMonitor } = require('./online-approval-page.cjs');
 
@@ -1344,6 +1352,31 @@ function withReadonlyTimeout(promise, ms = 4000) {
   ]).finally(() => clearTimeout(timer));
 }
 
+const DEFAULT_UPSTREAM_TIMEOUT_MS = Math.max(
+  3000,
+  Math.min(60000, Number(process.env.SRW_UPSTREAM_TIMEOUT_MS) || 15000)
+);
+
+function withUpstreamTimeout(promise, label, ms = DEFAULT_UPSTREAM_TIMEOUT_MS) {
+  let timer;
+  const guarded = Promise.resolve().then(() => promise);
+  guarded.catch(() => {});
+  return Promise.race([
+    guarded,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(
+          Object.assign(
+            new Error(`${label} 上游数据源响应超时（>${Math.round(ms / 1000)}s），请稍后重试或检查网络连接`),
+            { statusCode: 504, code: 'UPSTREAM_TIMEOUT', errorCode: 'UPSTREAM_TIMEOUT' }
+          )
+        );
+      }, ms);
+      if (typeof timer.unref === 'function') timer.unref();
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 function extractCutoffHHMM(cutoff, fallbackHHMM) {
   const s = String(cutoff || '').trim();
   const isoMatch = /^\d{4}-\d{2}-\d{2}T(\d{2}:\d{2})/.exec(s);
@@ -2094,6 +2127,20 @@ const server = http.createServer(async (req, res) => {
           code: 'EDITION_FEATURE_DISABLED',
           errorCode: 'EDITION_FEATURE_DISABLED',
           error: '国内商业版不提供全市场实时选股功能，请使用本地历史数据回测实验室进行策略研究验证',
+        },
+        req
+      );
+    }
+
+    if (!edCur.features.shortTermMode && pathname.startsWith('/api/short-term/')) {
+      return sendJson(
+        res,
+        403,
+        {
+          ok: false,
+          code: 'SHORT_TERM_MODULE_DISABLED',
+          errorCode: 'SHORT_TERM_MODULE_DISABLED',
+          error: '当前投研精简版已关闭短线作战模块接口；个股全屏档案请使用 /api/stock/dossier',
         },
         req
       );
@@ -4681,7 +4728,7 @@ ${JSON.stringify(memberCards, null, 2)}
       return sendJson(res, 200, togglePinTheme(body?.code || ''));
     }
 
-    if (pathname === '/api/short-term/stock-dossier' && req.method === 'GET') {
+    if ((pathname === '/api/stock/dossier' || pathname === '/api/short-term/stock-dossier') && req.method === 'GET') {
       const q = parsedUrl.searchParams.get('q') || parsedUrl.searchParams.get('secid') || '';
       const tf = parsedUrl.searchParams.get('tf') || 'day';
       const accountType = parsedUrl.searchParams.get('accountType') || 'real';
@@ -4755,9 +4802,21 @@ ${JSON.stringify(memberCards, null, 2)}
       const category = parsedUrl.searchParams.get('category') || 'all';
       const forceRefresh = parsedUrl.searchParams.get('refresh') === '1';
       try {
-        return sendJson(res, 200, await fetchEtfFlowDashboard({ category, forceRefresh }));
+        return sendJson(
+          res,
+          200,
+          await withUpstreamTimeout(fetchEtfFlowDashboard({ category, forceRefresh }), 'ETF 资金看板')
+        );
       } catch (err) {
-        return sendJson(res, err?.statusCode === 409 ? 409 : 500, { ok: false, error: err?.message || 'ETF 看板加载失败' });
+        const status =
+          Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600
+            ? err.statusCode
+            : 500;
+        return sendJson(res, status, {
+          ok: false,
+          ...(err?.code ? { code: err.code } : {}),
+          error: err?.message || 'ETF 看板加载失败',
+        });
       }
     }
 
@@ -6936,12 +6995,15 @@ ${JSON.stringify(memberCards, null, 2)}
           error: '历史回溯模式下必须提供有效截面日期 asOfDate',
         }, req);
       }
-      const result = await getMarketTempSummary(
-        {
-          asOfDate: rawAsOf || undefined,
-          force,
-        },
-        replayOpts.replayActive ? { isReplaying: true } : {}
+      const result = await withUpstreamTimeout(
+        getMarketTempSummary(
+          {
+            asOfDate: rawAsOf || undefined,
+            force,
+          },
+          replayOpts.replayActive ? { isReplaying: true } : {}
+        ),
+        '市场温度汇总'
       );
       return sendJson(res, result?.ok === false ? 400 : 200, result, req);
     }

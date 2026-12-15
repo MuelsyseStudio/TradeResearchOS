@@ -45,7 +45,7 @@ def _recovery_days(equity):
 
 def compute_pro_metrics(equity_curve, holdings_history=None, *, total_turnover=0.0, total_impact_cost=0.0,
                         total_short_borrow_fee=0.0, retried_fills_count=0, expired_retry_count=0,
-                        annual_days=252, risk_free_rate=0.02):
+                        annual_days=252, risk_free_rate=0.0):
     equity = np.asarray([row["equity"] for row in equity_curve], dtype=float)
     benchmark = np.asarray([row.get("benchmarkNav") for row in equity_curve], dtype=float)
     rets = safe_divide(equity[1:], np.where(equity[:-1] > 0, equity[:-1], np.nan)) - 1

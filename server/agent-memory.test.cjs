@@ -43,8 +43,10 @@ const { exportFullBackupZip, importFullBackupZip, parseZipBuffer } = require('./
 const { addTrades } = require('./trade-ledger.cjs');
 const { getBotState } = require('./slime-bot.cjs');
 
+let total = 0;
 let passed = 0;
 async function runTest(name, fn) {
+  total += 1;
   try {
     await fn();
     passed += 1;
@@ -610,7 +612,7 @@ async function main() {
       assert.deepEqual(fs.readFileSync(coreMdPath), originalCore);
     });
 
-    console.log(`\nALL ${passed}/11 SRW AGENT MEMORY TESTS PASSED!`);
+    console.log(`\nALL ${passed}/${total} SRW AGENT MEMORY TESTS PASSED!`);
   } finally {
     try {
       fs.rmSync(sandboxRoot, { recursive: true, force: true });

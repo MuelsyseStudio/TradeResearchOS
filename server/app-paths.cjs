@@ -34,12 +34,14 @@ function notifyWorkspaceChanged() {
 const APP_ROOT = path.resolve(__dirname, '..');
 const DEFAULT_PROJECT_ROOT = path.resolve(APP_ROOT, '..');
 const LOCAL_FALLBACK_DATA_DIR = path.join(APP_ROOT, 'data');
+const ALLOW_PARENT_WORKSPACE_FALLBACK = false;
+const DEFAULT_STATE_SUBDIR = 'data';
 const ENV_DATA_DIR = process.env.SRW_DATA_DIR ? path.resolve(process.env.SRW_DATA_DIR) : null;
 const ENV_STATE_DIR = process.env.SRW_STATE_DIR ? path.resolve(process.env.SRW_STATE_DIR) : null;
 const IS_PORTABLE_MODE = Boolean(ENV_DATA_DIR);
 
 // 状态文件存放目录（ai-config.local.json / trade-ledger.local.json / backups / jobs_cache 等）
-const BASE_STATE_DIR = ENV_STATE_DIR || ENV_DATA_DIR || APP_ROOT;
+const BASE_STATE_DIR = ENV_STATE_DIR || ENV_DATA_DIR || (DEFAULT_STATE_SUBDIR ? path.join(APP_ROOT, DEFAULT_STATE_SUBDIR) : APP_ROOT);
 const PROFILE_FILE = path.join(BASE_STATE_DIR, 'workspace-profile.local.json');
 const STARTER_TEMPLATE_DIR = path.join(APP_ROOT, 'templates', 'starter-workspace');
 
@@ -144,9 +146,13 @@ function ensureDir(dirPath) {
 const PORTABLE_DATA_MARKER = '__PORTABLE_DATA__';
 const SUB_WS_PREFIX = '__SUB_WS__:';
 
+function isParentWorkspaceFallbackAllowed() {
+  return ALLOW_PARENT_WORKSPACE_FALLBACK || process.env.SRW_ALLOW_PARENT_WORKSPACE === '1';
+}
+
 function getDefaultProjectRoot() {
   if (ENV_DATA_DIR) return ENV_DATA_DIR;
-  if (hasThreeLibraries(DEFAULT_PROJECT_ROOT)) return DEFAULT_PROJECT_ROOT;
+  if (isParentWorkspaceFallbackAllowed() && hasThreeLibraries(DEFAULT_PROJECT_ROOT)) return DEFAULT_PROJECT_ROOT;
   return LOCAL_FALLBACK_DATA_DIR;
 }
 
@@ -191,7 +197,7 @@ function loadProfile() {
         // 便携版跨目录升级防脑裂：若已复制 data/ 到新版目录，且旧 profile 里存的是外部绝对路径，自动识别并优先采用当前 data/ 目录（除非是当前目录内的子空间）
         let finalActive = decodedActive;
         if (IS_PORTABLE_MODE && raw.activeProjectRoot && raw.activeProjectRoot !== PORTABLE_DATA_MARKER && !String(raw.activeProjectRoot).startsWith(SUB_WS_PREFIX)) {
-          const defRoot = path.resolve(ENV_DATA_DIR || DEFAULT_PROJECT_ROOT);
+          const defRoot = path.resolve(getDefaultProjectRoot());
           const relToState = path.relative(path.resolve(BASE_STATE_DIR), decodedActive || '');
           const isInsideState = relToState && !relToState.startsWith('..') && !path.isAbsolute(relToState);
           if (!isInsideState && hasThreeLibraries(defRoot) && /[/\\]data[/\\]?$/i.test(String(raw.activeProjectRoot))) {
@@ -322,7 +328,7 @@ function getActiveProjectRoot() {
     }
     return ENV_DATA_DIR;
   }
-  if (hasThreeLibraries(DEFAULT_PROJECT_ROOT)) {
+  if (isParentWorkspaceFallbackAllowed() && hasThreeLibraries(DEFAULT_PROJECT_ROOT)) {
     return DEFAULT_PROJECT_ROOT;
   }
   // 开源独立克隆或首次无上级三库目录启动：自动在 ./data/ 初始化标准示例三库，做到 clone 即用
@@ -387,7 +393,7 @@ function getActiveProjectRootReadOnly() {
   if (ENV_DATA_DIR) {
     return ENV_DATA_DIR;
   }
-  if (hasThreeLibraries(DEFAULT_PROJECT_ROOT)) {
+  if (isParentWorkspaceFallbackAllowed() && hasThreeLibraries(DEFAULT_PROJECT_ROOT)) {
     return DEFAULT_PROJECT_ROOT;
   }
   return LOCAL_FALLBACK_DATA_DIR;

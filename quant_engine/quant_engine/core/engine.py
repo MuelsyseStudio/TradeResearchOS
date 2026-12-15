@@ -1252,6 +1252,7 @@ def run_backtest_core(
     membership=None,
     closed_history=None,
     warmup_period: int = 0,
+    risk_free_rate: float = 0.0,
     allow_adjusted_execution: bool = False,
     fabric_backing: _FabricEventBacking | None = None,
     bench_map_override: dict[str, float] | None = None,
@@ -1292,6 +1293,7 @@ def run_backtest_core(
     execution_bars: dict[str, _ExecutionBars] = {}
     unavailable_summary: dict[str, dict[str, Any]] = {}
     all_dts: set[str] = set()
+    pre_start_dts: set[str] = set()
     if fabric_backing is not None:
         unavailable_summary = dict(fabric_backing.unavailable_summary)
         all_dts.update(fabric_backing.eval_observed_dts)
@@ -1331,6 +1333,8 @@ def run_backtest_core(
                 norm_bars[sym] = _signal_bars(w)
                 execution_bars[sym] = _ExecutionBars(w, dates, meta_map.get(sym))
             all_dts.update(dates[first:stop])
+            if first > 0:
+                pre_start_dts.update(dates[:first])
 
     eval_timeline = list(timeline) if timeline else sorted(all_dts)
     if not eval_timeline or not all_dts:
@@ -1341,8 +1345,10 @@ def run_backtest_core(
     if not bench_map and benchmark_df is not None and not benchmark_df.empty:
         b_col = "dt" if "dt" in benchmark_df.columns else ("bar_time" if "bar_time" in benchmark_df.columns else "trade_date")
         px_col = "signal_close" if "signal_close" in benchmark_df.columns else "close"
+        is_daily_bench = bar_freq == "1d" or b_col == "trade_date"
         for b_dt, b_px_v in zip(benchmark_df[b_col].astype(str), benchmark_df[px_col].to_numpy(dtype=np.float64)):
-            bench_map[b_dt] = float(b_px_v)
+            key_dt = b_dt[:10] if (is_daily_bench and len(b_dt) >= 10) else b_dt
+            bench_map[key_dt] = float(b_px_v)
 
     bars_today: Any = (
         _LazyFabricDayBars(fabric_backing, broker.retired_symbols)
@@ -1409,6 +1415,8 @@ def run_backtest_core(
 
     prior_factors: dict[str, tuple[float, str]] = {}
     warmup_bars = max(0, int(warmup_period or 0))
+    pre_start_bars = int(fabric_backing.eval_start) if fabric_backing is not None else len(pre_start_dts)
+    effective_warmup_bars = max(0, warmup_bars - pre_start_bars)
     _has_card174 = bool(r_cfg.enable_card174_guard and r_cfg.regulatory_blacklist)
     _can_fast_max_hold = (
         _can_noop_skip
@@ -1898,7 +1906,7 @@ def run_backtest_core(
 
         # 4. Run risk exits + user strategy on_bar(ctx, dt)
         risk_exits = risk_mgr.check_position_exits(broker, dt, bars_today, atr_map)
-        if dt not in tail and step_idx >= warmup_bars:
+        if dt not in tail and step_idx >= effective_warmup_bars:
             on_bar_fn(ctx, dt)
         strategy_orders = ctx._pop_orders()
         new_batch_buys = ctx._pop_batch_buys() if _batch_orders_enabled else []
@@ -2086,6 +2094,7 @@ def run_backtest_core(
         total_fees=broker.total_fees,
         total_turnover=broker.total_turnover,
         annual_days=prof.annual_trading_days,
+        risk_free_rate=risk_free_rate,
     )
 
     return {
@@ -2113,6 +2122,8 @@ def run_backtest_core(
             "calendarMode": prof.calendar_mode,
         },
         "benchmarkSymbol": benchmark_symbol,
+        "warmupBarsPreloaded": pre_start_bars,
+        "effectiveWarmupBarsSkipped": effective_warmup_bars,
         "executionUnavailable": unavailable_summary,
         "allowAdjustedExecution": allow_adjusted_execution,
     }
@@ -2905,7 +2916,11 @@ def _run_backtest_spec(spec: dict[str, Any], out_path: Path | None, resources: E
     emit_progress(4, f"只读加载 DuckDB ({market}, {len(symbols)} 候选标的, 模式={universe_mode})...")
 
     query_syms = list(dict.fromkeys([*symbols, *([benchmark_sym] if benchmark_sym else [])]))
-    warm_start = (pd.Timestamp(start_date) - pd.DateOffset(years=1)).date().isoformat()
+    spec_warmup_hint = max(0, int(spec.get("warmupPeriod") or 0))
+    if spec_warmup_hint > 220:
+        warm_start = (pd.Timestamp(start_date) - pd.DateOffset(days=int(spec_warmup_hint * 1.7) + 45)).date().isoformat()
+    else:
+        warm_start = (pd.Timestamp(start_date) - pd.DateOffset(years=1)).date().isoformat()
 
     frequencies = {}
 
@@ -3169,8 +3184,12 @@ def _run_backtest_spec(spec: dict[str, Any], out_path: Path | None, resources: E
                         for sym in symbols if sym not in bars_by_symbol]
 
     emit_progress(20, "已核对行情覆盖，开始准备撮合")
-    if not benchmark_sym:
-        if fabric_backing is not None and symbols:
+    explicit_benchmark = bool(str(spec.get("benchmark") or "").strip())
+    benchmark_missing = (benchmark_df is None or benchmark_df.empty) and not bench_map_override
+    benchmark_fallback_reason = None
+    if (not benchmark_sym or (not explicit_benchmark and benchmark_missing)) and symbols:
+        requested_benchmark = benchmark_sym
+        if fabric_backing is not None:
             first_sym = symbols[0]
             j0 = fabric_backing.sym_to_pos.get(first_sym)
             cj0 = int(fabric_backing.col_idx[j0]) if j0 is not None else -1
@@ -3181,10 +3200,14 @@ def _run_backtest_spec(spec: dict[str, Any], out_path: Path | None, resources: E
                     p0 = c0[f0] * fabric_backing.scale_mat[f0, cj0] if (fabric_backing.scale_mat is not None and fabric_backing.force_unit[j0] == 0) else c0[f0]
                     bench_map_override = {fabric_backing.dates[r]: float(px) for r, px in zip(f0.tolist(), p0.tolist())}
                     benchmark_sym = f"{first_sym} (买入持有)"
+                    if requested_benchmark:
+                        benchmark_fallback_reason = f"默认基准 {requested_benchmark} 缺少本地行情，已自动回退为 {first_sym} 买入持有"
         elif symbols[0] in bars_by_symbol:
             # Fallback benchmark to buy-and-hold of first target symbol (e.g. FUT / single stock without index)
             benchmark_df = bars_by_symbol[symbols[0]].copy()
             benchmark_sym = f"{symbols[0]} (买入持有)"
+            if requested_benchmark:
+                benchmark_fallback_reason = f"默认基准 {requested_benchmark} 缺少本地行情，已自动回退为 {symbols[0]} 买入持有"
 
     # Compile strategy (visual rule JSON or Python script)
     strategy_mode = str(spec.get("strategyMode") or "python")
@@ -3312,6 +3335,7 @@ def _run_backtest_spec(spec: dict[str, Any], out_path: Path | None, resources: E
             history_guard=(lambda s, f: snapshot_store.check("bars_daily" if f == "1d" else "bars_minute", [s], f))
                           if snapshot_store else None,
             warmup_period=warmup_period,
+            risk_free_rate=float(spec.get("riskFreeRate") or 0.0),
             allow_adjusted_execution=allow_adjusted_execution,
             fabric_backing=fabric_backing,
             bench_map_override=bench_map_override,
@@ -3402,6 +3426,10 @@ def _run_backtest_spec(spec: dict[str, Any], out_path: Path | None, resources: E
             "allowAdjustedExecution": allow_adjusted_execution,
             "initialCash": initial_cash,
             "benchmark": core_out["benchmarkSymbol"],
+            **({"benchmarkFallbackReason": benchmark_fallback_reason} if benchmark_fallback_reason else {}),
+            "riskFreeRate": round(float(spec.get("riskFreeRate") or 0.0), 4),
+            "warmupBarsPreloaded": core_out.get("warmupBarsPreloaded", 0),
+            "effectiveWarmupBarsSkipped": core_out.get("effectiveWarmupBarsSkipped", 0),
             "sources": sorted(sources_used),
             "gapWarnings": gap_warnings,
             "industryPitCoverage": coverage, "industryPitMode": industry_mode(coverage),
