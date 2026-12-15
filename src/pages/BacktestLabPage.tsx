@@ -92,6 +92,8 @@ function sanitizeUiJobText(raw: string | null | undefined): string {
 
 const optionalNumber = (value: string) => (value === '' ? undefined : Number(value));
 
+const DEFAULT_MAX_POSITION_PCT = 45;
+
 export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
   workspace,
   aiConfig,
@@ -339,7 +341,8 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
   const [initialCash, setInitialCash] = useState<number>(1_000_000);
   const [benchmark, setBenchmark] = useState<string>('000300.SH');
 
-  const [maxPositionPct, setMaxPositionPct] = useState<number>(45);
+  const [maxPositionPct, setMaxPositionPct] = useState<number>(DEFAULT_MAX_POSITION_PCT);
+  const templateCapRef = useRef<number | null>(null);
   const [maxTotalExposurePct, setMaxTotalExposurePct] = useState<number>(95);
   const [maxSectorPct, setMaxSectorPct] = useState<string>('');
   const [maxDailyLossPct, setMaxDailyLossPct] = useState<string>('');
@@ -1123,9 +1126,17 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
     setStrategyMode(s.mode || 'python');
     setStrategyCode(s.code || '');
     setCardRefs(s.cardRefs || []);
-    if (typeof s.defaultRisk?.maxPositionPct === 'number' && Number.isFinite(s.defaultRisk.maxPositionPct)) {
-      setMaxPositionPct(Math.max(5, Math.min(100, Math.round(s.defaultRisk.maxPositionPct * 100))));
+    const templateCap =
+      typeof s.defaultRisk?.maxPositionPct === 'number' && Number.isFinite(s.defaultRisk.maxPositionPct)
+        ? Math.max(5, Math.min(100, Math.round(s.defaultRisk.maxPositionPct * 100)))
+        : null;
+    if (templateCap !== null) {
+      setMaxPositionPct(templateCap);
+    } else if (templateCapRef.current !== null && maxPositionPct === templateCapRef.current) {
+      // Only undo a cap the previous template set; keep a value the user chose by hand.
+      setMaxPositionPct(DEFAULT_MAX_POSITION_PCT);
     }
+    templateCapRef.current = templateCap;
     if (s.ruleConfig) setVisualRule(s.ruleConfig);
     if (universeMode === 'panel_quant') {
       setUniverseMode('explicit');
