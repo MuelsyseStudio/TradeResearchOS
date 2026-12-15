@@ -13,6 +13,19 @@ from . import __version__
 from .protocol import is_cn_commercial_edition
 
 
+def _write_json_line(payload):
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    text = json.dumps(payload, ensure_ascii=False)
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        print(json.dumps(payload, ensure_ascii=True))
+
+
 def cmd_doctor(args):
     data_dir = Path(args.data_dir).expanduser().resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -64,12 +77,12 @@ def cmd_doctor(args):
         hardware = detect_hardware_capabilities(fast_only=True)
     except Exception:
         hardware = None
-    print(json.dumps({
+    _write_json_line({
         "ok": not missing, "missing": missing, "engineVersion": __version__, "pythonVersion": sys.version.split()[0],
         "pythonExecutable": sys.executable, "dataDir": str(data_dir), "dbPath": str(db_path), "dbExists": db_path.exists(),
         "diskFreeGb": round(shutil.disk_usage(data_dir).free / 1024**3, 2), "dependencies": dependencies,
         "hardware": hardware,
-    }, ensure_ascii=False))
+    })
     return 1 if missing else 0
 
 

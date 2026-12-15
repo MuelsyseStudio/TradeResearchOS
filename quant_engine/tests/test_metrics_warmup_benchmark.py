@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -182,3 +185,23 @@ def test_doctor_reports_beautifulsoup4_and_lxml(tmp_path, capsys):
     assert payload["ok"] is True
     assert payload["dependencies"]["beautifulsoup4"]["installed"] is True
     assert payload["dependencies"]["lxml"]["installed"] is True
+
+
+def test_doctor_cli_survives_cp1252_stdout(tmp_path):
+    """`python -m quant_engine doctor` must not crash on cp1252 Windows consoles with non-ASCII output."""
+    pkg_root = Path(__file__).resolve().parents[1]
+    data_dir = tmp_path / "投研数据"
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"}
+    prev_py = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{prev_py}" if prev_py else str(pkg_root)
+    proc = subprocess.run(
+        [sys.executable, "-m", "quant_engine", "doctor", "--data-dir", str(data_dir)],
+        cwd=str(pkg_root),
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr.decode('utf-8', 'replace')}"
+    payload = json.loads(proc.stdout.decode("utf-8"))
+    assert payload["ok"] is True
+    assert Path(payload["dataDir"]).name == "投研数据"
