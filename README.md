@@ -26,6 +26,8 @@
    - 100% 原创事件驱动回测与横截面选股内核（`quant_engine/`），全部采用 Apache-2.0 / MIT / BSD 依赖；支持 BaoStock、Tushare、CSV/Parquet 与自定义 REST 数据源接入；未安装 Python 时其余 11 大模块照常零报错运行。
 5. **本地优先、无付费墙、无遥测**
    - 所有三库笔记、交易记录、自选与 API Key 默认存于本机 `data/` 目录（源码启动通过 `node --env-file-if-exists=.env` 自动读取 `.env`，未配置时也默认隔离在 `./data/`，不会自动挂载上级目录）；开源版免登录、无商业分级拦截、无外部遥测上报，完整功能说明见 [使用说明.md](./使用说明.md)。
+6. **内置统一 CLI（`srw`）与协议洁净 Stdio MCP 接入**
+   - 内置零依赖命令行 `bin/srw.cjs`（`npm run srw -- --help`）及 Stdio MCP 服务端（`node server/index.cjs --mcp` / `srw mcp`），暴露 11+1 个分级 Scope 工具；在「系统维护 → Open API / MCP 与 CLI 一键接入中心」可一键签发/撤销本机令牌，并复制 Antigravity / Claude / Cursor / Codex 即用配置。
 
 ---
 
