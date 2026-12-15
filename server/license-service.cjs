@@ -141,7 +141,7 @@ function loadReleaseConfig() {
     ...(ed.defaultDistribution ? { distribution: ed.defaultDistribution } : {}),
     enforcementMode: BAKED_ENFORCEMENT_MODE || (process.env.SRW_LICENSE_ENFORCE === '1' ? 'enforced' : 'permissive'),
     appVersion: readPackageVersion(),
-    productName: ed.edition === 'open_source' ? 'TradeResearchOS' : DEFAULT_FALLBACK_PRODUCT_NAME,
+    productName: DEFAULT_FALLBACK_PRODUCT_NAME,
   };
   try {
     if (fs.existsSync(RELEASE_CONFIG_FILE)) {
