@@ -29,7 +29,6 @@ function withUpstreamTimeout(label, work, ms = DEFAULT_UPSTREAM_TIMEOUT_MS) {
         }
         reject(err);
       }, ms);
-      if (typeof timer.unref === 'function') timer.unref();
     }),
   ]).finally(() => clearTimeout(timer));
 }
