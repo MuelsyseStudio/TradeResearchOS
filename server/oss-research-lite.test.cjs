@@ -98,9 +98,10 @@ test('TradeResearchOS OSS research-lite invariants and live server cold start', 
   const isoApp = path.join(isoRoot, 'app');
   const isoServer = path.join(isoApp, 'server');
   fs.mkdirSync(isoServer, { recursive: true });
-  for (const f of ['edition.cjs', 'app-paths.cjs', 'lru-cache.cjs']) {
+  for (const f of ['edition.cjs', 'app-paths.cjs', 'lru-cache.cjs', 'license-service.cjs', 'entitlement-catalog.cjs']) {
     fs.copyFileSync(path.join(APP_ROOT, 'server', f), path.join(isoServer, f));
   }
+  fs.copyFileSync(path.join(APP_ROOT, 'package.json'), path.join(isoApp, 'package.json'));
   const cleanEnv = { ...process.env };
   delete cleanEnv.SRW_EDITION;
   delete cleanEnv.SRW_DATA_DIR;
@@ -123,6 +124,18 @@ test('TradeResearchOS OSS research-lite invariants and live server cold start', 
   assert.equal(missingInfo.features.allowCommunityScrapers, false);
   assert.equal(missingInfo.features.shortTermMode, false);
   assert.match(missingCfgRes.stderr, /release-config\.json/, 'Missing release-config.json must log a warning');
+
+  // 1a-2. Missing release-config.json -> license-service loadReleaseConfig uses package.json version & TradeResearchOS
+  const appPkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'));
+  const missingReleaseRes = spawnSync(
+    process.execPath,
+    ['-e', 'const ls = require("./server/license-service.cjs"); console.log(JSON.stringify(ls.loadReleaseConfig()));'],
+    { cwd: isoApp, env: cleanEnv, encoding: 'utf8', windowsHide: true }
+  );
+  assert.equal(missingReleaseRes.status, 0, `license-service.cjs missing-config probe failed: ${missingReleaseRes.stderr}`);
+  const missingReleaseCfg = JSON.parse(missingReleaseRes.stdout.trim());
+  assert.equal(missingReleaseCfg.appVersion, appPkg.version, 'Missing release-config.json must fall back to package.json version');
+  assert.equal(missingReleaseCfg.productName, 'TradeResearchOS', 'Missing release-config.json must fall back to TradeResearchOS');
 
   // 1b. Corrupted release-config.json -> open_source + warning
   fs.writeFileSync(path.join(isoApp, 'release-config.json'), '{not-valid-json', 'utf8');

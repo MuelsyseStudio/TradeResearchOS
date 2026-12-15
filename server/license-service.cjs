@@ -32,6 +32,7 @@ const { PRO_FEATURES, MAX_FEATURES, PARTNER_FEATURES } = require('./entitlement-
 
 const PUBLIC_KEY_FILE = path.join(__dirname, 'license-public-key.pem');
 const RELEASE_CONFIG_FILE = path.join(APP_ROOT, 'release-config.json');
+const DEFAULT_FALLBACK_PRODUCT_NAME = 'TradeResearchOS';
 
 // 编译期固化商业验签参数（商业发行包由 esbuild 注入，杜绝篡改外置 release-config.json 或替换 license-public-key.pem 绕过）
 const BAKED_ENFORCEMENT_MODE =
@@ -121,6 +122,15 @@ function getMachineCode() {
   return cachedMachineCode;
 }
 
+function readPackageVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'));
+    return typeof pkg?.version === 'string' ? pkg.version.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 function loadReleaseConfig() {
   const ed = getEditionInfo();
   let cfg = {
@@ -130,8 +140,8 @@ function loadReleaseConfig() {
     features: ed.features,
     ...(ed.defaultDistribution ? { distribution: ed.defaultDistribution } : {}),
     enforcementMode: BAKED_ENFORCEMENT_MODE || (process.env.SRW_LICENSE_ENFORCE === '1' ? 'enforced' : 'permissive'),
-    appVersion: '2.0.0',
-    productName: '二级投研 · 三库研究工作台',
+    appVersion: readPackageVersion(),
+    productName: ed.edition === 'open_source' ? 'TradeResearchOS' : DEFAULT_FALLBACK_PRODUCT_NAME,
   };
   try {
     if (fs.existsSync(RELEASE_CONFIG_FILE)) {
@@ -225,13 +235,8 @@ function getCurrentAppMajorVersion() {
   if (typeof __SRW_BAKED_APP_MAJOR__ === 'number' && __SRW_BAKED_APP_MAJOR__ > 0) {
     return __SRW_BAKED_APP_MAJOR__;
   }
-  try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'));
-    const m = String(pkg?.version || '2.0.0').match(/^(\d+)/);
-    return m ? Number(m[1]) : 2;
-  } catch {
-    return 2;
-  }
+  const m = readPackageVersion().match(/^(\d+)/);
+  return m ? Number(m[1]) : 2;
 }
 
 function todayLocalISO() {
