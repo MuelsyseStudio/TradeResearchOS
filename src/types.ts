@@ -3543,6 +3543,7 @@ export interface QuantStrategyItem {
   ruleConfig: VisualRuleConfig | null;
   cardRefs: string[];
   defaultParams: Record<string, any>;
+  defaultRisk?: { maxPositionPct?: number };
   updatedAt: string | null;
 }
 

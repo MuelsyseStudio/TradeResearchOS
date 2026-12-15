@@ -423,17 +423,28 @@ export const WorkspaceLicenseModal: React.FC<WorkspaceLicenseModalProps> = ({
             <Layers size={19} color="var(--navy)" />
             <div>
               <div style={{ fontWeight: 700, fontSize: 15 }}>
-                {emailApproval
-                  ? t(`本地工作空间与账户（v${workspaceProfile?.appVersion || '2.0.12'}）`, `Local Workspaces & Account (v${workspaceProfile?.appVersion || '2.0.12'})`)
-                  : !showCommercialLicensing
-                  ? t(
-                      `本地工作空间管理（v${workspaceProfile?.appVersion || '2.0.12'}）`,
-                      `Local Workspaces (v${workspaceProfile?.appVersion || '2.0.12'})`
-                    )
-                  : t(
-                      `工作空间与离线授权中心（纯本地桌面版 v${workspaceProfile?.appVersion || '2.0.0'}）`,
-                      `Workspaces & Offline Licensing (Local Desktop v${workspaceProfile?.appVersion || '2.0.0'})`
-                    )}
+                {(() => {
+                  const ver = workspaceProfile?.appVersion ? String(workspaceProfile.appVersion).trim() : '';
+                  if (emailApproval) {
+                    return ver
+                      ? t(`本地工作空间与账户（v${ver}）`, `Local Workspaces & Account (v${ver})`)
+                      : t('本地工作空间与账户', 'Local Workspaces & Account');
+                  }
+                  if (!showCommercialLicensing) {
+                    return ver
+                      ? t(`本地工作空间管理（v${ver}）`, `Local Workspaces (v${ver})`)
+                      : t('本地工作空间管理', 'Local Workspaces');
+                  }
+                  return ver
+                    ? t(
+                        `工作空间与离线授权中心（纯本地桌面版 v${ver}）`,
+                        `Workspaces & Offline Licensing (Local Desktop v${ver})`
+                      )
+                    : t(
+                        '工作空间与离线授权中心（纯本地桌面版）',
+                        'Workspaces & Offline Licensing (Local Desktop)'
+                      );
+                })()}
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                 {emailApproval

@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pandas as pd
 import pytest
 
-from quant_engine.core.engine import run_backtest_core, validate_strategy_code_ast
+from quant_engine.core.engine import (
+    load_python_strategy,
+    run_backtest_core,
+    run_backtest_from_spec_file,
+    validate_strategy_code_ast,
+)
 from quant_engine.core.market_profiles import get_market_profile
 from quant_engine.core.risk import RiskConfig
 from quant_engine.core.rule_compiler import compile_visual_rule
+from quant_engine.storage.duckdb_store import DuckDBStore
 
 
 def _make_df(rows: list[dict]) -> pd.DataFrame:
@@ -348,3 +357,103 @@ def test_card174_guard_and_visual_rule_compiler_and_ast_safety():
     )
     assert len(res_blocked["trades"]) == 0
     assert any("异动红线" in r["reason"] for r in res_blocked["rejects"])
+
+
+def test_template_risk_defaults_position_cap(tmp_path):
+    """Templates can declare RISK_DEFAULTS.maxPositionPct; explicit spec.risk still overrides, default stays 0.35."""
+    # Verify load_python_strategy parsing, clamping and unknown/bool filtering
+    _, _, parsed_meta = load_python_strategy(
+        'RISK_DEFAULTS = {"maxPositionPct": 1.5, "unknownKey": 0.9}\ndef on_bar(ctx, dt): pass\n'
+    )
+    assert parsed_meta["riskDefaults"] == {"maxPositionPct": 1.0}
+    _, _, low_meta = load_python_strategy(
+        'RISK_DEFAULTS = {"maxPositionPct": 0.001}\ndef on_bar(ctx, dt): pass\n'
+    )
+    assert low_meta["riskDefaults"] == {"maxPositionPct": 0.02}
+    _, _, bool_meta = load_python_strategy(
+        'RISK_DEFAULTS = {"maxPositionPct": True}\ndef on_bar(ctx, dt): pass\n'
+    )
+    assert bool_meta["riskDefaults"] == {}
+
+    dates = pd.bdate_range("2024-01-02", periods=240)
+    closes = [100.0 * (1.0005 ** i) for i in range(len(dates))]
+    rows = []
+    for i, dt in enumerate(dates):
+        c = closes[i]
+        o = closes[i - 1] if i > 0 else c
+        rows.append(
+            (
+                "SPY.US",
+                "US",
+                dt.strftime("%Y-%m-%d"),
+                o,
+                max(o, c) * 1.001,
+                min(o, c) * 0.999,
+                c,
+                1_000_000.0,
+                c * 1_000_000.0,
+                "fixture",
+            )
+        )
+    with DuckDBStore(tmp_path) as store:
+        store.conn.executemany(
+            "INSERT INTO bars_daily (symbol, market, trade_date, open, high, low, close, volume, amount, source) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+
+    templates_dir = Path(__file__).resolve().parents[1] / "quant_engine" / "templates"
+    vol_code = (templates_dir / "vol_targeted_trend.py").read_text(encoding="utf-8")
+    trend_code = (templates_dir / "trend_filter_200.py").read_text(encoding="utf-8")
+    no_default_code = (
+        "def on_bar(ctx, dt):\n"
+        "    for sym in ctx.symbols:\n"
+        "        if ctx.position(sym) is None:\n"
+        "            ctx.order_target_percent(sym, 0.95, reason='test full alloc')\n"
+    )
+    start_date = dates[210].strftime("%Y-%m-%d")
+    end_date = dates[-1].strftime("%Y-%m-%d")
+
+    def run_spec(name: str, code: str, risk: dict | None = None) -> tuple[dict, float]:
+        spec: dict = {
+            "dataDir": str(tmp_path),
+            "market": "US",
+            "symbols": ["SPY.US"],
+            "benchmark": "SPY.US",
+            "startDate": start_date,
+            "endDate": end_date,
+            "initialCash": 1_000_000.0,
+            "matchMode": "close",
+            "strategyMode": "python",
+            "code": code,
+        }
+        if risk is not None:
+            spec["risk"] = risk
+        spec_path = tmp_path / f"spec_{name}.json"
+        out_dir = tmp_path / f"out_{name}"
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        assert run_backtest_from_spec_file(str(spec_path), str(out_dir)) == 0
+        res = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
+        last_pt = res["equityCurve"][-1]
+        pos_ratio = (float(last_pt["equity"]) - float(last_pt["cash"])) / float(last_pt["equity"])
+        return res, pos_ratio
+
+    # 1. vol_targeted_trend with no risk in spec -> uses template 0.95 cap, ends > 80% invested
+    res_vol_default, ratio_vol_default = run_spec("vol_default", vol_code)
+    assert res_vol_default["meta"]["risk"]["maxPositionPct"] == pytest.approx(0.95)
+    assert ratio_vol_default > 0.80
+
+    # 2. trend_filter_200 with no risk in spec -> also uses template 0.95 cap, ends > 80% invested
+    res_trend_default, ratio_trend_default = run_spec("trend_default", trend_code)
+    assert res_trend_default["meta"]["risk"]["maxPositionPct"] == pytest.approx(0.95)
+    assert ratio_trend_default > 0.80
+
+    # 3. Same vol_targeted_trend with explicit 0.35 cap -> stays <= 36%
+    res_vol_capped, ratio_vol_capped = run_spec("vol_capped", vol_code, risk={"maxPositionPct": 0.35})
+    assert res_vol_capped["meta"]["risk"]["maxPositionPct"] == pytest.approx(0.35)
+    assert ratio_vol_capped <= 0.36
+
+    # 4. Template without RISK_DEFAULTS -> still falls back to 0.35 cap
+    res_plain, ratio_plain = run_spec("plain_default", no_default_code)
+    assert res_plain["meta"]["risk"]["maxPositionPct"] == pytest.approx(0.35)
+    assert ratio_plain <= 0.36

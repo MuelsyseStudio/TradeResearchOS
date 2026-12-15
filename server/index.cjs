@@ -62,6 +62,7 @@ const {
 } = require('./event-bus.cjs');
 const { PATHS, APP_ROOT, stateFile, workspaceStateFileReadOnly, registerWorkspaceChangeHook, getActiveProjectRootReadOnly, getStateDirReadOnly } = require('./app-paths.cjs');
 const { LruTtlCache, atomicWriteFileSync } = require('./lru-cache.cjs');
+const { DEFAULT_UPSTREAM_TIMEOUT_MS, withUpstreamTimeout } = require('./upstream-timeout.cjs');
 const { computeDistDigest } = require('./dist-provenance.cjs');
 const {
   isProbeMode,
@@ -1348,31 +1349,6 @@ function withReadonlyTimeout(promise, ms = 4000) {
       .catch(() => null),
     new Promise((resolve) => {
       timer = setTimeout(() => resolve(null), ms);
-    }),
-  ]).finally(() => clearTimeout(timer));
-}
-
-const DEFAULT_UPSTREAM_TIMEOUT_MS = Math.max(
-  3000,
-  Math.min(60000, Number(process.env.SRW_UPSTREAM_TIMEOUT_MS) || 15000)
-);
-
-function withUpstreamTimeout(promise, label, ms = DEFAULT_UPSTREAM_TIMEOUT_MS) {
-  let timer;
-  const guarded = Promise.resolve().then(() => promise);
-  guarded.catch(() => {});
-  return Promise.race([
-    guarded,
-    new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        reject(
-          Object.assign(
-            new Error(`${label} 上游数据源响应超时（>${Math.round(ms / 1000)}s），请稍后重试或检查网络连接`),
-            { statusCode: 504, code: 'UPSTREAM_TIMEOUT', errorCode: 'UPSTREAM_TIMEOUT' }
-          )
-        );
-      }, ms);
-      if (typeof timer.unref === 'function') timer.unref();
     }),
   ]).finally(() => clearTimeout(timer));
 }
@@ -4805,7 +4781,9 @@ ${JSON.stringify(memberCards, null, 2)}
         return sendJson(
           res,
           200,
-          await withUpstreamTimeout(fetchEtfFlowDashboard({ category, forceRefresh }), 'ETF 资金看板')
+          await withUpstreamTimeout('ETF 资金看板', (signal) =>
+            fetchEtfFlowDashboard({ category, forceRefresh, signal })
+          )
         );
       } catch (err) {
         const status =
@@ -6949,25 +6927,35 @@ ${JSON.stringify(memberCards, null, 2)}
 
     if (pathname === '/api/market-temp/overview' && req.method === 'GET') {
       const sp = parsedUrl.searchParams;
-      const out = await getMarketTempOverview({
-        market: sp.get('market') || 'CN',
-        index: sp.get('index') || '',
-        days: sp.get('days') || '120',
-        deferSector: sp.get('deferSector') === '1',
-      });
+      const out = await withUpstreamTimeout('市场温度总览', (signal) =>
+        getMarketTempOverview(
+          {
+            market: sp.get('market') || 'CN',
+            index: sp.get('index') || '',
+            days: sp.get('days') || '120',
+            deferSector: sp.get('deferSector') === '1',
+          },
+          { signal }
+        )
+      );
       return sendJson(res, 200, out, req);
     }
 
     if (pathname === '/api/market-temp/index-analysis' && req.method === 'GET') {
       const sp = parsedUrl.searchParams;
-      const out = await getMarketTempIndexAnalysis({
-        market: sp.get('market') || 'CN',
-        index: sp.get('index') || '',
-        tf: sp.get('tf') || 'day',
-        drawdownPct: sp.get('drawdownPct') || '0',
-        targetVolPct: sp.get('targetVolPct') || '10',
-        regime: sp.get('regime') || 'auto',
-      });
+      const out = await withUpstreamTimeout('指数温度分析', (signal) =>
+        getMarketTempIndexAnalysis(
+          {
+            market: sp.get('market') || 'CN',
+            index: sp.get('index') || '',
+            tf: sp.get('tf') || 'day',
+            drawdownPct: sp.get('drawdownPct') || '0',
+            targetVolPct: sp.get('targetVolPct') || '10',
+            regime: sp.get('regime') || 'auto',
+          },
+          { signal }
+        )
+      );
       return sendJson(res, 200, out, req);
     }
 
@@ -6995,15 +6983,14 @@ ${JSON.stringify(memberCards, null, 2)}
           error: '历史回溯模式下必须提供有效截面日期 asOfDate',
         }, req);
       }
-      const result = await withUpstreamTimeout(
+      const result = await withUpstreamTimeout('市场温度汇总', (signal) =>
         getMarketTempSummary(
           {
             asOfDate: rawAsOf || undefined,
             force,
           },
-          replayOpts.replayActive ? { isReplaying: true } : {}
-        ),
-        '市场温度汇总'
+          replayOpts.replayActive ? { isReplaying: true, signal } : { signal }
+        )
       );
       return sendJson(res, result?.ok === false ? 400 : 200, result, req);
     }
