@@ -59,6 +59,26 @@ def validate_strategy_code_ast(code: str) -> list[str]:
     return []
 
 
+_RISK_DEFAULT_BOUNDS: dict[str, tuple[float, float]] = {
+    "maxPositionPct": (0.02, 1.0),
+}
+
+
+def _extract_strategy_risk_defaults(raw: Any) -> dict[str, float]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, float] = {}
+    for key, (lo, hi) in _RISK_DEFAULT_BOUNDS.items():
+        val = raw.get(key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            continue
+        fval = float(val)
+        if not math.isfinite(fval):
+            continue
+        out[key] = max(lo, min(hi, fval))
+    return out
+
+
 def load_python_strategy(code: str) -> tuple[Callable[[BacktestContext], None], Callable[[BacktestContext, str], None], dict[str, Any]]:
     issues = validate_strategy_code_ast(code)
     if issues:
@@ -82,6 +102,7 @@ def load_python_strategy(code: str) -> tuple[Callable[[BacktestContext], None], 
         "cardRefs": list(ns.get("CARD_REFS") or []),
         "strategyName": str(ns.get("STRATEGY_NAME") or ""),
         "warmupPeriod": warmup_period,
+        "riskDefaults": _extract_strategy_risk_defaults(ns.get("RISK_DEFAULTS")),
     }
     return init_fn, on_bar_fn, meta
 
@@ -3214,6 +3235,7 @@ def _run_backtest_spec(spec: dict[str, Any], out_path: Path | None, resources: E
     strategy_name = str(spec.get("strategyName") or "未命名策略")
     card_refs: list[str] = list(spec.get("cardRefs") or [])
     warmup_period = int(spec.get("warmupPeriod") or 0)
+    py_risk_defaults: dict[str, float] = {}
 
     if strategy_mode == "visual":
         rule_json = spec.get("ruleConfig") or {}
@@ -3232,6 +3254,7 @@ def _run_backtest_spec(spec: dict[str, Any], out_path: Path | None, resources: E
             strategy_name = py_meta["strategyName"]
         if not warmup_period and py_meta.get("warmupPeriod"):
             warmup_period = int(py_meta["warmupPeriod"])
+        py_risk_defaults = dict(py_meta.get("riskDefaults") or {})
 
     screener_history: list[dict[str, Any]] = []
     if universe_mode == "screener" or bool(screener_cfg.get("enabled", False)):
@@ -3243,7 +3266,8 @@ def _run_backtest_spec(spec: dict[str, Any], out_path: Path | None, resources: E
             screener_history=screener_history,
         )
 
-    risk_spec = spec.get("risk") or {}
+    raw_risk_spec = spec.get("risk") or {}
+    risk_spec = {**py_risk_defaults, **{k: v for k, v in raw_risk_spec.items() if v is not None}}
     sector_cap = industry_cap(spec, nested_first=True)
     raw_daily_loss = risk_spec.get("maxDailyLossPct", risk_spec.get("maxDailyLoss"))
     raw_rebal_tol = risk_spec.get("rebalanceTolerance", spec.get("rebalanceTolerance", 0.0))

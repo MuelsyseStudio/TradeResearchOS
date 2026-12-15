@@ -3,6 +3,7 @@
 STRATEGY_NAME = "目标波动率趋势择时 (MA200 + 12% Vol)"
 CARD_REFS = ["001", "053", "061"]
 WARMUP_PERIOD = 200
+RISK_DEFAULTS = {"maxPositionPct": 0.95}
 
 
 def init(ctx):

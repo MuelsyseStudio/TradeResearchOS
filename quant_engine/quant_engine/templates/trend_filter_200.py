@@ -3,6 +3,7 @@
 STRATEGY_NAME = "200日均线趋势过滤"
 CARD_REFS = ["053", "062"]
 WARMUP_PERIOD = 200
+RISK_DEFAULTS = {"maxPositionPct": 0.95}
 
 
 def init(ctx):

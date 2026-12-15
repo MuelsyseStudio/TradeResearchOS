@@ -461,6 +461,7 @@ const BUILTIN_TEMPLATE_META = {
     description: '收盘站上 MA200 时顺势持有，跌破 MA200 时空仓避险；低换手、强回撤控制。单标运行建议调高单票仓位上限。',
     cardRefs: ['053', '062'],
     defaultParams: { trend_ma: 200, weight: 0.95 },
+    defaultRisk: { maxPositionPct: 0.95 },
   },
   vol_targeted_trend: {
     id: 'builtin_vol_targeted_trend',
@@ -470,6 +471,7 @@ const BUILTIN_TEMPLATE_META = {
     description: '仅在收盘站上 MA200 时持仓，按近 20 日实现波动率动态缩放至 12% 年化目标波动率（10% 缓冲带降换手），兼顾趋势收益与极端回撤控制。',
     cardRefs: ['001', '053', '061'],
     defaultParams: { trend_ma: 200, vol_window: 20, target_annual_vol: 0.12, max_weight: 0.95, rebalance_band: 0.10 },
+    defaultRisk: { maxPositionPct: 0.95 },
   },
 };
 

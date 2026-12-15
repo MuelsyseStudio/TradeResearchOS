@@ -1123,6 +1123,9 @@ export const BacktestLabPage: React.FC<BacktestLabPageProps> = ({
     setStrategyMode(s.mode || 'python');
     setStrategyCode(s.code || '');
     setCardRefs(s.cardRefs || []);
+    if (typeof s.defaultRisk?.maxPositionPct === 'number' && Number.isFinite(s.defaultRisk.maxPositionPct)) {
+      setMaxPositionPct(Math.max(5, Math.min(100, Math.round(s.defaultRisk.maxPositionPct * 100))));
+    }
     if (s.ruleConfig) setVisualRule(s.ruleConfig);
     if (universeMode === 'panel_quant') {
       setUniverseMode('explicit');
