@@ -315,19 +315,27 @@ function lastNWeekdays(endDateStr, n = 22) {
   return out; // newest first
 }
 
-async function fetchJson(url, timeoutMs = 8500) {
+function combineAbortSignal(signal, timeoutMs) {
+  return signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+}
+
+function throwIfAborted(signal) {
+  if (!signal?.aborted) return;
+  if (signal.reason instanceof Error) throw signal.reason;
+  const err = new Error(typeof signal.reason === 'string' && signal.reason ? signal.reason : '上游请求已中止');
+  err.name = 'AbortError';
+  err.cancelled = true;
+  throw err;
+}
+
+async function fetchJson(url, timeoutMs = 8500, signal = null) {
+  throwIfAborted(signal);
   if (isEastmoneyUrl(url)) {
-    return fetchEastmoneyJson(url, { headers: HEADERS, timeoutMs });
+    return fetchEastmoneyJson(url, { headers: HEADERS, timeoutMs, signal });
   }
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const resp = await fetch(url, { headers: HEADERS, signal: ctrl.signal });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    return await resp.json();
-  } finally {
-    clearTimeout(timer);
-  }
+  const resp = await fetch(url, { headers: HEADERS, signal: combineAbortSignal(signal, timeoutMs) });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return await resp.json();
 }
 
 async function mapWithConcurrency(items, limit, fn) {
@@ -430,9 +438,10 @@ function extractDailyBarAmountYuan(k) {
   return null;
 }
 
-async function fetchDirectEastmoneyIntraday(secid) {
+async function fetchDirectEastmoneyIntraday(secid, signal = null) {
+  if (signal?.aborted) return null;
   const url = `https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=${encodeURIComponent(secid)}&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=1`;
-  const json = await fetchJson(url, 7000);
+  const json = await fetchJson(url, 7000, signal);
   const d = json?.data;
   if (!d || !Array.isArray(d.trends) || d.trends.length === 0) return null;
   const preClose = Number(d.preClose);
@@ -473,14 +482,15 @@ function secidToTencentSym(secid) {
   return `${m[1] === '1' ? 'sh' : 'sz'}${m[2]}`;
 }
 
-async function fetchDirectTencentIntraday(secid) {
+async function fetchDirectTencentIntraday(secid, signal = null) {
   const sym = secidToTencentSym(secid);
-  if (!sym) return null;
+  if (!sym || signal?.aborted) return null;
   const urls = [
     `https://ifzq.gtimg.cn/appstock/app/minute/query?code=${encodeURIComponent(sym)}`,
     `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/minute/query?code=${encodeURIComponent(sym)}`,
   ];
   for (const u of urls) {
+    if (signal?.aborted) return null;
     try {
       const resp = await fetch(u, {
         headers: {
@@ -488,7 +498,7 @@ async function fetchDirectTencentIntraday(secid) {
           Referer: 'https://gu.qq.com/',
           Connection: 'close',
         },
-        signal: AbortSignal.timeout(6000),
+        signal: combineAbortSignal(signal, 6000),
       });
       if (!resp.ok) continue;
       const json = await resp.json();
@@ -538,27 +548,31 @@ async function fetchDirectTencentIntraday(secid) {
   return null;
 }
 
-async function fetchEtfIntradayNormalized(secid) {
+async function fetchEtfIntradayNormalized(secid, signal = null) {
+  if (signal?.aborted) return normalizeIntradayTrend(null);
   try {
-    const direct = await fetchDirectEastmoneyIntraday(secid);
+    const direct = await fetchDirectEastmoneyIntraday(secid, signal);
     if (direct && direct.available) return direct;
   } catch {
     // fallback to Tencent direct minute API
   }
-  const tencentDirect = await fetchDirectTencentIntraday(secid).catch(() => null);
+  if (signal?.aborted) return normalizeIntradayTrend(null);
+  const tencentDirect = await fetchDirectTencentIntraday(secid, signal).catch(() => null);
   if (tencentDirect && tencentDirect.available) return tencentDirect;
+  if (signal?.aborted) return normalizeIntradayTrend(null);
   const fallback = await fetchIntradayWithVolume(secid, 'CN', 245).catch(() => null);
   return normalizeIntradayTrend(fallback);
 }
 
-async function fetchDirectTencentDailyKlines(secid, limit = 25) {
+async function fetchDirectTencentDailyKlines(secid, limit = 25, signal = null) {
   const sym = secidToTencentSym(secid);
-  if (!sym) return [];
+  if (!sym || signal?.aborted) return [];
   const urls = [
     `https://ifzq.gtimg.cn/appstock/app/newfqkline/get?param=${encodeURIComponent(sym)},day,,,${limit},qfq`,
     `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=${encodeURIComponent(sym)},day,,,${limit},qfq`,
   ];
   for (const u of urls) {
+    if (signal?.aborted) return [];
     try {
       const resp = await fetch(u, {
         headers: {
@@ -566,7 +580,7 @@ async function fetchDirectTencentDailyKlines(secid, limit = 25) {
           Referer: 'https://gu.qq.com/',
           Connection: 'close',
         },
-        signal: AbortSignal.timeout(6000),
+        signal: combineAbortSignal(signal, 6000),
       });
       if (!resp.ok) continue;
       const json = await resp.json();
@@ -600,10 +614,11 @@ async function fetchDirectTencentDailyKlines(secid, limit = 25) {
   return [];
 }
 
-async function fetchDirectEastmoneyDailyKlines(secid, limit = 25) {
+async function fetchDirectEastmoneyDailyKlines(secid, limit = 25, signal = null) {
+  if (signal?.aborted) return [];
   try {
     const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${encodeURIComponent(secid)}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58&klt=101&fqt=1&end=20500101&lmt=${limit}`;
-    const json = await fetchJson(url, 7000);
+    const json = await fetchJson(url, 7000, signal);
     const rows = json?.data?.klines || [];
     if (rows.length > 0) {
       return rows.map((row) => {
@@ -623,8 +638,10 @@ async function fetchDirectEastmoneyDailyKlines(secid, limit = 25) {
   } catch {
     // fallback to Tencent newfqkline
   }
-  const tencentRows = await fetchDirectTencentDailyKlines(secid, limit).catch(() => []);
+  if (signal?.aborted) return [];
+  const tencentRows = await fetchDirectTencentDailyKlines(secid, limit, signal).catch(() => []);
   if (tencentRows.length > 0) return tencentRows;
+  if (signal?.aborted) return [];
   const fallback = await fetchMultiTimeframeKlines(secid, 'CN', 'day', limit).catch(() => []);
   return Array.isArray(fallback) ? fallback : [];
 }
@@ -1723,12 +1740,13 @@ function mapTencentEtfFields(sym, f, isLiveSession) {
   };
 }
 
-async function fetchTencentEtfSnapshots(secids, isLiveSession) {
+async function fetchTencentEtfSnapshots(secids, isLiveSession, signal = null) {
   const syms = secids.map(secidToTencentSym).filter(Boolean);
-  if (!syms.length) return [];
+  if (!syms.length || signal?.aborted) return [];
   const results = [];
   const chunkSize = 40;
   for (let i = 0; i < syms.length; i += chunkSize) {
+    if (signal?.aborted) break;
     const chunk = syms.slice(i, i + chunkSize);
     const url = `https://qt.gtimg.cn/q=${chunk.join(',')}`;
     try {
@@ -1738,7 +1756,7 @@ async function fetchTencentEtfSnapshots(secids, isLiveSession) {
           Referer: 'https://gu.qq.com/',
           Connection: 'close',
         },
-        signal: AbortSignal.timeout(6500),
+        signal: combineAbortSignal(signal, 6500),
       });
       if (!resp.ok) continue;
       const buf = Buffer.from(await resp.arrayBuffer());
@@ -1756,7 +1774,8 @@ async function fetchTencentEtfSnapshots(secids, isLiveSession) {
   return results;
 }
 
-async function fetchActiveEtfList(limit = 160, isLiveSession = isCnTradingWindow()) {
+async function fetchActiveEtfList(limit = 160, isLiveSession = isCnTradingWindow(), signal = null) {
+  throwIfAborted(signal);
   const fields = 'f12,f13,f14,f2,f3,f6,f7,f8,f10,f15,f16,f17,f18,f38,f62,f184,f441';
   const clistUrl = `https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=${limit}&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f6&fs=b:MK0021,b:MK0022,b:MK0023,b:MK0024&fields=${fields}`;
   const coreSecids = CORE_20_BROAD_ETFS.map((e) => e.secid).join(',');
@@ -1764,9 +1783,10 @@ async function fetchActiveEtfList(limit = 160, isLiveSession = isCnTradingWindow
 
   // 独立拉取 20 只核心宽基 + 全市场前 160 活跃 ETF，防止核心宽基被成交额 Top160 截断遗漏
   const [clistRes, coreRes] = await Promise.allSettled([
-    isEmClistInCooldown() ? Promise.reject(new Error('em_clist_cooldown')) : fetchJson(clistUrl, 7500),
-    fetchJson(coreUrl, 6500),
+    isEmClistInCooldown() ? Promise.reject(new Error('em_clist_cooldown')) : fetchJson(clistUrl, 7500, signal),
+    fetchJson(coreUrl, 6500, signal),
   ]);
+  throwIfAborted(signal);
   const byCode = new Map();
   if (clistRes.status === 'fulfilled') {
     for (const r of clistRes.value?.data?.diff || []) {
@@ -1787,15 +1807,18 @@ async function fetchActiveEtfList(limit = 160, isLiveSession = isCnTradingWindow
   // 切换新浪全市场活跃 ETF 榜单 + 腾讯财经实时快照（含 4 位精度 IOPV 与总份额/规模）补齐
   const missingCore = CORE_20_BROAD_ETFS.filter((e) => !byCode.has(e.code));
   if (byCode.size <= CORE_20_BROAD_ETFS.length || missingCore.length > 0) {
+    throwIfAborted(signal);
     const sinaSecids =
       byCode.size <= CORE_20_BROAD_ETFS.length ? await fetchActiveEtfSecidsFallback(limit).catch(() => []) : [];
+    throwIfAborted(signal);
     const secidSet = new Set([...sinaSecids, ...buildFallbackCuratedSecids(), ...missingCore.map((e) => e.secid)]);
     const needSecids = [...secidSet].filter((s) => {
       const c = String(s).replace(/^\d+\./, '');
       return c && !byCode.has(c);
     });
     if (needSecids.length > 0) {
-      const tencentRows = await fetchTencentEtfSnapshots(needSecids, isLiveSession).catch(() => []);
+      const tencentRows = await fetchTencentEtfSnapshots(needSecids, isLiveSession, signal).catch(() => []);
+      throwIfAborted(signal);
       for (const item of tencentRows) {
         if (item.code && !byCode.has(item.code)) byCode.set(item.code, item);
       }
@@ -2001,23 +2024,27 @@ function aggregateCore20IntradayPacing({ shIntraday, memberTrends, memberDaily }
   };
 }
 
-async function fetchCore20IntradayAndPacing(guard = getWorkspaceGuard()) {
+async function fetchCore20IntradayAndPacing(guard = getWorkspaceGuard(), signal = null) {
+  if (signal?.aborted) return null;
   const hit = getCached('etf_core20_intraday', 30000, guard);
   if (hit) return hit;
 
   const [shIntraday, memberTrends, memberDaily] = await Promise.all([
-    fetchEtfIntradayNormalized('1.000001').catch(() => ({ available: false, points: [], preClose: null, tradeDate: null })),
+    fetchEtfIntradayNormalized('1.000001', signal).catch(() => ({ available: false, points: [], preClose: null, tradeDate: null })),
     mapWithConcurrency(CORE_20_BROAD_ETFS, 6, async (etf) => {
-      const tr = await fetchEtfIntradayNormalized(etf.secid).catch(() => null);
+      if (signal?.aborted) return { etf, trend: null };
+      const tr = await fetchEtfIntradayNormalized(etf.secid, signal).catch(() => null);
       return { etf, trend: tr };
     }),
     // 全部 20 只核心宽基同口径抓取 25 日日线，拒绝仅抓前 10 只乘固定外推系数
     mapWithConcurrency(CORE_20_BROAD_ETFS, 6, async (etf) => {
-      const kl = await fetchDirectEastmoneyDailyKlines(etf.secid, 25).catch(() => []);
+      if (signal?.aborted) return { code: etf.code, klines: [] };
+      const kl = await fetchDirectEastmoneyDailyKlines(etf.secid, 25, signal).catch(() => []);
       return { code: etf.code, klines: kl };
     }),
   ]);
 
+  if (signal?.aborted) return null;
   const result = aggregateCore20IntradayPacing({ shIntraday, memberTrends, memberDaily });
   return setCached('etf_core20_intraday', result, guard);
 }
@@ -2026,6 +2053,8 @@ async function fetchCore20IntradayAndPacing(guard = getWorkspaceGuard()) {
  * 100% 纯读看板查询（GET 绝不落盘修改 etf-shares-history.local.json，且严格按工作空间代数隔离缓存）
  */
 async function fetchEtfFlowDashboard(options = {}) {
+  const signal = options.signal || null;
+  throwIfAborted(signal);
   const guard = getWorkspaceGuard(options);
   const force = Boolean(options.forceRefresh);
   const categoryFilter = String(options.category || 'all').trim();
@@ -2045,9 +2074,10 @@ async function fetchEtfFlowDashboard(options = {}) {
     let errorMsg = null;
 
     const [listRes, intradayRes] = await Promise.allSettled([
-      fetchActiveEtfList(160, isLiveSession),
-      fetchCore20IntradayAndPacing(guard),
+      fetchActiveEtfList(160, isLiveSession, signal),
+      fetchCore20IntradayAndPacing(guard, signal),
     ]);
+    throwIfAborted(signal);
 
     if (listRes.status === 'fulfilled' && Array.isArray(listRes.value) && listRes.value.length > 0) {
       etfs = listRes.value;

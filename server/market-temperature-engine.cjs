@@ -615,19 +615,41 @@ async function mapWithConcurrency(items, limit, worker) {
   return results;
 }
 
-async function fetchJsonDirect(url, timeoutMs = 6500) {
+function combineAbortSignal(signal, timeoutMs) {
+  return signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+}
+
+function throwIfAborted(signal) {
+  if (!signal?.aborted) return;
+  if (signal.reason instanceof Error) throw signal.reason;
+  const err = new Error(typeof signal.reason === 'string' && signal.reason ? signal.reason : '上游请求已中止');
+  err.name = 'AbortError';
+  err.cancelled = true;
+  throw err;
+}
+
+async function fetchJsonDirect(url, timeoutMs = 6500, signal = null) {
+  throwIfAborted(signal);
   if (isEastmoneyUrl(url)) {
-    return fetchEastmoneyJson(url, { headers: HEADERS, timeoutMs });
+    return fetchEastmoneyJson(url, { headers: HEADERS, timeoutMs, signal });
   }
-  const res = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(timeoutMs) });
+  const res = await fetch(url, { headers: HEADERS, signal: combineAbortSignal(signal, timeoutMs) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
-async function fetchClistMirrorJson(pathAndQuery, timeoutMs = 5500) {
+async function fetchClistMirrorJson(pathAndQuery, timeoutMs = 5500, signalOrOpts = null) {
+  const signal =
+    signalOrOpts && typeof signalOrOpts.aborted === 'boolean'
+      ? signalOrOpts
+      : signalOrOpts && typeof signalOrOpts === 'object'
+      ? signalOrOpts.signal || null
+      : null;
+  throwIfAborted(signal);
   const json = await fetchEastmoneyJson(`${EM_CLIST_MIRRORS[0]}${pathAndQuery}`, {
     headers: HEADERS,
     timeoutMs,
+    signal,
   });
   if (json && json.data) return json;
   throw new Error('市场数据请求失败');
@@ -768,10 +790,11 @@ function normalizeBars(rawList) {
   return list;
 }
 
-async function fetchEastMoneyKlines(secid, tf = 'day', limit = 600, expectedCode) {
+async function fetchEastMoneyKlines(secid, tf = 'day', limit = 600, expectedCode, signal = null) {
+  throwIfAborted(signal);
   const klt = tf === 'week' ? 102 : 101;
   const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${encodeURIComponent(secid)}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61&klt=${klt}&fqt=1&end=20500101&lmt=${limit}`;
-  const json = await fetchJsonDirect(url, limit >= 500 ? 8500 : 6500);
+  const json = await fetchJsonDirect(url, limit >= 500 ? 8500 : 6500, signal);
   if (expectedCode && String(json?.data?.code || '').toUpperCase() !== expectedCode) return [];
   const klines = json?.data?.klines;
   if (!Array.isArray(klines) || klines.length < 2) return [];
@@ -822,17 +845,20 @@ function readSoxWithYfinance(timeout) {
   });
 }
 
-async function fetchSoxIndexKlines(tf, limit, { fetchFn, fallbackChartProvider, timeoutMs = 15_000 } = {}) {
+async function fetchSoxIndexKlines(tf, limit, { fetchFn, fallbackChartProvider, timeoutMs = 15_000, signal = null } = {}) {
+  if (signal?.aborted) return [];
   const load = async () => {
+    if (signal?.aborted) return null;
     const end = Date.now() + timeoutMs;
     try {
       const response = await (fetchFn || fetch)(
         'https://query1.finance.yahoo.com/v8/finance/chart/%5ESOX?range=10y&interval=1d',
-        { headers: { 'User-Agent': HEADERS['User-Agent'] }, signal: AbortSignal.timeout(Math.min(timeoutMs, 2500)) }
+        { headers: { 'User-Agent': HEADERS['User-Agent'] }, signal: combineAbortSignal(signal, Math.min(timeoutMs, 2500)) }
       );
       const direct = parseSoxIndexChart(response.ok ? await response.json() : null);
       if (direct.length) return direct;
     } catch { /* Use the existing yfinance client if available. */ }
+    if (signal?.aborted) return null;
     const remaining = end - Date.now();
     const fallback = fallbackChartProvider ?? (fetchFn ? null : readSoxWithYfinance);
     const bars = fallback && remaining > 250 ? parseSoxIndexChart(await fallback(remaining)) : [];
@@ -868,7 +894,8 @@ function parseTencentKlineAmount(rawVal, { qqSymbol = '', market = 'CN', isNewFq
   return rawAmt;
 }
 
-async function fetchTencentIndexKlines(qqSymbol, market, tf = 'day', limit = 600) {
+async function fetchTencentIndexKlines(qqSymbol, market, tf = 'day', limit = 600, signal = null) {
+  if (signal?.aborted) return [];
   const periodKey = tf === 'week' ? 'week' : 'day';
   const endpoints =
     market === 'US'
@@ -884,8 +911,9 @@ async function fetchTencentIndexKlines(qqSymbol, market, tf = 'day', limit = 600
 
   const reqTimeout = limit >= 500 ? 8500 : 6500;
   for (const url of endpoints) {
+    if (signal?.aborted) return [];
     try {
-      const json = await fetchJsonDirect(url, reqTimeout);
+      const json = await fetchJsonDirect(url, reqTimeout, signal);
       const node = json?.data?.[qqSymbol];
       const arr = node?.[`qfq${periodKey}`] || node?.[periodKey] || [];
       if (Array.isArray(arr) && arr.length >= 5) {
@@ -909,6 +937,7 @@ async function fetchTencentIndexKlines(qqSymbol, market, tf = 'day', limit = 600
 }
 
 async function fetchIndexKlines(def, tf = 'day', limit = 600, opts = {}) {
+  throwIfAborted(opts.signal);
   const cleanTf = tf === 'week' ? 'week' : 'day';
   const key = `idx_kline::${def.id}::${cleanTf}::${limit}`;
   if (opts.cacheOnly || (!opts.force && !opts.retryMissingBars)) {
@@ -926,7 +955,7 @@ async function fetchIndexKlines(def, tf = 'day', limit = 600, opts = {}) {
   if (klineCommittedSeq.get(key, Infinity) === null) klineCommittedSeq.set(key, reqSeq - 1);
   const request = loadIndexKlines(def, cleanTf, limit, opts).then(snapshot => {
     const lastSeq = klineCommittedSeq.get(key, Infinity);
-    if (epoch === cacheEpoch && lastSeq !== null && reqSeq > lastSeq) {
+    if (!opts.signal?.aborted && epoch === cacheEpoch && lastSeq !== null && reqSeq > lastSeq) {
       klineCommittedSeq.set(key, reqSeq);
       if (snapshot.bars.length) klineCache.set(key, snapshot);
       else klineCache.delete(key);
@@ -940,9 +969,13 @@ async function fetchIndexKlines(def, tf = 'day', limit = 600, opts = {}) {
 }
 
 async function loadIndexKlines(def, cleanTf, limit, opts) {
+  const signal = opts?.signal || null;
   const barFetchedAt = new Date().toISOString();
   const sourceSecid = def.secid;
   let quoteSource = null;
+  if (signal?.aborted) {
+    return { bars: [], barFetchedAt, sourceSecid: null, quoteSource };
+  }
   if (typeof opts.fetchKlinesImpl === 'function') {
     const injected = await opts.fetchKlinesImpl(def, cleanTf, limit);
     return { bars: normalizeBars(injected || []), barFetchedAt, sourceSecid, quoteSource };
@@ -950,13 +983,14 @@ async function loadIndexKlines(def, cleanTf, limit, opts) {
 
   let bars = [];
   if (def.yahooSymbol === '^SOX') {
+    if (signal?.aborted) return { bars: [], barFetchedAt, sourceSecid: null, quoteSource };
     try {
-      bars = await fetchSoxIndexKlines(cleanTf, limit, { fallbackChartProvider: opts.soxChartProvider });
+      bars = await fetchSoxIndexKlines(cleanTf, limit, { fallbackChartProvider: opts.soxChartProvider, signal });
       if (bars.length) quoteSource = 'Yahoo Finance · ^SOX';
     } catch { /* Same-index Eastmoney fallback below. */ }
   }
   // 1) 首选复用 watchlist-service.cjs 的 fetchMultiTimeframeKlines
-  if (!def.yahooSymbol) {
+  if (!def.yahooSymbol && !signal?.aborted) {
     try {
       const primarySecid = def.emSecids?.[0] || def.secid;
       const primary = await fetchMultiTimeframeKlines(primarySecid, def.market, cleanTf, limit);
@@ -968,13 +1002,15 @@ async function loadIndexKlines(def, cleanTf, limit, opts) {
       // fall through to fallback channels
     }
   }
+  if (signal?.aborted) return { bars: [], barFetchedAt, sourceSecid: null, quoteSource };
 
   // 2) 若主通道数据不足（或请求 >=500 根日线但主通道仅返回 <400 根），尝试东财与腾讯通道补齐
   const needMoreBars = bars.length < 15 || (cleanTf === 'day' && limit >= 500 && bars.length < 400);
   if (needMoreBars) {
     for (const emSecid of def.emSecids || [def.secid]) {
+      if (signal?.aborted) return { bars: [], barFetchedAt, sourceSecid: null, quoteSource };
       try {
-        const emBars = await fetchEastMoneyKlines(emSecid, cleanTf, limit, def.yahooSymbol ? def.code : null);
+        const emBars = await fetchEastMoneyKlines(emSecid, cleanTf, limit, def.yahooSymbol ? def.code : null, signal);
         if (emBars.length > bars.length && emBars.length >= 15) {
           bars = emBars;
           quoteSource = 'Eastmoney · ' + emSecid;
@@ -986,10 +1022,11 @@ async function loadIndexKlines(def, cleanTf, limit, opts) {
     }
   }
 
-  if (bars.length < 15 || (cleanTf === 'day' && limit >= 500 && bars.length < 400)) {
+  if (!signal?.aborted && (bars.length < 15 || (cleanTf === 'day' && limit >= 500 && bars.length < 400))) {
     for (const qqSym of def.qqSymbols || []) {
+      if (signal?.aborted) return { bars: [], barFetchedAt, sourceSecid: null, quoteSource };
       try {
-        const qqBars = await fetchTencentIndexKlines(qqSym, def.market, cleanTf, limit);
+        const qqBars = await fetchTencentIndexKlines(qqSym, def.market, cleanTf, limit, signal);
         if (qqBars.length > bars.length && qqBars.length >= 15) {
           bars = qqBars;
           quoteSource = 'Tencent · ' + qqSym;
@@ -1003,9 +1040,9 @@ async function loadIndexKlines(def, cleanTf, limit, opts) {
 
   // 3) 若 A 股/港股从 watchlist-service 拿到的日K缺成交额，优先用腾讯 newfqkline(零限频) 补全成交额
   const recentHasAmt = bars.slice(-5).some((b) => b.amt > 0);
-  if (bars.length >= 15 && !recentHasAmt && (def.market === 'CN' || def.market === 'HK') && def.qqSymbols?.[0]) {
+  if (!signal?.aborted && bars.length >= 15 && !recentHasAmt && (def.market === 'CN' || def.market === 'HK') && def.qqSymbols?.[0]) {
     try {
-      const qqAmtBars = await fetchTencentIndexKlines(def.qqSymbols[0], def.market, cleanTf, limit);
+      const qqAmtBars = await fetchTencentIndexKlines(def.qqSymbols[0], def.market, cleanTf, limit, signal);
       if (qqAmtBars.length >= 15) {
         const amtByDate = new Map(qqAmtBars.map((b) => [b.date, b.amt]));
         for (const b of bars) {
@@ -1024,9 +1061,10 @@ async function loadIndexKlines(def, cleanTf, limit, opts) {
 // ----------------------------------------------------------------------------
 // A daily bar has no source tick time. Compare it with a separately timestamped
 // quote for the same index; a read performed after close alone is insufficient.
-async function fetchHkCloseQuotes() {
+async function fetchHkCloseQuotes(signal = null) {
+  if (signal?.aborted) return new Map();
   const response = await fetch('https://qt.gtimg.cn/q=' + INDEX_CATALOG.HK.map(def => def.qqSymbols[0]).join(','),
-    { signal: AbortSignal.timeout(2200) });
+    { signal: combineAbortSignal(signal, 2200) });
   if (!response.ok) return new Map();
   const text = new TextDecoder('gb18030').decode(await response.arrayBuffer());
   const rows = text.split(';');
@@ -1058,12 +1096,13 @@ function sameCloseEvidence(a, b) {
 }
 
 async function getBarFreshness(def, tf, snapshot, opts) {
+  const signal = opts?.signal || null;
   const bar = snapshot?.bars?.at(-1);
   const barFetchedAt = bar ? snapshot.barFetchedAt : null;
   const indexSourceMatched = Boolean(bar && snapshot.sourceSecid === def.secid);
   const pending = { barFetchedAt, indexSourceMatched, quoteSource: snapshot?.quoteSource ?? null,
     barCloseVerified: false, barVerifiedQuoteAt: null, verificationReason: bar ? 'unverified' : 'index_bars_unavailable' };
-  if (!indexSourceMatched || tf !== 'day' || def.market === 'US') return pending;
+  if (signal?.aborted || !indexSourceMatched || tf !== 'day' || def.market === 'US') return pending;
   const hk = def.market === 'HK';
   const calendar = hk ? evaluateMarketSession({ market: 'HK', now: new Date(bar.date + 'T17:00:00+08:00') }) : null;
   if (hk && !calendar.isTradingDay) return { ...pending, verificationReason: 'market_calendar_unavailable' };
@@ -1081,12 +1120,16 @@ async function getBarFreshness(def, tf, snapshot, opts) {
     ...(verifiedBar === bar ? {} : { verifiedLastBar: verifiedBar, quoteSource: 'Tencent · ' + tencentSymbol }),
   });
   const getAlternateBar = async () => {
-    if (hk || !tencentSymbol) return null;
+    if (hk || !tencentSymbol || signal?.aborted) return null;
     try {
       const rows = opts.cnCloseBarsProvider ? await opts.cnCloseBarsProvider(def)
         : opts.fetchKlinesImpl ? []
           : await closeQuoteCache.singleflight('daily:' + evidenceKey, 90_000,
-            () => fetchTencentIndexKlines(tencentSymbol, 'CN', 'day', 30));
+            async () => {
+              if (signal?.aborted) return null;
+              const out = await fetchTencentIndexKlines(tencentSymbol, 'CN', 'day', 30, signal);
+              return signal?.aborted ? null : out;
+            });
       const alternate = rows?.findLast(item => item.date === bar.date);
       return alternate && alternate.amt > 0 && sameClosePrices(evidence, closeEvidence(def, alternate))
         ? { ...bar, amt: alternate.amt, vol: alternate.vol } : null;
@@ -1095,6 +1138,7 @@ async function getBarFreshness(def, tf, snapshot, opts) {
     }
   };
   const useSaved = async () => {
+    if (signal?.aborted) return pending;
     const recent = !opts.fetchKlinesImpl && verifiedCloseCache.get(evidenceKey);
     const stored = !hk && loadHistoryStore().history.find(row => row.date === bar.date)?.confirmedCloses?.[def.id];
     const candidates = [[recent, 'verified_quote_cache'], [stored, 'verified_close_archive']]
@@ -1112,8 +1156,14 @@ async function getBarFreshness(def, tf, snapshot, opts) {
     const quoteProvider = hk ? opts.hkCloseQuotesProvider : opts.closeQuotesProvider;
     if (typeof quoteProvider === 'function') quotes = await quoteProvider();
     else if (opts.fetchKlinesImpl) return pending;
-    else quotes = await closeQuoteCache.singleflight(def.market, 90_000,
-      hk ? fetchHkCloseQuotes : () => fetchCnBatchQuotes(INDEX_CATALOG.CN.map(index => index.secid), { timeoutMs: 1800 }));
+    else quotes = await closeQuoteCache.singleflight(def.market, 90_000, async () => {
+      if (signal?.aborted) return null;
+      const q = hk
+        ? await fetchHkCloseQuotes(signal)
+        : await fetchCnBatchQuotes(INDEX_CATALOG.CN.map(index => index.secid), { timeoutMs: 1800, signal });
+      return signal?.aborted ? null : q;
+    });
+    if (signal?.aborted) return pending;
     const quote = quotes?.get(def.code);
     if (!quote) return useSaved();
     if (quote.secid !== def.secid || quote.tencentSymbol !== tencentSymbol) return missing('quote_identity_mismatch');
@@ -1463,7 +1513,7 @@ function runWithPyBreadthSlot(task) {
 }
 
 async function fetchPoolBreadthTemperature(poolId, days = 260, opts = {}) {
-  if (!poolId) return null;
+  if (!poolId || opts?.signal?.aborted) return null;
   const asOfDate = normalizeOptAsOfDate(opts.asOfDate);
   if (typeof opts.breadthProvider === 'function') {
     try {
@@ -1578,6 +1628,7 @@ async function invokePythonMarketStress(market = 'CN', days = 420, timeoutMs = 2
 }
 
 async function fetchMarketStressEvidences(market = 'CN', days = 420, opts = {}) {
+  if (opts?.signal?.aborted) return new Map();
   const mkt = normalizeMarket(market);
   const asOfDate = normalizeOptAsOfDate(opts.asOfDate);
   if (typeof opts.stressEvidencesProvider === 'function') {
@@ -2806,10 +2857,11 @@ function computeBreadthDistributionFromRows(rows, opts = {}) {
   };
 }
 
-async function fetchTencentSectorTicks(rows) {
+async function fetchTencentSectorTicks(rows, signal = null) {
+  if (signal?.aborted) return new Map();
   const codes = rows.map(row => String(row.f12)).filter(code => /^pt\d{8}$/.test(code));
   if (!codes.length) return new Map();
-  const res = await fetch('https://qt.gtimg.cn/q=' + codes.join(','), { signal: AbortSignal.timeout(2500) });
+  const res = await fetch('https://qt.gtimg.cn/q=' + codes.join(','), { signal: combineAbortSignal(signal, 2500) });
   if (!res.ok) return new Map();
   const text = new TextDecoder('gb18030').decode(await res.arrayBuffer());
   const ticks = new Map();
@@ -3099,6 +3151,8 @@ function buildUnavailableBreadthDistribution(asOfDate, opts = {}, meta = {}) {
  * 才标记 available: true 并传出 totalTradableCount，严禁局部失败拿首页前 100 伪装全市场分布。
  */
 async function fetchAllABreadthDistribution(opts = {}) {
+  const signal = opts.signal || null;
+  if (signal?.aborted) return null;
   const requestedAsOfDate = normalizeOptAsOfDate(opts.asOfDate);
   const nowClock = getLocalClockParts(opts.now || new Date(), 'CN');
   const todayIso = nowClock.dateStr;
@@ -3127,6 +3181,7 @@ async function fetchAllABreadthDistribution(opts = {}) {
   const key = requestedAsOfDate ? `cn_all_a_breadth_dist::${requestedAsOfDate}` : 'cn_all_a_breadth_dist::live';
 
   const runTieredFetch = async () => {
+    if (signal?.aborted) return null;
     // Tier 1: 盘后或历史 asOfDate 且本地 market.duckdb 有当日完整 cn_all（>= 4800 有效标的）时直读本地截面
     if (isHistoricalAsOf || isPostCloseOrClosed) {
       try {
@@ -3197,11 +3252,26 @@ async function fetchAllABreadthDistribution(opts = {}) {
     }
 
     // Tier 2: 实时主通道 —— 强化版腾讯全 A 分页（并发 8，零东财配额，1 次定向补拉 + 完整性硬闸门）
+    if (signal?.aborted) return null;
     try {
+      const fbOpts = {
+        concurrency: 8,
+        retryDelayMs: opts.retryDelayMs,
+        ...(signal
+          ? {
+              fetchJsonImpl: async (url, headers, timeoutMs = 8000) => {
+                throwIfAborted(signal);
+                const res = await fetch(url, { headers, signal: combineAbortSignal(signal, timeoutMs) });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                return res.json();
+              },
+            }
+          : {}),
+      };
       const fb =
         typeof opts.tencentBreadthProvider === 'function'
           ? await opts.tencentBreadthProvider({ concurrency: 8, retryDelayMs: opts.retryDelayMs })
-          : await fetchAllABreadthRowsFallback({ concurrency: 8, retryDelayMs: opts.retryDelayMs });
+          : await fetchAllABreadthRowsFallback(fbOpts);
       const txRows = Array.isArray(fb?.rows) ? fb.rows : [];
       const txExpected = Number(fb?.expectedTotal ?? fb?.total ?? 0);
       const txFailed = Number(fb?.failedPages ?? 0);
@@ -3244,10 +3314,11 @@ async function fetchAllABreadthDistribution(opts = {}) {
     }
 
     // Tier 3: 东财 clist 仅作实时备用（1 次定向补拉 + 同等完整性硬闸门，严禁拿首页前 100 充数）
+    if (signal?.aborted) return null;
     const emFetcher =
       typeof opts.eastmoneyPageFetcher === 'function'
         ? opts.eastmoneyPageFetcher
-        : async (pn, buildPathFn) => fetchClistMirrorJson(buildPathFn(pn), 5500);
+        : async (pn, buildPathFn) => fetchClistMirrorJson(buildPathFn(pn), 5500, signal);
     const retryDelayMs = Number.isFinite(Number(opts.retryDelayMs)) ? Math.max(0, Number(opts.retryDelayMs)) : 120;
 
     if (typeof opts.eastmoneyPageFetcher === 'function' || !isEmClistInCooldown()) {
@@ -3262,6 +3333,7 @@ async function fetchAllABreadthDistribution(opts = {}) {
         let firstRows = [];
         let circuitAborted = false;
         for (let attempt = 0; attempt < 2; attempt++) {
+          if (signal?.aborted) return null;
           try {
             const json = await emFetcher(1, buildPath);
             const diff = Array.isArray(json?.data?.diff)
@@ -3275,14 +3347,16 @@ async function fetchAllABreadthDistribution(opts = {}) {
               break;
             }
           } catch (err) {
+            if (signal?.aborted) return null;
             if (isNoRetryEastmoneyError(err)) {
               circuitAborted = true;
               break;
             }
           }
-          if (attempt === 0) await sleepBrief(retryDelayMs);
+          if (attempt === 0 && !signal?.aborted) await sleepBrief(retryDelayMs);
         }
 
+        if (signal?.aborted) return null;
         if (!firstRows.length || circuitAborted) {
           throw new Error('全A涨跌分布东财备用首页为空或熔断');
         }
@@ -3299,7 +3373,7 @@ async function fetchAllABreadthDistribution(opts = {}) {
         const fetchEmPage = async (idx) => {
           const pn = pageNums[idx];
           const isLastPage = pn === totalPages;
-          if (circuitAborted) {
+          if (circuitAborted || signal?.aborted) {
             pageRows[idx] = [];
             failedFlags[idx] = true;
             return;
@@ -3349,13 +3423,16 @@ async function fetchAllABreadthDistribution(opts = {}) {
           for (let i = 0; i < failedFlags.length; i++) {
             if (failedFlags[i]) failedIndices.push(i);
           }
-          if (failedIndices.length > 0 && !circuitAborted) {
+          if (failedIndices.length > 0 && !circuitAborted && !signal?.aborted) {
             await sleepBrief(retryDelayMs);
-            await mapWithConcurrency(failedIndices, Math.min(4, failedIndices.length), async (targetIdx) => {
-              await fetchEmPage(targetIdx);
-            });
+            if (!signal?.aborted) {
+              await mapWithConcurrency(failedIndices, Math.min(4, failedIndices.length), async (targetIdx) => {
+                await fetchEmPage(targetIdx);
+              });
+            }
           }
         }
+        if (signal?.aborted) return null;
 
         const failedPages = failedFlags.filter(Boolean).length;
         const dedupByCode = new Map();
@@ -3392,15 +3469,17 @@ async function fetchAllABreadthDistribution(opts = {}) {
               source: 'eastmoney_clist',
             };
           }
-        } else if (typeof opts.eastmoneyPageFetcher !== 'function' && failedPages > 0) {
+        } else if (!signal?.aborted && typeof opts.eastmoneyPageFetcher !== 'function' && failedPages > 0) {
           markEmClistFailed();
         }
       } catch (err) {
-        if (typeof opts.eastmoneyPageFetcher !== 'function' && err?.message !== 'em_clist_cooldown') {
+        if (!signal?.aborted && typeof opts.eastmoneyPageFetcher !== 'function' && err?.message !== 'em_clist_cooldown') {
           markEmClistFailed();
         }
       }
     }
+
+    if (signal?.aborted) return null;
 
     // 仅允许复用同日完整落盘快照，绝不拿过期历史日或局部 100 条伪装当日分布
     const hist = loadHistoryStore().history;
@@ -3451,28 +3530,33 @@ async function fetchAllABreadthDistribution(opts = {}) {
 // ----------------------------------------------------------------------------
 
 async function fetchCnSectorHeat(opts = {}) {
+  const signal = opts.signal || null;
+  if (signal?.aborted) return [];
   const key = 'cn_sector_heat';
   return sectorCache.singleflight(
     key,
     90 * 1000,
     async () => {
+      if (signal?.aborted) return null;
       try {
         const quoteFetchedAt = new Date().toISOString();
         const pathQ = `/api/qt/clist/get?pn=1&pz=80&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f6&fs=${encodeURIComponent('m:90+t:2+f:!50')}&fields=f12,f14,f3,f6,f24,f25,f104,f105,f109,f160,f124`;
         let rawRows = [];
         let quoteSource = 'Eastmoney';
         if (!isEmClistInCooldown()) {
-          const json = await fetchClistMirrorJson(pathQ, 5500, 0).catch(() => {
-            markEmClistFailed();
+          const json = await fetchClistMirrorJson(pathQ, 5500, signal).catch(() => {
+            if (!signal?.aborted) markEmClistFailed();
             return null;
           });
           rawRows = Array.isArray(json?.data?.diff) ? json.data.diff : [];
         }
+        if (signal?.aborted) return null;
         if (!rawRows.length) {
           const fb = await fetchClistFallback('m:90+t:2+f:!50', 'f6', 1, 80, 1).catch(() => null);
           rawRows = Array.isArray(fb?.rows) ? fb.rows : [];
           quoteSource = 'Tencent';
         }
+        if (signal?.aborted) return null;
         if (!rawRows.length) return [];
 
         // 过滤申万二三级带罗马数字后缀的重复细分板块，保留核心一级/主流行业（最多 48 个）
@@ -3487,19 +3571,21 @@ async function fetchCnSectorHeat(opts = {}) {
         }
 
         // 仅对成交额前 8 个权重核心板块以低并发(2)抓取 K 线校准，避免触及东财 push2his 频控
-        const tickRequest = quoteSource === 'Tencent' ? fetchTencentSectorTicks(rows).catch(() => new Map()) : Promise.resolve(new Map());
+        const tickRequest = quoteSource === 'Tencent' ? fetchTencentSectorTicks(rows, signal).catch(() => new Map()) : Promise.resolve(new Map());
         const topForKline = rows.slice(0, 8).filter(row => /^BK\d+$/i.test(row.f12));
         const klineTempMap = new Map();
         await mapWithConcurrency(topForKline, 2, async (row) => {
+          if (signal?.aborted) return;
           const bkCode = String(row.f12 || '').trim();
           if (!bkCode) return;
           const kRes = await sectorKlineCache.singleflight(
             `bk_k::${bkCode}`,
             5 * 60 * 1000,
             async () => {
+              if (signal?.aborted) return null;
               const barFetchedAt = new Date().toISOString();
-              const bars = await fetchEastMoneyKlines(`90.${bkCode}`, 'day', 70);
-              if (bars.length < 15) return null;
+              const bars = await fetchEastMoneyKlines(`90.${bkCode}`, 'day', 70, null, signal);
+              if (signal?.aborted || bars.length < 15) return null;
               const ann = computeIndexStructureTemperatureSeries(bars);
               const last = ann[ann.length - 1];
               return last ? { temperature: last.temperature, state: last.state, signalDate: last.date, close: last.close, barFetchedAt } : null;
@@ -3508,6 +3594,7 @@ async function fetchCnSectorHeat(opts = {}) {
           ).catch(() => null);
           if (kRes) klineTempMap.set(bkCode, kRes);
         });
+        if (signal?.aborted) return null;
 
         const ticks = await tickRequest;
         const list = [];
@@ -3592,22 +3679,27 @@ function combineTwoMarketVolumeBars(shBars, szBars) {
 }
 
 async function fetchCnTwoMarketVolumeTrend(opts = {}) {
+  const signal = opts.signal || null;
+  if (signal?.aborted) return null;
   const key = 'cn_two_market_vol_trend';
   return volumeTrendCache.singleflight(
     key,
     90 * 1000,
     async () => {
+      if (signal?.aborted) return null;
       // 优先走腾讯 newfqkline（零限频、精准返回沪深成交额 万元），失败再回退东财 push2his
       let [shBars, szBars] = await Promise.all([
-        fetchTencentIndexKlines('sh000001', 'CN', 'day', 65).catch(() => []),
-        fetchTencentIndexKlines('sz399001', 'CN', 'day', 65).catch(() => []),
+        fetchTencentIndexKlines('sh000001', 'CN', 'day', 65, signal).catch(() => []),
+        fetchTencentIndexKlines('sz399001', 'CN', 'day', 65, signal).catch(() => []),
       ]);
+      if (signal?.aborted) return null;
       const qqHasAmt = shBars.slice(-5).some((b) => b.amt > 0) && szBars.slice(-5).some((b) => b.amt > 0);
       if (!qqHasAmt) {
         const [emSh, emSz] = await Promise.all([
-          fetchEastMoneyKlines('1.000001', 'day', 65).catch(() => []),
-          fetchEastMoneyKlines('0.399001', 'day', 65).catch(() => []),
+          fetchEastMoneyKlines('1.000001', 'day', 65, null, signal).catch(() => []),
+          fetchEastMoneyKlines('0.399001', 'day', 65, null, signal).catch(() => []),
         ]);
+        if (signal?.aborted) return null;
         if (emSh.length) shBars = emSh;
         if (emSz.length) szBars = emSz;
       }
@@ -5215,7 +5307,9 @@ async function fetchCnShortTermSentimentContext({
   isReplaying = false,
   force = false,
   rawProvider = null,
+  signal = null,
 } = {}) {
+  if (signal?.aborted) return null;
   const key = readOnly || skipPersist ? 'cn_short_term_ctx_ro' : 'cn_short_term_ctx';
   const cutoffDate = asOfDate ? String(asOfDate).trim().slice(0, 10) : null;
   const isReadOnlyHistorical = Boolean(cutoffDate || readOnly || skipPersist || isReplaying);
@@ -5256,6 +5350,7 @@ async function fetchCnShortTermSentimentContext({
           key,
           45 * 1000,
           async () => {
+            if (signal?.aborted) return null;
             const [sentRes, ladderRes, capRes] = await Promise.allSettled([
               fetchMarketSentimentSnapshot(),
               fetchBoardLadderAndCycle('', {
@@ -5264,21 +5359,24 @@ async function fetchCnShortTermSentimentContext({
                 isReplaying: Boolean(isReplaying),
               }),
               (async () => {
+                if (signal?.aborted) return { data: { diff: [] } };
                 if (!isEmClistInCooldown()) {
                   const emRes = await fetchClistMirrorJson(
                     `/api/qt/clist/get?pn=1&pz=20&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f6&fs=${encodeURIComponent('m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23')}&fields=f12,f3,f6`,
                     5000,
-                    1
+                    signal
                   ).catch(() => {
-                    markEmClistFailed();
+                    if (!signal?.aborted) markEmClistFailed();
                     return null;
                   });
                   if (Array.isArray(emRes?.data?.diff) && emRes.data.diff.length > 0) return emRes;
                 }
+                if (signal?.aborted) return { data: { diff: [] } };
                 const fb = await fetchClistFallback('m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23', 'f6', 1, 20, 1).catch(() => null);
                 return fb?.rows?.length ? { data: { diff: fb.rows } } : { data: { diff: [] } };
               })(),
             ]);
+            if (signal?.aborted) return null;
 
             const sentiment = sentRes.status === 'fulfilled' ? sentRes.value : null;
             const ladder = ladderRes.status === 'fulfilled' ? ladderRes.value : null;
@@ -5561,6 +5659,8 @@ function lastConfirmedPositionPoint(def, series, freshness) {
 }
 
 async function getMarketTempOverview(params = {}, opts = {}) {
+  const signal = opts.signal || null;
+  throwIfAborted(signal);
   const observedAt = new Date().toISOString();
   const market = normalizeMarket(params.market || 'CN');
   const days = Math.max(30, Math.min(500, Math.floor(Number(params.days) || 120)));
@@ -5587,29 +5687,30 @@ async function getMarketTempOverview(params = {}, opts = {}) {
     market === 'CN'
       ? (typeof opts.breadthDistProvider === 'function'
           ? opts.breadthDistProvider()
-          : fetchAllABreadthDistribution({ force })
+          : fetchAllABreadthDistribution({ force, signal })
         ).catch(() => null)
       : Promise.resolve(null),
     market === 'CN' && !params.deferSector
       ? (typeof opts.sectorHeatProvider === 'function'
           ? opts.sectorHeatProvider()
-          : fetchCnSectorHeat({ force })
+          : fetchCnSectorHeat({ force, signal })
         ).catch(() => [])
       : Promise.resolve([]),
     market === 'CN'
       ? (typeof opts.volumeTrendProvider === 'function'
           ? opts.volumeTrendProvider()
-          : fetchCnTwoMarketVolumeTrend({ force })
+          : fetchCnTwoMarketVolumeTrend({ force, signal })
         ).catch(() => null)
       : Promise.resolve(null),
   ]);
+  throwIfAborted(signal);
 
   const dailyBreadthMap = market === 'CN' ? buildDailyBreadthMap(breadthDist) : new Map();
 
   // 2) 并发计算全部宽基正交温度 v2（零混接、零未来函数）
   const computedList = await Promise.all(
     indexKlinesList.map(async ({ def, bars, freshness }) => {
-      if (!bars.length) return { def, bars: [], computed: null };
+      if (!bars.length || signal?.aborted) return { def, bars: [], computed: null };
       const computed = await computeIndexTemperatureAdaptive(def, bars, {
         ...opts,
         tf: 'day',
@@ -5620,6 +5721,7 @@ async function getMarketTempOverview(params = {}, opts = {}) {
       return { def, bars, computed, freshness };
     })
   );
+  throwIfAborted(signal);
 
   const byId = new Map(computedList.map((x) => [x.def.id, x]));
   const indices = [];
@@ -5720,8 +5822,10 @@ async function getMarketTempOverview(params = {}, opts = {}) {
           totalTradableCount,
           totalTradableAsOfDate,
           force,
+          signal,
         })
     ).catch(() => null);
+    throwIfAborted(signal);
     if (stCtx) {
       shortTermSentiment = stCtx.shortTermSentiment || null;
       shortTermByDate = stCtx.seriesByDate || new Map();
@@ -5842,6 +5946,7 @@ async function getMarketTempOverview(params = {}, opts = {}) {
   }
 
   // 8) 若显式要求落盘（如 refresh / 盘后蓄水），严格按源日期 === asOfDate 持久化，错日一律写 null 防跨日污染
+  throwIfAborted(signal);
   let archivedCnTemperature = null;
   let closeProgress = market === 'CN' ? getTemperatureCloseProgress(asOfDate) : null;
   if (shouldArchive) {
@@ -5920,6 +6025,8 @@ async function getMarketTempOverview(params = {}, opts = {}) {
 }
 
 async function getMarketTempIndexAnalysis(params = {}, opts = {}) {
+  const signal = opts.signal || null;
+  throwIfAborted(signal);
   const requestedId = String(params.index || params.indexId || '').trim().toLowerCase();
   const def = resolveIndexDef(params.market || 'CN', requestedId);
   const market = def.market;
@@ -5940,21 +6047,23 @@ async function getMarketTempIndexAnalysis(params = {}, opts = {}) {
     market === 'CN' && tf === 'day'
       ? (typeof opts.breadthDistProvider === 'function'
           ? opts.breadthDistProvider()
-          : fetchAllABreadthDistribution({ force: false })
+          : fetchAllABreadthDistribution({ force: false, signal })
         ).catch(() => null)
       : Promise.resolve(null),
     market === 'CN' && tf === 'day'
       ? (typeof opts.volumeTrendProvider === 'function'
           ? opts.volumeTrendProvider()
-          : fetchCnTwoMarketVolumeTrend({ force: false })
+          : fetchCnTwoMarketVolumeTrend({ force: false, signal })
         ).catch(() => null)
       : Promise.resolve(null),
     tf === 'day'
       ? fetchMarketStressEvidences(market, Math.max(420, limit), { ...opts, force }).catch(() => new Map())
       : Promise.resolve(new Map()),
   ]);
+  throwIfAborted(signal);
 
   const { bars, freshness } = await getVerifiedIndexSnapshot(def, tf, snapshot, opts);
+  throwIfAborted(signal);
   const dailyBreadthMap = market === 'CN' && tf === 'day' ? buildDailyBreadthMap(breadthDist) : new Map();
   const computed = await computeIndexTemperatureAdaptive(def, bars, {
     ...opts,
@@ -5964,6 +6073,7 @@ async function getMarketTempIndexAnalysis(params = {}, opts = {}) {
     forceStructureBasis: tf === 'week', // 周K 统一走价格代理口径
     dailyBreadthMap,
   });
+  throwIfAborted(signal);
 
   const latestBar = computed.annotated.at(-1) || null;
   const latestMarketTemp = latestBar?.temperature ?? 50;
@@ -5995,9 +6105,11 @@ async function getMarketTempIndexAnalysis(params = {}, opts = {}) {
               totalTradableCount,
               totalTradableAsOfDate: totalTradableDate,
               force: false,
+              signal,
             })
         ).catch(() => null)
       : null;
+  throwIfAborted(signal);
 
   const { series, latest, nearResistance, rangeFloor } = buildIndexAnalysisSeries(computed.annotated, {
     market,
@@ -6235,6 +6347,8 @@ function buildSummaryItemText({
 }
 
 async function getMarketTempSummary(params = {}, opts = {}) {
+  const signal = opts.signal || null;
+  throwIfAborted(signal);
   const tStart = Date.now();
   const rawAsOf = params.asOfDate ?? opts.asOfDate ?? null;
   let asOfDate = null;
@@ -6387,16 +6501,17 @@ async function getMarketTempSummary(params = {}, opts = {}) {
     ),
     (typeof opts.breadthDistProvider === 'function'
       ? opts.breadthDistProvider()
-      : fetchAllABreadthDistribution({ force, asOfDate })
+      : fetchAllABreadthDistribution({ force, asOfDate, signal })
     ).catch(() => null),
     (typeof opts.volumeTrendProvider === 'function'
       ? opts.volumeTrendProvider()
-      : fetchCnTwoMarketVolumeTrend({ force })
+      : fetchCnTwoMarketVolumeTrend({ force, signal })
     ).catch(() => null),
     fetchMarketStressEvidences('CN', 600, { ...opts, asOfDate, force }).catch(() => new Map()),
     fetchMarketStressEvidences('HK', 600, { ...opts, asOfDate, force }).catch(() => new Map()),
     fetchMarketStressEvidences('US', 600, { ...opts, asOfDate, force }).catch(() => new Map()),
   ]);
+  throwIfAborted(signal);
 
   // 严格因果截断：若指定 asOfDate，则过滤所有未来日数据
   const truncatedIndexList = indexKlinesList.map(({ def, bars, freshness }) => ({
@@ -6425,7 +6540,7 @@ async function getMarketTempSummary(params = {}, opts = {}) {
   // 2) 并发计算 15 只指数的正交温度 v2
   const computedList = await Promise.all(
     truncatedIndexList.map(async ({ def, bars, freshness }) => {
-      if (!bars.length) return { def, bars: [], computed: null };
+      if (!bars.length || signal?.aborted) return { def, bars: [], computed: null };
       const computed = await computeIndexTemperatureAdaptive(def, bars, {
         ...opts,
         asOfDate,
@@ -6437,6 +6552,7 @@ async function getMarketTempSummary(params = {}, opts = {}) {
       return { def, bars, computed, freshness };
     })
   );
+  throwIfAborted(signal);
 
   // 3) CN 短线情绪上下文（仅 1 次，严格截断至 <= asOfDate）
   const cnAllItem = computedList.find((x) => x.def.id === 'cn_all' && x.computed?.annotated?.length);
@@ -6474,9 +6590,11 @@ async function getMarketTempSummary(params = {}, opts = {}) {
             skipPersist: skipPersistFlag,
             isReplaying: isReplayingFlag,
             force,
+            signal,
           })
       ).catch(() => null)
     : null;
+  throwIfAborted(signal);
 
   const cnShortTermByDate = filterMapAsOf(stCtx?.seriesByDate || new Map(), asOfDate);
   const cnLatestShortTermMeta =
@@ -6611,6 +6729,7 @@ async function getMarketTempSummary(params = {}, opts = {}) {
     disclaimer: RESEARCH_DISCLAIMER,
   };
 
+  throwIfAborted(signal);
   const lastCommittedSeq = summaryCommittedSeq.get(fullCacheKey, Infinity);
   if (indices.length > 0 && startEpoch === cacheEpoch && lastCommittedSeq !== null && reqSeq > lastCommittedSeq) {
     summaryCommittedSeq.set(fullCacheKey, reqSeq);
