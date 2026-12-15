@@ -118,7 +118,7 @@ export const OpenApiMcpPanel: React.FC<OpenApiMcpPanelProps> = ({
 
   // 签发表单
   const [label, setLabel] = useState('antigravity-mcp');
-  const [ttlDays, setTtlDays] = useState<number>(90);
+  const [ttlDays, setTtlDays] = useState<number>(30);
   const [selectedScopes, setSelectedScopes] = useState<string[]>(
     SCOPE_ITEMS.filter((s) => s.defaultChecked).map((s) => s.key)
   );
@@ -417,7 +417,7 @@ export const OpenApiMcpPanel: React.FC<OpenApiMcpPanelProps> = ({
                 className="select"
                 style={{ height: 30, fontSize: 12 }}
                 value={ttlDays}
-                onChange={(e) => setTtlDays(Number(e.target.value) || 90)}
+                onChange={(e) => setTtlDays(Number(e.target.value) || 30)}
               >
                 <option value={1}>{t('有效期 1 天', '1 day')}</option>
                 <option value={7}>{t('有效期 7 天', '7 days')}</option>

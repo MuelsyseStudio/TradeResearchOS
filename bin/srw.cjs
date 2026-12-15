@@ -19,6 +19,7 @@ const { spawnSync } = require('node:child_process');
 const APP_ROOT = path.resolve(__dirname, '..');
 const SERVER_ENTRY = path.join(APP_ROOT, 'server', 'index.cjs');
 const DEFAULT_SCOPES = ['read:kb', 'read:market', 'read:research', 'run:backtest'];
+const DEFAULT_TOKEN_DAYS = 30;
 const DEFAULT_HTTP_URL = 'http://127.0.0.1:3721';
 
 function resolveCliConfigPath(overridePath) {
@@ -449,7 +450,7 @@ function printHelp() {
 令牌、MCP 与配置:
   srw health                                          检查本地工作空间、令牌与 3721 服务健康状态
   srw meta                                            查看 Open API 能力矩阵与当前令牌权限
-  srw token issue [--label 名称] [--scopes ...] [--days 90] [--enable-draft] [--save]
+  srw token issue [--label 名称] [--scopes ...] [--days 30] [--enable-draft] [--save]
   srw token list [--active-only]
   srw token verify
   srw token revoke <tokenId> [--reason 原因]
@@ -680,7 +681,7 @@ async function runCli(argv = process.argv.slice(2)) {
         scopes.push('propose:draft');
       }
       const days = toOptionalNum(flags.days);
-      const ttlSeconds = toOptionalInt(flags.ttl) || (days ? Math.round(days * 86400) : 90 * 86400);
+      const ttlSeconds = toOptionalInt(flags.ttl) || (days ? Math.round(days * 86400) : DEFAULT_TOKEN_DAYS * 86400);
       const label = String(flags.label || 'srw-cli').trim();
 
       let issued;
