@@ -49,9 +49,26 @@
   <body>
     <div id="root">
       <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,'Microsoft YaHei',sans-serif;font-size:13px;opacity:0.75;">
-        正在加载二级投研工作台...
+        <span id="srw-boot-text">正在加载二级投研工作台...</span>
       </div>
     </div>
+    <script>
+      // First-run language: a saved choice wins, otherwise follow the browser (zh* = Chinese, anything else = English).
+      (function () {
+        try {
+          var saved = localStorage.getItem('srw-lang');
+          var langs = (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || '']);
+          var first = String(langs[0] || '');
+          var lang = saved === 'en' || saved === 'zh' ? saved : first ? (/^zh\b/i.test(first) ? 'zh' : 'en') : 'zh';
+          if (lang === 'en') {
+            document.documentElement.setAttribute('lang', 'en');
+            document.title = 'TradeResearchOS · Research Workbench';
+            var el = document.getElementById('srw-boot-text');
+            if (el) el.textContent = 'Loading TradeResearchOS...';
+          }
+        } catch (e) {}
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

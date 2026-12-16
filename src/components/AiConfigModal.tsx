@@ -26,7 +26,7 @@ interface AiConfigModalProps {
   onToast: (msg: string, level?: 'success' | 'error' | 'warning' | 'info') => void;
 }
 
-type ApiProviderKey = 'deepseek' | 'qwen' | 'moonshot' | 'zhipu' | 'gemini' | 'openai' | 'custom';
+type ApiProviderKey = 'deepseek' | 'qwen' | 'moonshot' | 'zhipu' | 'anthropic' | 'gemini' | 'openai' | 'custom';
 
 interface ApiDraftState {
   apiKey: string;
@@ -36,7 +36,7 @@ interface ApiDraftState {
   enableGoogleSearch?: boolean;
 }
 
-const QUICK_RECOMMENDED_CARDS: {
+type QuickCard = {
   id: ApiProviderKey;
   titleZh: string;
   titleEn: string;
@@ -46,7 +46,10 @@ const QUICK_RECOMMENDED_CARDS: {
   consoleLabel: string;
   guideTipZh: string;
   guideTipEn: string;
-}[] = [
+};
+
+// Quick picks for Chinese-language users (China-hosted providers).
+const CN_QUICK_RECOMMENDED_CARDS: QuickCard[] = [
   {
     id: 'deepseek',
     titleZh: 'DeepSeek 官方 API（首选）',
@@ -82,8 +85,61 @@ const QUICK_RECOMMENDED_CARDS: {
   },
 ];
 
-const QUICK_PROVIDER_IDS: AiProvider[] = ['deepseek', 'qwen', 'moonshot'];
-const ADVANCED_PROVIDER_IDS: AiProvider[] = ['zhipu', 'gemini', 'openai', 'custom', 'codex_cli', 'agy_cli', 'gemini_cli'];
+// Quick picks for English-language users: providers that work outside mainland China.
+const GLOBAL_QUICK_RECOMMENDED_CARDS: QuickCard[] = [
+  {
+    id: 'anthropic',
+    titleZh: 'Anthropic Claude API',
+    titleEn: 'Anthropic Claude API (Recommended)',
+    subZh: 'Claude Opus 5.5 · 长文研报与推理',
+    subEn: 'Claude Opus 5.5 · long reports & reasoning',
+    consoleUrl: 'https://platform.claude.com/settings/keys',
+    consoleLabel: 'platform.claude.com/settings/keys',
+    guideTipZh: '打开 Claude 控制台 → API Keys → 创建密钥并粘贴到下方 → 点击「保存并测试」',
+    guideTipEn: 'Open the Claude Console → API Keys → create a key, paste it below, then click "Save & Test"',
+  },
+  {
+    id: 'openai',
+    titleZh: 'OpenAI / GPT API',
+    titleEn: 'OpenAI / GPT API',
+    subZh: 'GPT-4.1 / o3',
+    subEn: 'GPT-4.1 / o3',
+    consoleUrl: 'https://platform.openai.com/api-keys',
+    consoleLabel: 'platform.openai.com/api-keys',
+    guideTipZh: '打开 OpenAI 控制台 → API keys → 创建密钥并粘贴到下方即可测试',
+    guideTipEn: 'Open the OpenAI dashboard → API keys → create a key and paste it below to test',
+  },
+  {
+    id: 'gemini',
+    titleZh: 'Google Gemini API',
+    titleEn: 'Google Gemini API',
+    subZh: '支持 Google 联网',
+    subEn: 'Google Search grounding',
+    consoleUrl: 'https://aistudio.google.com/app/apikey',
+    consoleLabel: 'aistudio.google.com/app/apikey',
+    guideTipZh: '打开 Google AI Studio → Get API key → 创建密钥并粘贴到下方即可测试',
+    guideTipEn: 'Open Google AI Studio → Get API key → create a key and paste it below to test',
+  },
+];
+
+function quickCardsForLang(lang: 'zh' | 'en'): QuickCard[] {
+  return lang === 'en' ? GLOBAL_QUICK_RECOMMENDED_CARDS : CN_QUICK_RECOMMENDED_CARDS;
+}
+
+/**
+ * Which provider the settings window opens on.
+ * A saved choice is kept. On a first run the server's guess is kept when it is one of this
+ * language's quick picks (e.g. a key found in the environment); otherwise the first quick pick wins,
+ * so English users start on Claude rather than a China-hosted provider.
+ */
+export function pickInitialAiProvider(
+  lang: 'zh' | 'en',
+  config: { hasSavedConfig?: boolean; provider: AiProvider }
+): AiProvider {
+  if (config.hasSavedConfig) return config.provider;
+  const quickIds = quickCardsForLang(lang).map((c) => c.id as AiProvider);
+  return quickIds.includes(config.provider) ? config.provider : quickIds[0];
+}
 
 const PROVIDER_CARDS: {
   id: AiProvider;
@@ -97,6 +153,7 @@ const PROVIDER_CARDS: {
   { id: 'qwen', titleZh: '通义千问 Qwen', titleEn: 'Qwen (DashScope)', subZh: '阿里云百炼 DashScope', subEn: 'Alibaba Cloud API', kind: 'api' },
   { id: 'moonshot', titleZh: 'Kimi (Moonshot)', titleEn: 'Kimi (Moonshot)', subZh: '长上下文研报解析', subEn: 'Long-context PDFs', kind: 'api' },
   { id: 'zhipu', titleZh: '智谱 GLM', titleEn: 'Zhipu GLM', subZh: 'GLM-4-Plus / 4.5', subEn: 'GLM-4-Plus / 4.5', kind: 'api' },
+  { id: 'anthropic', titleZh: 'Anthropic Claude API', titleEn: 'Anthropic Claude API', subZh: 'Claude Opus 5.5 / Sonnet 5.5', subEn: 'Claude Opus 5.5 / Sonnet 5.5', kind: 'api' },
   { id: 'gemini', titleZh: 'Google Gemini API', titleEn: 'Google Gemini API', subZh: '支持 Google 联网', subEn: 'Google Search grounding', kind: 'api' },
   { id: 'openai', titleZh: 'OpenAI / GPT API', titleEn: 'OpenAI / GPT API', subZh: 'GPT-4.1 / o3 / GPT-5', subEn: 'GPT-4.1 / o3 / GPT-5', kind: 'api' },
   { id: 'custom', titleZh: '自定义兼容接口', titleEn: 'Custom OpenAI-Compatible', subZh: '硅基流动 / OpenRouter / Ollama', subEn: 'SiliconFlow / OpenRouter / Ollama', kind: 'api' },
@@ -123,6 +180,11 @@ const MODEL_PRESETS: Record<ApiProviderKey, { labelZh: string; labelEn: string; 
     { labelZh: 'glm-4-plus（推荐）', labelEn: 'glm-4-plus (Recommended)', model: 'glm-4-plus' },
     { labelZh: 'glm-4.5（新一代）', labelEn: 'glm-4.5 (Next-gen)', model: 'glm-4.5' },
   ],
+  anthropic: [
+    { labelZh: 'claude-opus-5-5（旗舰）', labelEn: 'claude-opus-5-5 (Flagship)', model: 'claude-opus-5-5' },
+    { labelZh: 'claude-sonnet-5-5（均衡）', labelEn: 'claude-sonnet-5-5 (Balanced)', model: 'claude-sonnet-5-5' },
+    { labelZh: 'claude-haiku-5-5（高性价比）', labelEn: 'claude-haiku-5-5 (Fast)', model: 'claude-haiku-5-5' },
+  ],
   gemini: [
     { labelZh: 'gemini-2.5-pro（旗舰）', labelEn: 'gemini-2.5-pro (Flagship)', model: 'gemini-2.5-pro' },
     { labelZh: 'gemini-2.5-flash（高性价比）', labelEn: 'gemini-2.5-flash (Fast)', model: 'gemini-2.5-flash' },
@@ -145,6 +207,7 @@ const ENV_HINTS: Record<ApiProviderKey, { zh: string; en: string }> = {
   qwen: { zh: '粘贴 sk-...（或设环境变量 DASHSCOPE_API_KEY）', en: 'Paste sk-... (or set DASHSCOPE_API_KEY)' },
   moonshot: { zh: '粘贴 sk-...（或设环境变量 MOONSHOT_API_KEY）', en: 'Paste sk-... (or set MOONSHOT_API_KEY)' },
   zhipu: { zh: '粘贴智谱 API Key（或设 ZHIPU_API_KEY）', en: 'Paste Zhipu API Key (or set ZHIPU_API_KEY)' },
+  anthropic: { zh: '粘贴 sk-ant-...（或设 ANTHROPIC_API_KEY）', en: 'Paste sk-ant-... (or set ANTHROPIC_API_KEY)' },
   gemini: { zh: '粘贴 AIza...（或设 GEMINI_API_KEY）', en: 'Paste AIza... (or set GEMINI_API_KEY)' },
   openai: { zh: '粘贴 sk-...（或设 OPENAI_API_KEY）', en: 'Paste sk-... (or set OPENAI_API_KEY)' },
   custom: { zh: '粘贴接口 Key（本机 Ollama 可留空）', en: 'Paste API key (leave empty for local Ollama)' },
@@ -178,8 +241,11 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
   onSaved,
   onToast,
 }) => {
-  const { t } = useI18n();
-  const [provider, setProvider] = useState<AiProvider>('deepseek');
+  const { t, lang } = useI18n();
+  const quickCards = quickCardsForLang(lang);
+  const quickProviderIds: AiProvider[] = quickCards.map((c) => c.id);
+  const advancedProviderIds: AiProvider[] = PROVIDER_CARDS.map((c) => c.id).filter((id) => !quickProviderIds.includes(id));
+  const [provider, setProvider] = useState<AiProvider>(() => (lang === 'en' ? 'anthropic' : 'deepseek'));
   const [temperature, setTemperature] = useState('0.2');
   // 分离保存默认预览值与用户手动编辑草稿，防止异步自选预填晚返回时覆盖用户输入或显式清空
   const [defaultWatchPreview, setDefaultWatchPreview] = useState('');
@@ -202,6 +268,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
     qwen: { apiKey: '', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
     moonshot: { apiKey: '', baseUrl: 'https://api.moonshot.cn/v1', model: 'kimi-k2-0711-preview' },
     zhipu: { apiKey: '', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-plus' },
+    anthropic: { apiKey: '', baseUrl: 'https://api.anthropic.com', model: 'claude-opus-5-5' },
     gemini: { apiKey: '', baseUrl: 'https://generativelanguage.googleapis.com', model: 'gemini-2.5-pro', enableGoogleSearch: true },
     openai: { apiKey: '', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4.1' },
     custom: { label: 'OpenAI-Compatible Gateway', apiKey: '', baseUrl: 'https://api.siliconflow.cn/v1', model: 'deepseek-ai/DeepSeek-V3' },
@@ -229,11 +296,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
   useEffect(() => {
     let alive = true;
     if (open && config) {
-      const initialProvider: AiProvider = config.hasSavedConfig
-        ? config.provider
-        : QUICK_PROVIDER_IDS.includes(config.provider)
-        ? config.provider
-        : 'deepseek';
+      const initialProvider: AiProvider = pickInitialAiProvider(lang, config);
       setProvider(initialProvider);
       // 首次未配置时高级区默认折叠；已有用户保存的高级提供方默认保持折叠但清晰展示状态摘要，点击可展开编辑
       setShowAdvanced(false);
@@ -273,6 +336,11 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
         qwen: { apiKey: '', baseUrl: config.qwen.baseUrl, model: config.qwen.model },
         moonshot: { apiKey: '', baseUrl: config.moonshot.baseUrl, model: config.moonshot.model },
         zhipu: { apiKey: '', baseUrl: config.zhipu.baseUrl, model: config.zhipu.model },
+        anthropic: {
+          apiKey: '',
+          baseUrl: config.anthropic?.baseUrl || 'https://api.anthropic.com',
+          model: config.anthropic?.model || 'claude-opus-5-5',
+        },
         gemini: {
           apiKey: '',
           baseUrl: config.gemini.baseUrl,
@@ -291,7 +359,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
     return () => {
       alive = false;
     };
-  }, [open, config]);
+  }, [open, config, lang]);
 
   if (!open) return null;
 
@@ -340,6 +408,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
       qwen: pack('qwen'),
       moonshot: pack('moonshot'),
       zhipu: pack('zhipu'),
+      anthropic: pack('anthropic'),
       gemini: pack('gemini'),
       openai: pack('openai'),
       custom: pack('custom'),
@@ -395,11 +464,11 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
     }
   };
 
-  const isQuickProvider = QUICK_PROVIDER_IDS.includes(provider);
-  const isAdvancedProvider = ADVANCED_PROVIDER_IDS.includes(provider);
+  const isQuickProvider = quickProviderIds.includes(provider);
+  const isAdvancedProvider = advancedProviderIds.includes(provider);
   const isApiProvider = provider !== 'codex_cli' && provider !== 'agy_cli' && provider !== 'gemini_cli';
   const activeApiKey = isApiProvider ? (provider as ApiProviderKey) : null;
-  const activeQuickCard = QUICK_RECOMMENDED_CARDS.find((c) => c.id === provider) || null;
+  const activeQuickCard = quickCards.find((c) => c.id === provider) || null;
   const activeProviderCard = PROVIDER_CARDS.find((c) => c.id === provider);
 
   return (
@@ -481,7 +550,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
               </label>
             </div>
             <div className="grid-3" style={{ gap: 8 }}>
-              {QUICK_RECOMMENDED_CARDS.map((card) => {
+              {quickCards.map((card) => {
                 const ready = isAiProviderReady(statusConfig, card.id);
                 const selected = provider === card.id;
                 return (
@@ -601,7 +670,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
                 <span>
                   {showAdvanced
                     ? t('收起开发者高级配置（模型 / Base URL / CLI / 采样温度）', 'Hide Developer & Advanced Settings')
-                    : t('展开开发者高级配置（Codex / Gemini / OpenAI / 智谱 / Ollama / 模型与网关）', 'Show Advanced Settings (CLI / OpenAI / Gemini / Ollama / Model & Base URL)')}
+                    : t('展开开发者高级配置（Codex / Gemini / OpenAI / 智谱 / Ollama / 模型与网关）', 'Show Advanced Settings (CLI / DeepSeek / Qwen / Ollama / Model & Base URL)')}
                 </span>
               </button>
               {showAdvanced && (
@@ -615,7 +684,7 @@ export const AiConfigModal: React.FC<AiConfigModalProps> = ({
             {showAdvanced && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <div className="grid-3" style={{ gap: 7 }}>
-                  {PROVIDER_CARDS.filter((c) => ADVANCED_PROVIDER_IDS.includes(c.id)).map((card) => {
+                  {PROVIDER_CARDS.filter((c) => advancedProviderIds.includes(c.id)).map((card) => {
                     const ready = isAiProviderReady(statusConfig, card.id);
                     const selected = provider === card.id;
                     return (

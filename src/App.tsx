@@ -677,10 +677,14 @@ const AppInner: React.FC = () => {
   const [previewEntity, setPreviewEntity] = useState<EntityRef | null>(null);
   const [previewEdgeKey, setPreviewEdgeKey] = useState<string | null>(null);
 
-  const openDataSourceModal = useCallback((channel: DataSourceChannelId = 'cn_quotes') => {
-    setDataSourceInitialChannel(channel);
-    setDataSourceModalOpen(true);
-  }, []);
+  // English users land on the global markets tab, where bring-your-own-key providers live.
+  const openDataSourceModal = useCallback(
+    (channel?: DataSourceChannelId) => {
+      setDataSourceInitialChannel(channel ?? (lang === 'en' ? 'global_markets' : 'cn_quotes'));
+      setDataSourceModalOpen(true);
+    },
+    [lang]
+  );
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   // Pending navigation targets inside pages
@@ -2647,7 +2651,7 @@ const AppInner: React.FC = () => {
                   type="button"
                   className="btn btn-sm topbar-hide-mobile"
                   style={{ padding: '4px 7px' }}
-                  onClick={() => openDataSourceModal('cn_quotes')}
+                  onClick={() => openDataSourceModal()}
                   title={t('管理可插拔数据源（免费 / 付费行情 / L2 / Webhook）', 'Manage pluggable market data feeds')}
                 >
                   <Database size={13} color="var(--navy)" />
@@ -2782,7 +2786,7 @@ const AppInner: React.FC = () => {
                     <button type="button" className="btn btn-sm" style={{ justifyContent: 'center', fontSize: 13 }} onClick={() => { setPrefsOpen(false); setWorkspaceModalOpen(true); }}>
                       <Layers size={12} /> {t('空间', 'Space')}
                     </button>
-                    <button type="button" className="btn btn-sm" style={{ justifyContent: 'center', fontSize: 13 }} onClick={() => { setPrefsOpen(false); openDataSourceModal('cn_quotes'); }}>
+                    <button type="button" className="btn btn-sm" style={{ justifyContent: 'center', fontSize: 13 }} onClick={() => { setPrefsOpen(false); openDataSourceModal(); }}>
                       <Database size={12} /> {t('数据源', 'Feeds')}
                     </button>
                     <button type="button" className="btn btn-sm" style={{ justifyContent: 'center', fontSize: 13 }} onClick={() => { setPrefsOpen(false); setAiModalOpen(true); }}>

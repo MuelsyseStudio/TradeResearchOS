@@ -17,7 +17,20 @@ from .cn_fundamentals import eastmoney_product_segments, optional
 SEC = "https://www.sec.gov"
 DATA = "https://data.sec.gov"
 SOURCE = "SEC EDGAR"
-SEC_USER_AGENT = os.environ.get("SRW_SEC_USER_AGENT", "SecondaryResearchWorkbench/2.0 (local-research@example.com)")
+SEC_CONTACT_MISSING = (
+    "SEC EDGAR 要求请求方提供真实联系人：请在「策略回测实验室 → 本地数据仓管理 → SEC EDGAR 联系人」填写您本人的姓名与邮箱，"
+    "或设置环境变量 SRW_SEC_USER_AGENT（例如 \"Jane Doe jane@yourdomain.com\"）。"
+    " / SEC EDGAR requires a real contact: add your own name and email under "
+    "Backtesting Lab → Local Market Store → SEC EDGAR contact, or set SRW_SEC_USER_AGENT (e.g. \"Jane Doe jane@yourdomain.com\")."
+)
+
+
+def sec_user_agent():
+    """The user's own SEC contact, read on every call so a newly saved setting applies at once."""
+    value = (os.environ.get("SRW_SEC_USER_AGENT") or "").strip()
+    if "@" not in value or re.search(r"@example\.(com|org|net)\b", value, re.I) or any(c in value for c in "\r\n\0"):
+        raise SourceError(SEC_CONTACT_MISSING)
+    return value
 ANNUAL_FORMS = {"10-K", "10-K/A"}
 QUARTER_FORMS = {"10-Q", "10-Q/A"}
 CONCEPTS = {
@@ -57,13 +70,13 @@ INSTANT = {
 
 
 def sec_json(client, url):
-    return client.json(url, headers={"User-Agent": SEC_USER_AGENT, "Accept": "application/json"})
+    return client.json(url, headers={"User-Agent": sec_user_agent(), "Accept": "application/json"})
 
 
 def sec_html(client, url):
     if urlparse(url).hostname != "www.sec.gov" or not url.startswith(f"{SEC}/Archives/edgar/data/"):
         raise SourceError("无效的 SEC EDGAR 报告地址")
-    return client.request(url, headers={"User-Agent": SEC_USER_AGENT, "Accept": "text/html"})
+    return client.request(url, headers={"User-Agent": sec_user_agent(), "Accept": "text/html"})
 
 
 def lookup_cik(client, ticker):

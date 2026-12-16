@@ -182,6 +182,7 @@ export const CognitionPage: React.FC<CognitionPageProps> = ({
       { id: 'codex_cli', label: 'Codex CLI', ready: Boolean(aiConfig.codex_cli?.installed && aiConfig.codex_cli?.loggedIn) },
       { id: 'agy_cli', label: 'Antigravity CLI', ready: Boolean(aiConfig.agy_cli?.installed && aiConfig.agy_cli?.loggedIn) },
       { id: 'gemini_cli', label: 'Gemini CLI', ready: Boolean(aiConfig.gemini_cli?.installed && aiConfig.gemini_cli?.loggedIn) },
+      { id: 'anthropic', label: 'Claude API', ready: Boolean(aiConfig.anthropic?.hasApiKey) },
       { id: 'gemini', label: 'Gemini API', ready: Boolean(aiConfig.gemini?.hasApiKey) },
       { id: 'openai', label: 'OpenAI API', ready: Boolean(aiConfig.openai?.hasApiKey) },
       { id: 'deepseek', label: 'DeepSeek', ready: Boolean(aiConfig.deepseek?.hasApiKey) },

@@ -2078,6 +2078,8 @@ export const api = {
     accelNumba?: boolean;
     accelWorkerCache?: boolean;
     accelGpuThreshold?: number;
+    secContactName?: string;
+    secContactEmail?: string;
   }) =>
     requestJson<QuantEnvStatus>('/api/quant/env/config', {
       method: 'POST',

@@ -79,8 +79,8 @@ const CHANNEL_TABS: { id: DataSourceChannelId; titleZh: string; titleEn: string;
 
 const PRESET_I18N: Record<string, { labelEn: string; descEn: string }> = {
   'cn_quotes:default_eastmoney': {
-    labelEn: 'Free Default (EastMoney + Tencent 5-Level Book)',
-    descEn: 'Zero-key out of the box: real-time quotes, 1m intraday, multi-timeframe K-lines & 5-level order book. L2 10-level & tick slots stay ready for paid adapters.',
+    labelEn: 'Free Demo (EastMoney + Tencent public web endpoints, unofficial)',
+    descEn: 'No key needed, for trying the app: quotes, 1m intraday, K-lines & 5-level book from unofficial public web endpoints with no service agreement. They can change or stop working, and may be slow or blocked outside mainland China.',
   },
   'cn_quotes:xueqiu_cookie': {
     labelEn: 'Xueqiu Quotes (Reuse Workbench Cookie · Quote / 5-Level / Intraday / K-Line)',
@@ -99,8 +99,8 @@ const PRESET_I18N: Record<string, { labelEn: string; descEn: string }> = {
     descEn: 'Recommended for L2 10-level order books, large-order ticks & low-latency feeds: return standard JSON per contract docs with zero frontend code changes.',
   },
   'cn_short_term:default_eastmoney': {
-    labelEn: 'Free Default (EastMoney Tape Sprite / Limit Pools / LHB)',
-    descEn: 'Zero-key ready: tape sprite alerts, limit-up/down pools, streak ladder & Dragon-Tiger list. Seal-flow intraday curves reserve paid slots.',
+    labelEn: 'Free Demo (EastMoney public web endpoints, unofficial)',
+    descEn: 'No key needed, for trying the app: tape alerts, limit-up/down pools, streak ladder & Dragon-Tiger list from unofficial public web endpoints. They can change or stop working without notice.',
   },
   'cn_short_term:xueqiu_short_term': {
     labelEn: 'Xueqiu Short-Term Heat (Hot Stocks / Attention Surge + EastMoney Limit/LHB)',
@@ -119,20 +119,20 @@ const PRESET_I18N: Record<string, { labelEn: string; descEn: string }> = {
     descEn: 'Periodically poll your compliant financial news, filing or research JSON endpoint with custom field mapping, merged with local Webhook ingest.',
   },
   'global_markets:default_eastmoney_global': {
-    labelEn: 'Free Default (Global Equities & Commodity Futures)',
-    descEn: 'Zero-key coverage for US/HK/TW/KR/EU/JP equities and global commodity futures macro tracking.',
+    labelEn: 'Free Demo (EastMoney public web endpoints, unofficial)',
+    descEn: 'No key needed, for trying the app: US/HK/TW/KR/EU/JP equities and commodity futures from unofficial public web endpoints hosted in China. For regular use, pick a provider above with your own key.',
   },
   'global_markets:finnhub': {
-    labelEn: 'Finnhub API (US / Global Low-Latency Quotes)',
-    descEn: 'Enter your Finnhub API Key for real-time US pre/regular-market quotes with automatic fallback.',
+    labelEn: 'Finnhub API (Recommended · your own key)',
+    descEn: 'Enter your own Finnhub API key for real-time US pre/regular-market quotes. Free and paid plans are available from Finnhub; their terms apply.',
   },
   'global_markets:polygon': {
-    labelEn: 'Polygon.io API (US Equities & Options)',
-    descEn: 'Enter your Polygon.io API Key for aggregated US quotes and historical K-line bars.',
+    labelEn: 'Polygon.io API (your own key)',
+    descEn: 'Enter your own Polygon.io API key for aggregated US quotes and historical bars, under your Polygon plan.',
   },
   'global_markets:alpha_vantage': {
-    labelEn: 'Alpha Vantage API',
-    descEn: 'Enter your Alpha Vantage API Key for international market quotes and series.',
+    labelEn: 'Alpha Vantage API (your own key)',
+    descEn: 'Enter your own Alpha Vantage API key for international quotes and series, under your Alpha Vantage plan.',
   },
   ...(!IS_CN_EDITION && CRYPTO_ENABLED
     ? {
@@ -156,6 +156,22 @@ const PRESET_I18N: Record<string, { labelEn: string; descEn: string }> = {
   },
 };
 
+/** Presets that read unofficial public web endpoints (no service agreement); shown with a demo badge. */
+export function isUnofficialDemoPreset(channel: string, presetId: string): boolean {
+  return presetId === 'default_eastmoney' || presetId === 'default_eastmoney_global' || (channel === 'cn_quotes' && presetId === 'xueqiu_cookie') || (channel === 'cn_short_term' && presetId === 'xueqiu_short_term');
+}
+
+/**
+ * Order preset cards for display. English users see bring-your-own-key providers first, so the
+ * licensed route is the obvious one; Chinese users keep the original order.
+ */
+export function orderPresetsForLang<T extends { id: string; mode?: string }>(presets: T[], channel: string, lang: 'zh' | 'en'): T[] {
+  if (lang !== 'en') return presets;
+  const own = presets.filter((p) => !isUnofficialDemoPreset(channel, p.id));
+  const demo = presets.filter((p) => isUnofficialDemoPreset(channel, p.id));
+  return [...own, ...demo];
+}
+
 const CONTRACT_TITLE_EN: Record<string, string> = {
   '通道1 · L2 十档盘口与逐笔 (orderbookPath)': 'Channel 1 · L2 10-Level Order Book & Ticks (orderbookPath)',
   '通道2 · 涨停封单金额分时曲线 (sealFlowPath)': 'Channel 2 · Limit-Up Seal Flow Curve (sealFlowPath)',
@@ -170,7 +186,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
   onUpdated,
   onToast,
 }) => {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [activeChannel, setActiveChannel] = useState<DataSourceChannelId>(initialChannel);
   const [config, setConfig] = useState<DataSourceConfigResponse | null>(null);
   const [draft, setDraft] = useState<Record<string, any>>({});
@@ -613,7 +629,7 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                         else updateField('mode', 'default');
                       }}
                     >
-                      {t('免费默认源', 'Free Default')}
+                      {t('免费默认源', 'Free Demo')}
                     </button>
                     <button
                       type="button"
@@ -638,11 +654,28 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                 </p>
               </div>
 
+              {lang === 'en' && (
+                <div
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    border: '1px solid color-mix(in srgb, var(--amber) 42%, var(--border))',
+                    background: 'var(--bg-subtle)',
+                    fontSize: 11.5,
+                    lineHeight: 1.45,
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  The free sources are unofficial public web endpoints, mostly hosted in mainland China, with no service agreement. They are fine for trying the app but can change, slow down or stop working. For regular use, add your own key from a data provider you have an account with (Finnhub, Polygon.io or Alpha Vantage on the Global Markets tab).
+                </div>
+              )}
+
               {/* Preset Selector */}
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 8 }}>
-                {presets.map((p) => {
+                {orderPresetsForLang(presets, activeChannel, lang).map((p) => {
                   const selected = chDraft.preset === p.id;
                   const isXqCard = p.id === 'xueqiu_cookie' || p.id === 'xueqiu_short_term';
+                  const isDemo = isUnofficialDemoPreset(activeChannel, p.id);
                   return (
                     <button
                       key={p.id}
@@ -664,6 +697,11 @@ export const DataSourceModal: React.FC<DataSourceModalProps> = ({
                         {isXqCard && (
                           <span className="badge badge-gold" style={{ fontSize: 9.5, padding: '1px 5px' }}>
                             {t('复用 Cookie · 零配置', 'Zero-Config Cookie')}
+                          </span>
+                        )}
+                        {isDemo && lang === 'en' && (
+                          <span className="badge" style={{ fontSize: 9.5, padding: '1px 5px' }}>
+                            Demo · unofficial
                           </span>
                         )}
                       </div>

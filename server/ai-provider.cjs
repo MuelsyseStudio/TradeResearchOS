@@ -1482,6 +1482,238 @@ async function callOpenAiCompatApi(providerKey, apiCfg, temperature, systemPromp
   };
 }
 
+const ANTHROPIC_API_VERSION = '2026-10-21';
+const ANTHROPIC_FALLBACK_BETA = 'server-side-fallback-2026-07-01';
+// Models that accept the server-side refusal fallback ("fallbacks": "default").
+const ANTHROPIC_FALLBACK_MODELS = new Set(['claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5']);
+
+function resolveAnthropicMessagesUrl(baseUrl) {
+  const base = String(baseUrl || 'https://api.anthropic.com').trim().replace(/\/+$/, '');
+  if (/\/v1\/messages$/i.test(base)) return base;
+  if (/\/v1$/i.test(base)) return `${base}/messages`;
+  return `${base}/v1/messages`;
+}
+
+// effort lives in output_config and is only understood by Claude 4.6+ (Opus / Sonnet / Fable / Mythos) and Haiku 5+.
+function anthropicModelSupportsEffort(model) {
+  const m = /^claude-(opus|sonnet|fable|mythos|haiku)-(\d+)(?:-(\d+))?/i.exec(String(model || ''));
+  if (!m) return false;
+  const family = m[1].toLowerCase();
+  const major = Number(m[2]);
+  const minor = Number(m[3] || 0);
+  if (family === 'fable' || family === 'mythos') return true;
+  if (family === 'haiku') return major >= 5;
+  return major > 4 || (major === 4 && minor >= 6);
+}
+
+function toAnthropicContent(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return compactJson(content);
+  const blocks = [];
+  for (const part of content) {
+    if (!part) continue;
+    if (typeof part === 'string') {
+      blocks.push({ type: 'text', text: part });
+    } else if (part.type === 'text' && typeof part.text === 'string') {
+      blocks.push({ type: 'text', text: part.text });
+    } else if (part.type === 'image_url' && part.image_url?.url) {
+      const match = /^data:([^;]+);base64,(.+)$/.exec(String(part.image_url.url));
+      if (match) blocks.push({ type: 'image', source: { type: 'base64', media_type: match[1], data: match[2] } });
+    } else if (part.type === 'image' && part.source) {
+      blocks.push(part);
+    } else {
+      blocks.push({ type: 'text', text: compactJson(part) });
+    }
+  }
+  return blocks.length > 0 ? blocks : '';
+}
+
+function buildAnthropicRequestParts(systemPrompt, userPrompt, imageInput, messages) {
+  const imageBlock = imageInput && imageInput.base64
+    ? {
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: imageInput.mimeType || 'image/png',
+          data: String(imageInput.base64).replace(/^data:[^;]+;base64,/, ''),
+        },
+      }
+    : null;
+  const withImage = (content) => {
+    if (!imageBlock) return content;
+    const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : [...content];
+    return [imageBlock, ...blocks];
+  };
+
+  if (!(Array.isArray(messages) && messages.length > 0)) {
+    return {
+      system: systemPrompt,
+      messages: [{ role: 'user', content: withImage(String(userPrompt || '')) }],
+    };
+  }
+
+  let system = systemPrompt;
+  let hasSystem = false;
+  const out = [];
+  for (const m of messages) {
+    if (!m) continue;
+    if (m.role === 'system') {
+      // Same rule as the OpenAI-compatible path: only the first system message is kept.
+      if (!hasSystem) {
+        system = String(m.content || '').includes('AUTHORITATIVE HOST SYSTEM CLOCK')
+          ? String(m.content)
+          : `${systemPrompt}\n\n${String(m.content || '')}`.trim();
+        hasSystem = true;
+      }
+      continue;
+    }
+    const role = m.role === 'model' || m.role === 'assistant' ? 'assistant' : 'user';
+    out.push({ role, content: toAnthropicContent(m.content) });
+  }
+  // The Messages API needs the conversation to open with a user turn.
+  if (out.length === 0 || out[0].role !== 'user') {
+    out.unshift({ role: 'user', content: String(userPrompt || '(continue)') });
+  }
+  if (imageBlock) {
+    for (let i = out.length - 1; i >= 0; i--) {
+      if (out[i].role === 'user') {
+        out[i] = { ...out[i], content: withImage(out[i].content) };
+        break;
+      }
+    }
+  }
+  return { system, messages: out };
+}
+
+function createAnthropicRefusalError(displayName, model, stopDetails) {
+  const category = stopDetails?.category ? ` (${stopDetails.category})` : '';
+  const err = new Error(`${displayName} 拒绝了本次请求${category}，请调整提问内容后重试。 / The model declined this request${category}.`);
+  err.code = 'MODEL_REFUSAL';
+  err.model = model;
+  return err;
+}
+
+/**
+ * Anthropic Claude Messages API（原生接口，支持 SSE onDelta 流式、多轮 messages[] 与图片）
+ * Uses the project's own fetch path, like the other providers, so no extra dependency is needed.
+ */
+async function callAnthropicApi(apiCfg, systemPrompt, userPrompt, expectJson = true, timeoutMs = 180000, imageInput = null, runtimeOpts = {}) {
+  const displayName = PROVIDER_META.anthropic?.label || 'Anthropic Claude';
+  if (!apiCfg.apiKey) {
+    throw new Error(`尚未配置 ${displayName} API Key，请先在「AI 引擎设置」中填写。 / ${displayName} API key is not set yet. Add it in AI Engine settings.`);
+  }
+  const url = resolveAnthropicMessagesUrl(apiCfg.baseUrl);
+  const model = apiCfg.model || 'claude-opus-5-5';
+  const wantsStream = typeof runtimeOpts.onDelta === 'function';
+  const { system, messages } = buildAnthropicRequestParts(
+    expectJson ? `${systemPrompt}\n\nReturn only valid JSON, with no prose or code fences around it.` : systemPrompt,
+    userPrompt,
+    imageInput,
+    runtimeOpts.messages
+  );
+  let isOfficialHost = false;
+  try {
+    isOfficialHost = new URL(url).hostname === 'api.anthropic.com';
+  } catch {
+    isOfficialHost = false;
+  }
+  const useFallbacks = isOfficialHost && ANTHROPIC_FALLBACK_MODELS.has(model);
+
+  // Streaming keeps long research outputs clear of HTTP timeouts, so it is always on here.
+  const body = {
+    model,
+    max_tokens: 64000,
+    system,
+    messages,
+    stream: true,
+    ...(anthropicModelSupportsEffort(model) ? { output_config: { effort: 'high' } } : {}),
+    ...(useFallbacks ? { fallbacks: 'default' } : {}),
+  };
+  const headers = {
+    'Content-Type': 'application/json',
+    'x-api-key': apiCfg.apiKey,
+    'anthropic-version': ANTHROPIC_API_VERSION,
+  };
+  if (useFallbacks) headers['anthropic-beta'] = ANTHROPIC_FALLBACK_BETA;
+
+  const fetchImpl = runtimeOpts.fetchFn || fetch;
+  const res = await fetchImpl(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    const rawErr = String(data?.error?.message || data?.message || JSON.stringify(data).slice(0, 240));
+    const safeErr = rawErr.replaceAll(apiCfg.apiKey, '***');
+    throw new Error(`${displayName} API 调用失败 (HTTP ${res.status}): ${safeErr}`);
+  }
+
+  const contentType = String(res.headers?.get?.('content-type') || '').toLowerCase();
+  if (res.body && typeof res.body.getReader === 'function' && !contentType.includes('application/json')) {
+    let contentText = '';
+    let finishReason = null;
+    let stopDetails = null;
+    let servedModel = model;
+    let usage = null;
+    let streamError = null;
+    await readSseLines(res.body, (payload) => {
+      let evt;
+      try {
+        evt = JSON.parse(payload);
+      } catch {
+        return;
+      }
+      if (evt?.type === 'message_start') {
+        if (evt.message?.model) servedModel = evt.message.model;
+        if (evt.message?.usage) usage = { ...evt.message.usage };
+      } else if (evt?.type === 'content_block_start' && evt.content_block?.type === 'fallback') {
+        // A fallback model took over and re-runs the turn: drop what the declined model wrote.
+        contentText = '';
+        if (evt.content_block.to?.model) servedModel = evt.content_block.to.model;
+      } else if (evt?.type === 'content_block_delta' && evt.delta?.type === 'text_delta') {
+        const delta = String(evt.delta.text || '');
+        if (delta) {
+          contentText += delta;
+          if (wantsStream) emitDeltaSafe(runtimeOpts.onDelta, { delta, reasoningDelta: '', text: contentText, done: false });
+        }
+      } else if (evt?.type === 'message_delta') {
+        if (evt.delta?.stop_reason != null) finishReason = evt.delta.stop_reason;
+        if (evt.delta?.stop_details) stopDetails = evt.delta.stop_details;
+        if (evt.usage) usage = { ...(usage || {}), ...evt.usage };
+      } else if (evt?.type === 'error') {
+        streamError = evt.error?.message || 'stream error';
+      }
+    });
+    if (streamError) throw new Error(`${displayName} API 调用失败: ${streamError}`);
+    if (finishReason === 'refusal') throw createAnthropicRefusalError(displayName, servedModel, stopDetails);
+    const text = contentText.trim();
+    if (!text) throw new Error(`${displayName} API 返回内容为空。`);
+    if (wantsStream) emitDeltaSafe(runtimeOpts.onDelta, { delta: '', text, done: true });
+    return { rawText: text, model: servedModel, usage, finishReason, stopReason: finishReason, groundingChunks: [] };
+  }
+
+  // A proxy that ignores "stream": true may still answer with one JSON message.
+  const data = await res.json().catch(() => ({}));
+  if (data?.stop_reason === 'refusal') throw createAnthropicRefusalError(displayName, data?.model || model, data?.stop_details);
+  const text = (Array.isArray(data?.content) ? data.content : [])
+    .filter((b) => b && b.type === 'text')
+    .map((b) => b.text || '')
+    .join('')
+    .trim();
+  if (!text) throw new Error(`${displayName} API 返回内容为空。`);
+  if (wantsStream) emitDeltaSafe(runtimeOpts.onDelta, { delta: text, text, done: true });
+  return {
+    rawText: text,
+    model: data?.model || model,
+    usage: data?.usage || null,
+    finishReason: data?.stop_reason ?? null,
+    stopReason: data?.stop_reason ?? null,
+    groundingChunks: [],
+  };
+}
+
 /**
  * 统一调度入口
  */
@@ -1691,6 +1923,16 @@ async function invokeModel({
         ? { ...baseG, enableGoogleSearch: true }
         : baseG;
       res = await callGeminiApi(gCfg, cfg.temperature, effectiveSystemPrompt, effectiveUserPrompt, expectJson, timeoutMs || 150000, imageInput, runtimeOpts);
+    } else if (provider === 'anthropic') {
+      res = await callAnthropicApi(
+        applyModelOverride(cfg.anthropic),
+        effectiveSystemPrompt,
+        effectiveUserPrompt,
+        expectJson,
+        timeoutMs || 180000,
+        imageInput,
+        runtimeOpts
+      );
     } else if (OPENAI_COMPAT_PROVIDERS.includes(provider)) {
       res = await callOpenAiCompatApi(
         provider,
@@ -1846,6 +2088,9 @@ module.exports = {
   callGeminiCli,
   callGeminiApi,
   callOpenAiCompatApi,
+  callAnthropicApi,
+  buildAnthropicRequestParts,
+  anthropicModelSupportsEffort,
   invokeModel,
   testProviderConnection,
 };

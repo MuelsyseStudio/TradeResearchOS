@@ -491,6 +491,8 @@ function loadQuantConfig() {
     accelNumba: true,
     accelWorkerCache: true,
     accelGpuThreshold: 0,
+    secContactName: '',
+    secContactEmail: '',
     updatedAt: null,
   };
   try {
@@ -510,6 +512,8 @@ function loadQuantConfig() {
         accelGpuThreshold: Number.isFinite(Number(raw.accelGpuThreshold))
           ? Math.max(0, Math.min(100_000_000, Math.trunc(Number(raw.accelGpuThreshold))))
           : 0,
+        secContactName: typeof raw.secContactName === 'string' ? raw.secContactName.trim() : '',
+        secContactEmail: typeof raw.secContactEmail === 'string' ? raw.secContactEmail.trim() : '',
       };
     }
   } catch {
@@ -554,6 +558,48 @@ function validateQuantPythonPath(rawPath) {
     );
   }
   return trimmed;
+}
+
+// SEC EDGAR asks every automated client to identify itself with a real contact
+// (https://www.sec.gov/os/accessing-edgar-data). The user supplies their own; nothing is built in.
+const SEC_CONTACT_EMAIL_RE = /^[^\s@<>()"',;]+@[^\s@<>()"',;]+\.[^\s@<>()"',;]+$/;
+const SEC_CONTACT_NAME_RE = /^[^\0-\x1f<>"]{0,80}$/;
+
+function validateSecContactEmail(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  if (trimmed.length > 254 || !SEC_CONTACT_EMAIL_RE.test(trimmed)) {
+    throw Object.assign(new Error('SEC 联系邮箱格式无效 / Invalid SEC contact email'), {
+      statusCode: 400,
+      code: 'INVALID_SEC_CONTACT',
+    });
+  }
+  if (/@example\.(com|org|net)$/i.test(trimmed)) {
+    throw Object.assign(new Error('请填写您本人的真实联系邮箱 / Please enter your own contact email, not an example address'), {
+      statusCode: 400,
+      code: 'INVALID_SEC_CONTACT',
+    });
+  }
+  return trimmed;
+}
+
+function validateSecContactName(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!SEC_CONTACT_NAME_RE.test(trimmed)) {
+    throw Object.assign(new Error('SEC 联系人名称过长或含非法字符 / Invalid SEC contact name'), {
+      statusCode: 400,
+      code: 'INVALID_SEC_CONTACT',
+    });
+  }
+  return trimmed;
+}
+
+/** User-Agent for SEC EDGAR built from the user's own contact, or '' when none is set. */
+function buildSecUserAgent(cfg) {
+  const email = String(cfg?.secContactEmail || '').trim();
+  if (!email) return '';
+  const name = String(cfg?.secContactName || '').trim();
+  return `${name || 'TradeResearchOS user'} ${email}`;
 }
 
 function validateQuantDataDir(rawDir) {
@@ -607,6 +653,12 @@ function saveQuantConfig(patch = {}) {
   }
   if (patch.accelGpuThreshold !== undefined && Number.isFinite(Number(patch.accelGpuThreshold))) {
     next.accelGpuThreshold = Math.max(0, Math.min(100_000_000, Math.trunc(Number(patch.accelGpuThreshold))));
+  }
+  if (typeof patch.secContactEmail === 'string') {
+    next.secContactEmail = validateSecContactEmail(patch.secContactEmail);
+  }
+  if (typeof patch.secContactName === 'string') {
+    next.secContactName = validateSecContactName(patch.secContactName);
   }
   next.updatedAt = new Date().toISOString();
   fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true });
@@ -721,6 +773,7 @@ function buildPythonEnv(extraEnv = null) {
   const pyPath = existingPyPath ? `${ENGINE_ROOT}${path.delimiter}${existingPyPath}` : ENGINE_ROOT;
   const ed = getEditionInfo();
   const qCfg = loadQuantConfig();
+  const secUserAgent = process.env.SRW_SEC_USER_AGENT || buildSecUserAgent(qCfg);
   return {
     ...process.env,
     PYTHONPATH: pyPath,
@@ -734,6 +787,7 @@ function buildPythonEnv(extraEnv = null) {
     SRW_ACCEL_NUMBA: process.env.SRW_ACCEL_NUMBA || (qCfg.accelNumba === false ? '0' : '1'),
     SRW_ACCEL_WORKER_CACHE: process.env.SRW_ACCEL_WORKER_CACHE || (qCfg.accelWorkerCache === false ? '0' : '1'),
     SRW_ACCEL_GPU_THRESHOLD: process.env.SRW_ACCEL_GPU_THRESHOLD || String(qCfg.accelGpuThreshold ?? 0),
+    ...(secUserAgent ? { SRW_SEC_USER_AGENT: secUserAgent } : {}),
     ...(extraEnv && typeof extraEnv === 'object' ? extraEnv : {}),
   };
 }
@@ -5485,6 +5539,8 @@ module.exports = {
   runPythonJsonCommandAsync,
   loadQuantConfig,
   saveQuantConfig,
+  buildSecUserAgent,
+  validateSecContactEmail,
   getRunsDir,
   getQuantAccelStatus,
   clearQuantWorkerCache,

@@ -707,6 +707,7 @@ export type AiProvider =
   | 'qwen'
   | 'moonshot'
   | 'zhipu'
+  | 'anthropic'
   | 'gemini'
   | 'openai'
   | 'custom';
@@ -747,6 +748,7 @@ export interface AiSafeConfig {
   qwen: SafeApiProviderConfig;
   moonshot: SafeApiProviderConfig;
   zhipu: SafeApiProviderConfig;
+  anthropic: SafeApiProviderConfig;
   gemini: SafeApiProviderConfig & { enableGoogleSearch: boolean };
   openai: SafeApiProviderConfig;
   custom: SafeApiProviderConfig & { label: string };
@@ -3360,6 +3362,9 @@ export interface QuantConfig {
   accelNumba?: boolean;
   accelWorkerCache?: boolean;
   accelGpuThreshold?: number;
+  /** The user's own contact, sent to SEC EDGAR as its fair-access policy asks. Empty until they set it. */
+  secContactName?: string;
+  secContactEmail?: string;
   updatedAt: string | null;
 }
 

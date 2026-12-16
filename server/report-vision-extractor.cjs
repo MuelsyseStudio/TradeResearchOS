@@ -306,7 +306,7 @@ function resolveVisionProvider(preferredProvider = '', cfgOverride = null, opts 
   }
 
   const requestedCap = requested ? detectVisionCapability(requested, cfg) : null;
-  const fallbackOrder = ['gemini', 'openai', 'qwen', 'zhipu', 'moonshot', 'codex_cli', 'custom'];
+  const fallbackOrder = ['gemini', 'anthropic', 'openai', 'qwen', 'zhipu', 'moonshot', 'codex_cli', 'custom'];
   for (const candidate of fallbackOrder) {
     if (candidate === requested) continue;
     if (isProviderConfiguredForVision(candidate, cfg, opts)) {

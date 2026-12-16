@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { sanitizeDisplayTextV4, v4Api } from '../api-v4';
-import { useI18n } from '../i18n';
+import { currencyPrefixStatic, useI18n } from '../i18n';
 import type {
   AiProvider,
   AiSafeConfig,
@@ -94,9 +94,7 @@ function shiftIsoCalendarDate(isoDate: string, offsetDays: number): string {
 }
 
 function currencyPrefix(currency: string) {
-  if (currency === 'USD') return '$';
-  if (currency === 'HKD') return 'HK$';
-  return '¥';
+  return currencyPrefixStatic(currency);
 }
 
 function alertValueColor(sev: 'high' | 'medium' | 'info', signalRole?: TechnicalSignalRole) {

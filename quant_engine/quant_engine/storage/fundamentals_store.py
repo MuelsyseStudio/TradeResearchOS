@@ -162,7 +162,7 @@ class SourceClient:
 
     def __init__(self, user_agent=None, interval=0.15):
         self.session = requests.Session()
-        self.session.headers["User-Agent"] = user_agent or "SecondaryResearchWorkbench/2.0 (local-research@example.com)"
+        self.session.headers["User-Agent"] = user_agent or "TradeResearchOS/2.1 (local research workbench)"
         self.interval = interval
         self.last_request = 0.0
 
