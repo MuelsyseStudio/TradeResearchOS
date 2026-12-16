@@ -41,6 +41,9 @@
 ### 方式 B：从源码运行（Windows / macOS / Linux）
 
 - **环境要求**：**Node.js `>= 22.13.0`**（22 LTS / 24 LTS，内置 `node:sqlite` 用于 KB v2 FTS5 索引、跨进程限流与记忆检索；若环境缺少 `node:sqlite`，服务可降级启动不崩溃）；**Python `>= 3.10`**（仅使用量化回测实验室时需要）。
+- **一键启动（下载源码 ZIP 后推荐）**：请勿直接双击 `index.html`（浏览器会拦截 `file://` 模块脚本）。直接双击根目录的 **`start.bat`**（Windows）或 **`start.command`**（macOS），或在 Linux 终端运行 `./start.sh`；首次运行会自动检查 Node.js 版本、安装依赖、构建前端并在就绪后打开 `http://127.0.0.1:3721`。
+
+也可以手动在终端运行：
 
 ```bash
 # 1. 克隆仓库

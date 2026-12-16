@@ -40,6 +40,17 @@ Download `TradeResearchOS-v2.1.0-win-x64-portable.zip` from [GitHub Releases](ht
 
 Requirements: **Node.js >= 22.13.0** (22 LTS or 24 LTS, for the built-in `node:sqlite`) and, only for the backtesting lab, **Python >= 3.10**.
 
+> **Do not open `index.html` directly from the folder (`file://`).** The app needs its local backend server running behind it.
+
+**One-click launcher (easiest after downloading or cloning):**
+- **Windows:** double-click `start.bat`
+- **macOS:** double-click `start.command`
+- **Linux:** run `./start.sh`
+
+On first run the launcher checks your Node.js version, installs dependencies, builds the frontend, starts the server and opens `http://127.0.0.1:3721` in your browser.
+
+Or run the commands yourself in a terminal:
+
 ```bash
 git clone https://github.com/MuelsyseStudio/TradeResearchOS.git
 cd TradeResearchOS

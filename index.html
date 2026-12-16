@@ -7,6 +7,17 @@
     <title>二级投研 · 三库研究工作台</title>
     <script>
       (function () {
+        window.__srwBootScriptError = false;
+        window.addEventListener(
+          'error',
+          function (e) {
+            var target = e && e.target;
+            if (target && target.tagName === 'SCRIPT' && target.type === 'module') {
+              window.__srwBootScriptError = true;
+            }
+          },
+          true
+        );
         try {
           var validThemes = {
             paper_light: true,
@@ -48,25 +59,419 @@
   </head>
   <body>
     <div id="root">
-      <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,'Microsoft YaHei',sans-serif;font-size:13px;opacity:0.75;">
-        <span id="srw-boot-text">正在加载二级投研工作台...</span>
+      <div
+        id="srw-boot-splash"
+        style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;font-size:13px;"
+      >
+        <span id="srw-boot-text" style="opacity:0.75;">正在加载二级投研工作台...</span>
       </div>
     </div>
     <script>
-      // First-run language: a saved choice wins, otherwise follow the browser (zh* = Chinese, anything else = English).
       (function () {
+        var SERVER_URL = 'http://127.0.0.1:3721';
+        var COMMANDS_TEXT = 'npm ci\nnpm run build\nnpm start';
+        var currentLang = 'zh';
         try {
           var saved = localStorage.getItem('srw-lang');
-          var langs = (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || '']);
+          var langs =
+            navigator.languages && navigator.languages.length
+              ? navigator.languages
+              : [navigator.language || ''];
           var first = String(langs[0] || '');
-          var lang = saved === 'en' || saved === 'zh' ? saved : first ? (/^zh\b/i.test(first) ? 'zh' : 'en') : 'zh';
-          if (lang === 'en') {
-            document.documentElement.setAttribute('lang', 'en');
-            document.title = 'TradeResearchOS · Research Workbench';
-            var el = document.getElementById('srw-boot-text');
-            if (el) el.textContent = 'Loading TradeResearchOS...';
-          }
+          currentLang =
+            saved === 'en' || saved === 'zh'
+              ? saved
+              : first
+              ? /^zh\b/i.test(first)
+                ? 'zh'
+                : 'en'
+              : 'zh';
         } catch (e) {}
+
+        function applyLangMeta(lang) {
+          document.documentElement.setAttribute('lang', lang === 'en' ? 'en' : 'zh-CN');
+          document.title =
+            lang === 'en' ? 'TradeResearchOS · Research Workbench' : '二级投研 · 三库研究工作台';
+          var bootText = document.getElementById('srw-boot-text');
+          if (bootText) {
+            bootText.textContent =
+              lang === 'en' ? 'Loading TradeResearchOS...' : '正在加载二级投研工作台...';
+          }
+        }
+        applyLangMeta(currentLang);
+
+        function el(tag, styleText, text) {
+          var node = document.createElement(tag);
+          if (styleText) node.style.cssText = styleText;
+          if (typeof text === 'string') node.textContent = text;
+          return node;
+        }
+
+        function copyText(text, btn, doneLabel, idleLabel) {
+          var markDone = function () {
+            btn.textContent = doneLabel;
+            setTimeout(function () {
+              btn.textContent = idleLabel;
+            }, 1800);
+          };
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(markDone).catch(function () {
+              fallbackCopy(text, markDone);
+            });
+          } else {
+            fallbackCopy(text, markDone);
+          }
+        }
+
+        function fallbackCopy(text, onDone) {
+          try {
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+            onDone();
+          } catch (e) {}
+        }
+
+        var COPY = {
+          en: {
+            toggle: '中文',
+            badgeFile: 'Local Server Required',
+            badgeErr: 'App Failed to Load',
+            titleFile: 'Open TradeResearchOS through its local server',
+            titleErr: 'TradeResearchOS could not finish loading',
+            descFile:
+              'You opened index.html straight from the folder (file://). Browsers block local app scripts in this mode, so the workbench needs its own server running in the background.',
+            descErr:
+              'The frontend module could not load from this address. Make sure you started TradeResearchOS with its own server rather than a plain static file server.',
+            openServer: 'Open ' + SERVER_URL,
+            reload: 'Reload page',
+            opt1Title: 'Option 1 · One-click launcher (recommended)',
+            winPrefix: 'Windows: ',
+            winBody: 'double-click start.bat in this folder (or the portable .exe if you downloaded a portable zip).',
+            macPrefix: 'macOS: ',
+            macBody: 'double-click start.command in this folder.',
+            linuxPrefix: 'Linux: ',
+            linuxBody: 'run ./start.sh in Terminal.',
+            nodeBefore: 'Requires Node.js 22.13 or newer (',
+            nodeAfter: '). On first run it installs dependencies, builds the app, and opens your browser automatically.',
+            opt2Title: 'Option 2 · Run from Terminal',
+            copyBtn: 'Copy',
+            copiedBtn: 'Copied',
+            keepOpen: 'Leave that window open, then open ' + SERVER_URL + ' in your browser.',
+            stillLoading: 'Taking longer than expected?',
+            showHelp: 'Show launch instructions'
+          },
+          zh: {
+            toggle: 'English',
+            badgeFile: '需要启动本地服务',
+            badgeErr: '前端模块未能加载',
+            titleFile: '请通过本地服务打开工作台',
+            titleErr: '工作台前端模块未能正常加载',
+            descFile:
+              '当前是通过本地文件（file://）直接打开的 index.html。浏览器会拦截此方式下的前端模块脚本，工作台需要后台运行自身的本地服务。',
+            descErr:
+              '当前页面未能加载前端模块。请确认已通过工作台自带的本地服务启动（不要使用静态文件服务器直接托管源码目录），再访问下方地址。',
+            openServer: '打开 ' + SERVER_URL,
+            reload: '重新加载',
+            opt1Title: '方式一 · 一键双击启动（推荐）',
+            winPrefix: 'Windows：',
+            winBody: '双击本目录中的 start.bat（或便携版启动程序）。',
+            macPrefix: 'macOS：',
+            macBody: '双击本目录中的 start.command。',
+            linuxPrefix: 'Linux：',
+            linuxBody: '在终端执行 ./start.sh。',
+            nodeBefore: '需要 Node.js 22.13 或更新版本（',
+            nodeAfter: '）。首次运行会自动安装依赖、构建前端并在就绪后打开浏览器。',
+            opt2Title: '方式二 · 终端手动启动',
+            copyBtn: '复制命令',
+            copiedBtn: '已复制',
+            keepOpen: '保持终端窗口开启，然后在浏览器访问 ' + SERVER_URL + '。',
+            stillLoading: '加载时间较长？',
+            showHelp: '查看启动指引'
+          }
+        };
+
+        function renderLaunchGuide(reason) {
+          var root = document.getElementById('root');
+          if (!root) return;
+          if (document.body) document.body.style.margin = '0';
+          var lang = currentLang === 'en' ? 'en' : 'zh';
+          var c = COPY[lang];
+          applyLangMeta(lang);
+
+          var isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+          var palette = isDark
+            ? {
+                bg: '#0d121a',
+                card: '#161e2b',
+                border: '#2a3547',
+                text: '#e6edf5',
+                muted: '#9aa8bc',
+                subtle: '#101722',
+                badgeBg: '#3b2407',
+                badgeFg: '#fbbf24',
+                accent: '#3b82f6',
+                accentFg: '#ffffff',
+                btnBg: '#1e293b',
+                btnBorder: '#334155',
+                link: '#60a5fa'
+              }
+            : {
+                bg: '#f6f5f0',
+                card: '#ffffff',
+                border: '#dedad0',
+                text: '#16202a',
+                muted: '#52606d',
+                subtle: '#f4f2ec',
+                badgeBg: '#fef3c7',
+                badgeFg: '#92400e',
+                accent: '#1d4ed8',
+                accentFg: '#ffffff',
+                btnBg: '#ffffff',
+                btnBorder: '#cbd5e1',
+                link: '#1d4ed8'
+              };
+
+          var wrap = el(
+            'div',
+            'min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;background:' +
+              palette.bg +
+              ';color:' +
+              palette.text +
+              ";font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;"
+          );
+          wrap.id = 'srw-launch-guide';
+          wrap.setAttribute('data-reason', reason);
+
+          var card = el(
+            'div',
+            'width:100%;max-width:580px;background:' +
+              palette.card +
+              ';border:1px solid ' +
+              palette.border +
+              ';border-radius:14px;padding:24px 26px;box-sizing:border-box;box-shadow:0 12px 32px rgba(15,23,42,' +
+              (isDark ? '0.35' : '0.07') +
+              ');'
+          );
+
+          var header = el(
+            'div',
+            'display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;'
+          );
+          var badge = el(
+            'span',
+            'display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;background:' +
+              palette.badgeBg +
+              ';color:' +
+              palette.badgeFg +
+              ';',
+            reason === 'file' ? c.badgeFile : c.badgeErr
+          );
+          var toggleBtn = el(
+            'button',
+            'padding:4px 10px;border-radius:8px;border:1px solid ' +
+              palette.btnBorder +
+              ';background:' +
+              palette.btnBg +
+              ';color:' +
+              palette.text +
+              ';font-size:12px;font-weight:600;cursor:pointer;',
+            c.toggle
+          );
+          toggleBtn.type = 'button';
+          toggleBtn.onclick = function () {
+            currentLang = currentLang === 'en' ? 'zh' : 'en';
+            renderLaunchGuide(reason);
+          };
+          header.appendChild(badge);
+          header.appendChild(toggleBtn);
+          card.appendChild(header);
+
+          card.appendChild(
+            el(
+              'h1',
+              'margin:0 0 8px 0;font-size:20px;line-height:1.35;font-weight:800;',
+              reason === 'file' ? c.titleFile : c.titleErr
+            )
+          );
+          card.appendChild(
+            el(
+              'p',
+              'margin:0 0 18px 0;font-size:13.5px;line-height:1.65;color:' + palette.muted + ';',
+              reason === 'file' ? c.descFile : c.descErr
+            )
+          );
+
+          var actions = el('div', 'display:flex;flex-wrap:wrap;gap:10px;margin-bottom:20px;');
+          var openLink = el(
+            'a',
+            'display:inline-flex;align-items:center;justify-content:center;padding:9px 16px;border-radius:9px;background:' +
+              palette.accent +
+              ';color:' +
+              palette.accentFg +
+              ';font-size:13.5px;font-weight:700;text-decoration:none;',
+            c.openServer
+          );
+          openLink.href = SERVER_URL;
+          actions.appendChild(openLink);
+
+          if (reason !== 'file') {
+            var reloadBtn = el(
+              'button',
+              'padding:9px 14px;border-radius:9px;border:1px solid ' +
+                palette.btnBorder +
+                ';background:' +
+                palette.btnBg +
+                ';color:' +
+                palette.text +
+                ';font-size:13px;font-weight:600;cursor:pointer;',
+              c.reload
+            );
+            reloadBtn.type = 'button';
+            reloadBtn.onclick = function () {
+              window.location.reload();
+            };
+            actions.appendChild(reloadBtn);
+          }
+          card.appendChild(actions);
+
+          var opt1 = el(
+            'div',
+            'padding:14px 16px;border-radius:10px;background:' +
+              palette.subtle +
+              ';border:1px solid ' +
+              palette.border +
+              ';margin-bottom:14px;'
+          );
+          opt1.appendChild(el('div', 'font-size:13.5px;font-weight:700;margin-bottom:8px;', c.opt1Title));
+          var list = el('ul', 'margin:0 0 10px 0;padding-left:18px;font-size:13px;line-height:1.7;');
+          var rows = [
+            [c.winPrefix, c.winBody],
+            [c.macPrefix, c.macBody],
+            [c.linuxPrefix, c.linuxBody]
+          ];
+          for (var i = 0; i < rows.length; i++) {
+            var li = document.createElement('li');
+            var strong = el('strong', 'font-weight:700;', rows[i][0]);
+            li.appendChild(strong);
+            li.appendChild(document.createTextNode(rows[i][1]));
+            list.appendChild(li);
+          }
+          opt1.appendChild(list);
+
+          var nodeNote = el('div', 'font-size:12.5px;line-height:1.55;color:' + palette.muted + ';');
+          nodeNote.appendChild(document.createTextNode(c.nodeBefore));
+          var nodeLink = el('a', 'color:' + palette.link + ';text-decoration:underline;', 'nodejs.org');
+          nodeLink.href = 'https://nodejs.org/';
+          nodeLink.target = '_blank';
+          nodeLink.rel = 'noopener noreferrer';
+          nodeNote.appendChild(nodeLink);
+          nodeNote.appendChild(document.createTextNode(c.nodeAfter));
+          opt1.appendChild(nodeNote);
+          card.appendChild(opt1);
+
+          var opt2 = el(
+            'div',
+            'padding:14px 16px;border-radius:10px;background:' +
+              palette.subtle +
+              ';border:1px solid ' +
+              palette.border +
+              ';'
+          );
+          var opt2Header = el(
+            'div',
+            'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;'
+          );
+          opt2Header.appendChild(el('div', 'font-size:13.5px;font-weight:700;', c.opt2Title));
+          var copyBtn = el(
+            'button',
+            'padding:3px 10px;border-radius:7px;border:1px solid ' +
+              palette.btnBorder +
+              ';background:' +
+              palette.btnBg +
+              ';color:' +
+              palette.text +
+              ';font-size:12px;font-weight:600;cursor:pointer;',
+            c.copyBtn
+          );
+          copyBtn.type = 'button';
+          copyBtn.onclick = function () {
+            copyText(COMMANDS_TEXT, copyBtn, c.copiedBtn, c.copyBtn);
+          };
+          opt2Header.appendChild(copyBtn);
+          opt2.appendChild(opt2Header);
+
+          var pre = el(
+            'pre',
+            'margin:0 0 8px 0;padding:10px 12px;border-radius:8px;background:' +
+              palette.card +
+              ';border:1px solid ' +
+              palette.border +
+              ";font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.6;overflow-x:auto;"
+          );
+          var code = document.createElement('code');
+          code.textContent = COMMANDS_TEXT;
+          pre.appendChild(code);
+          opt2.appendChild(pre);
+          opt2.appendChild(el('div', 'font-size:12.5px;line-height:1.55;color:' + palette.muted + ';', c.keepOpen));
+          card.appendChild(opt2);
+
+          wrap.appendChild(card);
+          while (root.firstChild) root.removeChild(root.firstChild);
+          root.appendChild(wrap);
+        }
+
+        if (window.location.protocol === 'file:') {
+          renderLaunchGuide('file');
+          return;
+        }
+
+        if (window.__srwBootScriptError) {
+          renderLaunchGuide('script-error');
+          return;
+        }
+
+        function onLateScriptError(e) {
+          if (!document.getElementById('srw-boot-splash')) {
+            window.removeEventListener('error', onLateScriptError, true);
+            return;
+          }
+          var target = e && e.target;
+          if (target && target.tagName === 'SCRIPT' && target.type === 'module') {
+            window.removeEventListener('error', onLateScriptError, true);
+            renderLaunchGuide('script-error');
+          }
+        }
+        window.addEventListener('error', onLateScriptError, true);
+
+        setTimeout(function () {
+          var splash = document.getElementById('srw-boot-splash');
+          if (!splash || document.getElementById('srw-boot-slow-hint')) return;
+          var c = COPY[currentLang === 'en' ? 'en' : 'zh'];
+          var hint = el(
+            'div',
+            'display:flex;align-items:center;gap:10px;font-size:12px;opacity:0.8;'
+          );
+          hint.id = 'srw-boot-slow-hint';
+          hint.appendChild(el('span', '', c.stillLoading));
+          var helpBtn = el(
+            'button',
+            'padding:4px 10px;border-radius:7px;border:1px solid currentColor;background:transparent;color:inherit;font-size:12px;cursor:pointer;',
+            c.showHelp
+          );
+          helpBtn.type = 'button';
+          helpBtn.onclick = function () {
+            renderLaunchGuide('timeout');
+          };
+          hint.appendChild(helpBtn);
+          splash.appendChild(hint);
+        }, 12000);
       })();
     </script>
     <script type="module" src="/src/main.tsx"></script>

@@ -11,7 +11,7 @@
 
 1. **Start the app**
    - **Portable build:** unzip and run the workbench executable (in v2.1.0 it is named `二级投研工作台.exe`). It opens its own window and stays in the system tray. If Windows SmartScreen warns you, choose "More info → Run anyway", or run `一键启动(备用).bat` to open it in your browser.
-   - **From source:** run `npm ci && npm run build && npm start`, then open `http://127.0.0.1:3721`.
+   - **From source:** double-click `start.bat` (Windows) or `start.command` (macOS), or run `./start.sh` (Linux) — on first run it installs dependencies, builds the app and opens `http://127.0.0.1:3721`. Or run `npm ci && npm run build && npm start` in a terminal. Do not open `index.html` directly from the folder (`file://`).
 2. **Language:** the interface follows your browser language on first run. Switch between English and Chinese at any time from the top bar.
 3. **Optional first steps**
    - **AI engine** (the "AI" button, top right): English users start on the Anthropic Claude API, with OpenAI and Google Gemini as the other quick picks. DeepSeek, Qwen, Kimi, Zhipu, any OpenAI-compatible endpoint and local CLIs are under Advanced.
