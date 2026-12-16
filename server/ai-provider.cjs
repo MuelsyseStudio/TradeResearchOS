@@ -15,6 +15,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { loadRawConfig, OPENAI_COMPAT_PROVIDERS, PROVIDER_META, getCodexCommand, getAgyCommand, sanitizeCliCommand, resolveExecutableSpec } = require('./ai-config.cjs');
+const { getUiLanguage, normalizeUiLanguage, buildEnglishOutputDirective, ENGLISH_OUTPUT_MARKER, ENGLISH_OUTPUT_TAIL } = require('./ui-language.cjs');
 const {
   HeuristicTokenMeter,
   generateCallId,
@@ -1749,6 +1750,7 @@ async function invokeModel({
   stateDir = null,
   recordUsage = undefined,
   customPricingTable = null,
+  outputLanguage = undefined,
 }) {
   const cfg = configOverride || loadRawConfig();
   const provider = String(providerOverride || cfg.provider || '').trim();
@@ -1781,16 +1783,22 @@ async function invokeModel({
     : captureActiveWorkspaceId();
   const clockDirective = buildAuthoritativeClockDirective();
   const rawSystem = String(systemPrompt || '');
-  const clockedSystemPrompt = rawSystem.includes('AUTHORITATIVE HOST SYSTEM CLOCK')
+  const clockedOnlySystemPrompt = rawSystem.includes('AUTHORITATIVE HOST SYSTEM CLOCK')
     ? rawSystem
     : `${clockDirective}\n\n${rawSystem}`;
+  // When the interface is set to English, answers come back in English (see ui-language.cjs).
+  const resolvedOutputLanguage = normalizeUiLanguage(outputLanguage) || getUiLanguage();
+  const answerInEnglish = resolvedOutputLanguage === 'en';
+  const clockedSystemPrompt = answerInEnglish && !clockedOnlySystemPrompt.includes(ENGLISH_OUTPUT_MARKER)
+    ? `${clockedOnlySystemPrompt}\n\n${buildEnglishOutputDirective()}`
+    : clockedOnlySystemPrompt;
 
   const effectiveSystemPrompt =
     allowToolProtocol && !isCliProvider
       ? `${clockedSystemPrompt}\n\n${TOOL_PROTOCOL_CONSTRAINT}`
       : clockedSystemPrompt;
 
-  const timeTail = includeTimeInUserTail ? `\n\n${buildDynamicTimeTail()}` : '';
+  const timeTail = `${includeTimeInUserTail ? `\n\n${buildDynamicTimeTail()}` : ''}${answerInEnglish ? `\n\n${ENGLISH_OUTPUT_TAIL}` : ''}`;
   const hasMessagesArray = Array.isArray(messages) && messages.length > 0;
   let effectiveMessages = null;
   if (hasMessagesArray) {
