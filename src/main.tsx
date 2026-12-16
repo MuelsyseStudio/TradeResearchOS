@@ -1,7 +1,8 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
-import { I18nProvider } from './i18n';
+import { I18nProvider, initialUiLang } from './i18n';
+import { loadUiTranslator } from './i18n/domTranslator';
 import './styles/theme.css';
 
 interface RootBoundaryState {
@@ -111,12 +112,21 @@ class RootErrorBoundary extends React.Component<{ children: React.ReactNode }, R
   }
 }
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <RootErrorBoundary>
-      <I18nProvider>
-        <App />
-      </I18nProvider>
-    </RootErrorBoundary>
-  </React.StrictMode>
-);
+function renderApp() {
+  ReactDOM.createRoot(document.getElementById('root')!).render(
+    <React.StrictMode>
+      <RootErrorBoundary>
+        <I18nProvider>
+          <App />
+        </I18nProvider>
+      </RootErrorBoundary>
+    </React.StrictMode>
+  );
+}
+
+// In English, load the UI dictionary before the first render so Chinese text never flashes.
+if (initialUiLang() === 'en') {
+  loadUiTranslator().catch(() => undefined).finally(renderApp);
+} else {
+  renderApp();
+}

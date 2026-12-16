@@ -1,3 +1,4 @@
+import { translateUiText } from '../i18n/domTranslator';
 import {
   registerIndicator,
   registerOverlay,
@@ -470,7 +471,7 @@ export function ensureKlineExtensionsRegistered() {
           attrs: {
             x: align === 'left' ? 8 : Math.max(8, bounding.width - 8),
             y: y - 3,
-            text: ext.label,
+            text: translateUiText(ext.label),
             align: align === 'left' ? 'left' : 'right',
             baseline: 'bottom',
           },
@@ -594,7 +595,7 @@ export function ensureKlineExtensionsRegistered() {
           attrs: {
             x: Math.min(bounding.width - 10, Math.max(10, c2.x + 6)),
             y: Math.max(14, Math.min(bounding.height - 10, c2.y - 6)),
-            text: ext.label,
+            text: translateUiText(ext.label),
             align: 'left',
             baseline: 'bottom',
           },
@@ -709,7 +710,7 @@ export function ensureKlineExtensionsRegistered() {
         ...(ext.label ? [{
           type: 'text' as const,
           ignoreEvent: true,
-          attrs: { x: x + 13, y, text: ext.label, align: 'left', baseline: 'middle' },
+          attrs: { x: x + 13, y, text: translateUiText(ext.label), align: 'left', baseline: 'middle' },
           styles: { color: fill, backgroundColor: 'transparent', size: 10 },
         }] : []),
       ];
@@ -735,7 +736,7 @@ export function ensureKlineExtensionsRegistered() {
         {
           type: 'text',
           ignoreEvent: true,
-          attrs: { x, y, text: isBuy ? '策B' : '策S', align: 'center', baseline: 'middle' },
+          attrs: { x, y, text: translateUiText(isBuy ? '策B' : '策S'), align: 'center', baseline: 'middle' },
           styles: {
             color: '#ffffff',
             backgroundColor: fill,
@@ -799,7 +800,7 @@ export function ensureKlineExtensionsRegistered() {
       const ry = Math.min(c1.y, c2.y);
       const rw = Math.max(2, Math.abs(c2.x - c1.x));
       const rh = Math.max(2, Math.abs(c2.y - c1.y));
-      const summary = `${up ? '+' : ''}${diff.toFixed(2)} (${up ? '+' : ''}${pct.toFixed(2)}%) | 振幅 ${ampPct.toFixed(1)}% | ${barCount}根${amtText ? ` | 额 ${amtText}` : ''}`;
+      const summary = translateUiText(`${up ? '+' : ''}${diff.toFixed(2)} (${up ? '+' : ''}${pct.toFixed(2)}%) | 振幅 ${ampPct.toFixed(1)}% | ${barCount}根${amtText ? ` | 额 ${amtText}` : ''}`);
 
       const labelX = Math.max(12, Math.min(bounding.width - 12, rx + rw / 2));
       const labelY = ry > 28 ? ry - 6 : Math.min(bounding.height - 16, ry + rh + 16);

@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { CRYPTO_ENABLED } from '../config/edition';
+import { startDomTranslator, stopDomTranslator } from './domTranslator';
 
 export type AppLang = 'zh' | 'en';
 export type ColorConvention = 'cn_red_up' | 'global_green_up';
@@ -139,6 +140,15 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const downColor = colorConvention === 'global_green_up' ? '#dc2626' : '#16a34a';
 
   useEffect(() => {
+    // Built-in Chinese text is shown in English through the UI dictionary (see domTranslator.ts).
+    if (lang === 'en') {
+      startDomTranslator().catch((err) => console.warn('[i18n] English UI dictionary failed to load', err));
+    } else {
+      stopDomTranslator();
+    }
+  }, [lang]);
+
+  useEffect(() => {
     staticCurrencyLang = lang;
     document.documentElement.setAttribute('lang', lang === 'en' ? 'en' : 'zh-CN');
     document.documentElement.style.setProperty('--up-color', upColor);
@@ -233,4 +243,9 @@ export function useI18n(): I18nContextValue {
   const ctx = useContext(I18nContext);
   if (!ctx) throw new Error('useI18n must be used within I18nProvider');
   return ctx;
+}
+
+/** The UI language a first run would pick, for code that runs before the provider mounts. */
+export function initialUiLang(): AppLang {
+  return detectInitialLang(safeStorageGet('srw-lang'), browserLanguages());
 }
