@@ -20,12 +20,21 @@ where node >nul 2>&1 || goto :no_node
 
 node -e "const v=process.versions.node.split('.').map(Number);process.exit((v[0]>22||(v[0]===22&&v[1]>=13))?0:1)" || goto :old_node
 
-set "PROBE_PORT=3721"
-for /f "usebackq delims=" %%P in (`node --env-file-if-exists=.env -e "const n=Number(process.env.PORT);process.stdout.write(String(Number.isInteger(n)?(Math.min(65535,Math.max(1,n))===n?n:3721):3721))" 2^>nul`) do (
-  set "PROBE_PORT=%%P"
+set "LAUNCH_ACTION="
+set "PROBE_PORT="
+for /f "usebackq tokens=1,2" %%A in (`node --env-file-if-exists=.env scripts\resolve-launch-port.cjs`) do (
+  set "LAUNCH_ACTION=%%A"
+  set "PROBE_PORT=%%B"
 )
+if /i "%LAUNCH_ACTION%"=="REUSE" goto :already_running
+if /i "%LAUNCH_ACTION%"=="START" goto :port_ready
+if /i "%LAUNCH_ACTION%"=="BUSY" goto :fail
+echo [Error] Could not resolve an available local port for this folder.
+echo.
+goto :fail
 
-node -e "fetch('http://127.0.0.1:'+process.argv[1]+'/api/health',{signal:AbortSignal.timeout(1000)}).then(function(r){return r.ok?r.text():''}).then(function(t){process.exit(t.includes('buildInfo')?0:1)}).catch(function(){process.exit(1)})" "%PROBE_PORT%" && goto :already_running
+:port_ready
+set "PORT=%PROBE_PORT%"
 
 set "NEED_INSTALL="
 if defined FORCE_REINSTALL set "NEED_INSTALL=1"

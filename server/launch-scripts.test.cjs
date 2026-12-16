@@ -264,14 +264,16 @@ test('cross-platform start scripts exist with valid line endings and contracts',
   const batPath = path.join(APP_ROOT, 'start.bat');
   const shPath = path.join(APP_ROOT, 'start.sh');
   const cmdPath = path.join(APP_ROOT, 'start.command');
+  const resolverPath = path.join(APP_ROOT, 'scripts', 'resolve-launch-port.cjs');
 
-  for (const p of [batPath, shPath, cmdPath]) {
-    assert.equal(fs.existsSync(p), true, `Missing launcher script: ${path.basename(p)}`);
+  for (const p of [batPath, shPath, cmdPath, resolverPath]) {
+    assert.equal(fs.existsSync(p), true, `Missing launcher file: ${path.relative(APP_ROOT, p)}`);
   }
 
   const bat = fs.readFileSync(batPath, 'utf8');
   assert.match(bat, /process\.versions\.node/);
   assert.match(bat, /--env-file-if-exists=\.env/);
+  assert.match(bat, /resolve-launch-port\.cjs/);
   assert.match(bat, /\/api\/health/);
   assert.match(bat, /buildInfo/);
   assert.match(bat, /npm\.cmd ci/);
@@ -287,6 +289,7 @@ test('cross-platform start scripts exist with valid line endings and contracts',
   const sh = fs.readFileSync(shPath, 'utf8');
   assert.match(sh, /process\.versions\.node/);
   assert.match(sh, /--env-file-if-exists=\.env/);
+  assert.match(sh, /resolve-launch-port\.cjs/);
   assert.match(sh, /\/api\/health/);
   assert.match(sh, /buildInfo/);
   assert.match(sh, /npm ci/);
@@ -302,11 +305,88 @@ test('cross-platform start scripts exist with valid line endings and contracts',
   }
 });
 
-test('launcher detects an already-running workbench server via /api/health and exits cleanly', async (t) => {
+test('resolve-launch-port never hijacks another workspace instance and auto-selects a free port', async (t) => {
+  const { resolveLaunchPort } = require(path.join(APP_ROOT, 'scripts', 'resolve-launch-port.cjs'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'srw-port-resolve-'));
+  const ownDataDir = path.join(tmpDir, 'data');
+  const otherDataDir = path.join(tmpDir, 'other-full-edition');
+  fs.mkdirSync(ownDataDir, { recursive: true });
+  fs.mkdirSync(otherDataDir, { recursive: true });
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  // Start a mock workbench belonging to a DIFFERENT directory (simulating personal 3721)
+  const otherSrv = http.createServer((req, res) => {
+    if (req.url === '/api/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, projectRoot: otherDataDir, buildInfo: { version: '2.0.5' } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => otherSrv.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => otherSrv.close(resolve)));
+  const otherPort = otherSrv.address().port;
+
+  // 1. Auto-scan starting at otherPort must NOT hijack otherSrv; it must pick a different free port
+  const autoRes = await resolveLaunchPort({
+    appRoot: tmpDir,
+    explicitPortRaw: '',
+    startPort: otherPort,
+    endPort: otherPort + 10,
+  });
+  assert.equal(autoRes.action, 'START');
+  assert.notEqual(autoRes.port, otherPort, 'Must not hijack a port owned by a different projectRoot');
+  assert.ok(autoRes.port > otherPort && autoRes.port <= otherPort + 10);
+  assert.match(autoRes.message, /already in use by another workbench instance/);
+
+  // 2. Explicit pinned PORT pointing at otherSrv must return BUSY instead of hijacking
+  const pinnedRes = await resolveLaunchPort({
+    appRoot: tmpDir,
+    explicitPortRaw: String(otherPort),
+  });
+  assert.equal(pinnedRes.action, 'BUSY');
+  assert.equal(pinnedRes.port, otherPort);
+  assert.match(pinnedRes.message, /already in use by another workbench instance/);
+
+  // 3. If THIS workspace is already running on a higher port in the scan range, reuse it
+  const ownSrv = http.createServer((req, res) => {
+    if (req.url === '/api/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, projectRoot: ownDataDir, buildInfo: { edition: 'open_source' } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => ownSrv.listen(autoRes.port, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => ownSrv.close(resolve)));
+
+  const reuseRes = await resolveLaunchPort({
+    appRoot: tmpDir,
+    explicitPortRaw: '',
+    startPort: otherPort,
+    endPort: otherPort + 10,
+  });
+  assert.equal(reuseRes.action, 'REUSE');
+  assert.equal(reuseRes.port, autoRes.port);
+});
+
+test('launcher detects an already-running workbench server for THIS folder via /api/health and exits cleanly', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'srw-launcher-test-'));
+  const ownDataDir = path.join(tmpDir, 'data');
+  fs.mkdirSync(ownDataDir, { recursive: true });
+  fs.mkdirSync(path.join(tmpDir, 'scripts'), { recursive: true });
+  fs.copyFileSync(
+    path.join(APP_ROOT, 'scripts', 'resolve-launch-port.cjs'),
+    path.join(tmpDir, 'scripts', 'resolve-launch-port.cjs')
+  );
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
   const srv = http.createServer((req, res) => {
     if (req.url === '/api/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, buildInfo: { edition: 'open_source' } }));
+      res.end(JSON.stringify({ ok: true, projectRoot: ownDataDir, buildInfo: { edition: 'open_source' } }));
       return;
     }
     res.writeHead(404);
@@ -316,9 +396,6 @@ test('launcher detects an already-running workbench server via /api/health and e
   t.after(() => new Promise((resolve) => srv.close(resolve)));
   const port = srv.address().port;
 
-  // Test both env PORT and .env PORT resolution in an isolated copy of the launcher
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'srw-launcher-test-'));
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(tmpDir, '.env'), `PORT=${port}\n`, 'utf8');
 
   const cleanEnv = { ...process.env, SRW_NO_OPEN: '1', SRW_NO_PAUSE: '1' };

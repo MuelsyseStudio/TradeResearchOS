@@ -51,9 +51,6 @@ if ! node -e "const v=process.versions.node.split('.').map(Number);process.exit(
   exit 1
 fi
 
-PROBE_PORT="$(node --env-file-if-exists=.env -e "const n=Number(process.env.PORT);process.stdout.write(String(Number.isInteger(n)?(Math.min(65535,Math.max(1,n))===n?n:3721):3721))" 2>/dev/null || echo 3721)"
-APP_URL="http://127.0.0.1:${PROBE_PORT}"
-
 open_browser() {
   if [ "${SRW_NO_OPEN:-}" != "" ]; then
     return 0
@@ -65,11 +62,23 @@ open_browser() {
   fi
 }
 
-if node -e "fetch('http://127.0.0.1:'+process.argv[1]+'/api/health',{signal:AbortSignal.timeout(1000)}).then(function(r){return r.ok?r.text():''}).then(function(t){process.exit(t.includes('buildInfo')?0:1)}).catch(function(){process.exit(1)})" "$PROBE_PORT"; then
+PORT_LINE="$(node --env-file-if-exists=.env scripts/resolve-launch-port.cjs)" || exit 1
+LAUNCH_ACTION="${PORT_LINE%% *}"
+PROBE_PORT="${PORT_LINE#* }"
+APP_URL="http://127.0.0.1:${PROBE_PORT}"
+
+if [ "$LAUNCH_ACTION" = "REUSE" ]; then
   echo "TradeResearchOS is already running at ${APP_URL}"
   open_browser "$APP_URL"
   exit 0
 fi
+
+if [ "$LAUNCH_ACTION" != "START" ] || [ -z "$PROBE_PORT" ]; then
+  echo "[Error] Could not resolve an available local port for this folder."
+  exit 1
+fi
+
+export PORT="$PROBE_PORT"
 
 if [ "$FORCE_REINSTALL" -eq 1 ] || [ ! -f "node_modules/vite/bin/vite.js" ] || [ ! -f "node_modules/react/package.json" ]; then
   echo "[1/3] Installing dependencies (first run may take 1-2 minutes)..."
