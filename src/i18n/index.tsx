@@ -140,6 +140,18 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const downColor = colorConvention === 'global_green_up' ? '#dc2626' : '#16a34a';
 
   useEffect(() => {
+    // Tell the local server which language the interface uses, so AI answers come back in it.
+    if (typeof fetch !== 'function') return;
+    fetch('/api/ui-language', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-SRW-Client': 'workbench' },
+      body: JSON.stringify({ lang }),
+    }).catch(() => {
+      // The server may be starting or offline; the next language change or reload sends it again.
+    });
+  }, [lang]);
+
+  useEffect(() => {
     // Built-in Chinese text is shown in English through the UI dictionary (see domTranslator.ts).
     if (lang === 'en') {
       startDomTranslator().catch((err) => console.warn('[i18n] English UI dictionary failed to load', err));

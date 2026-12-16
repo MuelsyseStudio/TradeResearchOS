@@ -380,6 +380,7 @@ const {
   resetBrandProfile,
   stylizeBrandIconWithAi,
 } = require('./brand-service.cjs');
+const { getUiLanguage, setUiLanguage } = require('./ui-language.cjs');
 const {
   buildPeriodicSummary,
   runPeriodicAiSynthesis,
@@ -3231,6 +3232,20 @@ const server = http.createServer(async (req, res) => {
     // -----------------------------------------------------------------------
     // 左上角工作台品牌图标、标题自定义 & AI 风格一致性图标重绘
     // -----------------------------------------------------------------------
+    // 界面语言（zh / en）：AI 回答随界面语言输出（English UI → English AI answers）
+    if (pathname === '/api/ui-language' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, lang: getUiLanguage() });
+    }
+
+    if (pathname === '/api/ui-language' && req.method === 'POST') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      try {
+        return sendJson(res, 200, setUiLanguage(body && body.lang));
+      } catch (err) {
+        return sendJson(res, err && err.statusCode ? err.statusCode : 500, { ok: false, error: err.message });
+      }
+    }
+
     if (pathname === '/api/brand' && req.method === 'GET') {
       return sendJson(res, 200, getBrandState());
     }
