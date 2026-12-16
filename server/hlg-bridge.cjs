@@ -285,6 +285,17 @@ function resolveHlgRuntimeMapping(rawAiCfg, providerOverride) {
     };
   }
 
+  if (requested === 'anthropic') {
+    // The deep-parse gateway (HLG) ships separately and has no Anthropic adapter yet. Stop with a clear
+    // message instead of quietly running the job on DeepSeek with a different key and bill.
+    throw Object.assign(
+      new Error(
+        '本地深度解析内核暂不支持 Anthropic Claude，请为此步骤选择其他 AI 引擎。 / The deep document pipeline does not support the Anthropic Claude API yet. Pick another AI provider for this step.'
+      ),
+      { statusCode: 400, code: 'HLG_PROVIDER_UNSUPPORTED' }
+    );
+  }
+
   // OpenAI-compatible providers: deepseek, qwen, moonshot (kimi), zhipu (glm), openai, custom
   const compatKey = ['deepseek', 'qwen', 'moonshot', 'zhipu', 'openai', 'custom'].includes(requested)
     ? requested
@@ -2033,6 +2044,7 @@ function getHlgBridgeStatus({ kbDir, dataDir } = {}) {
 
 module.exports = {
   HLG_ROOT,
+  resolveHlgRuntimeMapping,
   MAX_UPLOAD_BYTES,
   MAX_HANDOFF_JSON_BYTES,
   DEFAULT_HLG_MAX_PAGES,

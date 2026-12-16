@@ -123,3 +123,13 @@ test('SEC contact comes only from what the user saved', () => {
   assert.throws(() => validateSecContactEmail('someone@example.com'), (e) => e.code === 'INVALID_SEC_CONTACT');
   assert.throws(() => validateSecContactEmail('a@b.test\r\nX-Evil: 1'), (e) => e.code === 'INVALID_SEC_CONTACT');
 });
+
+test('the document pipeline refuses Claude instead of quietly using DeepSeek', () => {
+  const { resolveHlgRuntimeMapping } = require('./hlg-bridge.cjs');
+  assert.throws(
+    () => resolveHlgRuntimeMapping({ provider: 'anthropic', anthropic: { apiKey: 'k' }, deepseek: { apiKey: 'd' } }),
+    (e) => e.code === 'HLG_PROVIDER_UNSUPPORTED'
+  );
+  const ds = resolveHlgRuntimeMapping({ provider: 'deepseek', deepseek: { apiKey: 'd', baseUrl: 'https://api.deepseek.com' } });
+  assert.equal(ds.sourceProvider, 'deepseek');
+});
