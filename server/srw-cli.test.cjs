@@ -137,6 +137,24 @@ test('srw CLI: help, version, direct local token lifecycle, KB queries, draft gu
   assert.equal(issued.savedTo, cfgPath);
   assert.ok(fs.existsSync(cfgPath));
 
+  // 3b) Without --days the token defaults to a 30-day lifetime
+  const beforeDefaultIssueMs = Date.now();
+  const defaultIssueRes = runSrw([
+    'token',
+    'issue',
+    '--label',
+    'cli-test-default-ttl',
+    '--workspace',
+    wsDir,
+    '--state-dir',
+    stateDir,
+    '--json',
+  ]);
+  assert.equal(defaultIssueRes.status, 0, defaultIssueRes.stderr);
+  const defaultIssued = JSON.parse(defaultIssueRes.stdout);
+  const defaultTtlDays = (Date.parse(defaultIssued.grant.expiresAt) - beforeDefaultIssueMs) / 86400000;
+  assert.ok(defaultTtlDays > 29.9 && defaultTtlDays < 30.1, `default token lifetime should be 30 days, got ${defaultTtlDays}`);
+
   // 4) Subsequent commands work with ONLY --config (saved token + workspace + stateDir)
   const verifyRes = runSrw(['token', 'verify', '--config', cfgPath, '--json']);
   assert.equal(verifyRes.status, 0, verifyRes.stderr);

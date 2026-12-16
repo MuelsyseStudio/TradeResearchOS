@@ -120,9 +120,18 @@ function issueApprovalGrant(params = {}, opts = {}) {
   const nowMs = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
   const ttlSec = Math.max(10, Math.min(MAX_TTL_SECONDS, Number(params.ttlSeconds) || DEFAULT_TTL_SECONDS));
   const issuedAt = new Date(nowMs).toISOString();
-  const expiresAt = params.expiresAt
-    ? new Date(Math.min(Date.parse(params.expiresAt), nowMs + MAX_TTL_SECONDS * 1000)).toISOString()
-    : new Date(nowMs + ttlSec * 1000).toISOString();
+  let expiresAtMs = nowMs + ttlSec * 1000;
+  if (params.expiresAt !== undefined && params.expiresAt !== null && params.expiresAt !== '') {
+    const parsed = Date.parse(String(params.expiresAt));
+    if (!Number.isFinite(parsed) || parsed <= nowMs) {
+      throw Object.assign(new Error('expiresAt 必须是晚于当前时间的有效日期'), {
+        statusCode: 400,
+        code: 'INVALID_EXPIRES_AT',
+      });
+    }
+    expiresAtMs = Math.min(parsed, nowMs + MAX_TTL_SECONDS * 1000);
+  }
+  const expiresAt = new Date(expiresAtMs).toISOString();
 
   const rawToken = TOKEN_PREFIX + crypto.randomBytes(32).toString('base64url');
   const tokenId = 'oat_' + crypto.randomBytes(12).toString('hex');
