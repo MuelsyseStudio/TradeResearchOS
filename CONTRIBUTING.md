@@ -14,7 +14,7 @@ Thanks for your interest in **TradeResearchOS** (open-source research edition, A
    - `npm run build` (the open-source research build)
    - `npm run test:all` (all server regression and security tests)
    - `cd quant_engine && pytest -v` (when you change the quant engine)
-5. **Both languages.** User-facing text goes through `t('中文', 'English')` in `src/i18n`, so both the Chinese and English interfaces stay complete.
+5. **Both languages.** User-facing text goes through `t('中文', 'English')` in `src/i18n`, so both the Chinese and English interfaces stay complete. Chinese text written straight into a component (or sent to the cockpit by the server files listed in `scripts/i18n-en-dictionary.cjs`) needs an entry in `src/i18n/en-ui-dictionary.json`; run `npm run i18n:check` to list any that are missing. The test suite fails while any are missing.
 
 ---
 
@@ -32,4 +32,4 @@ Thanks for your interest in **TradeResearchOS** (open-source research edition, A
    - `npm run build`（开源投研精简版构建通过）
    - `npm run test:all`（全部服务端回归与安全测试通过）
    - `cd quant_engine && pytest -v`（改动量化引擎时运行）
-5. **双语界面**：面向用户的文字请通过 `src/i18n` 的 `t('中文', 'English')` 提供中英文两版。
+5. **双语界面**：面向用户的文字请通过 `src/i18n` 的 `t('中文', 'English')` 提供中英文两版。直接写在组件里的中文（以及 `scripts/i18n-en-dictionary.cjs` 列出的、会显示在驾驶舱的服务端文字）需要在 `src/i18n/en-ui-dictionary.json` 中补英文；运行 `npm run i18n:check` 可列出缺少的条目，测试会在有缺失时失败。
