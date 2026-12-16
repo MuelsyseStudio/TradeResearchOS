@@ -16,6 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from '../api';
+import { useI18n } from '../i18n';
 import { quantV2 } from '../services/quant-v2-client';
 import type { KronosPredictResult, KronosStatus } from '../types/quant-v2';
 import { describeIncompleteSync } from '../utils/manualSyncResult';
@@ -333,6 +334,12 @@ export const QuantDataManagerPanel: React.FC<QuantDataManagerPanelProps> = ({
   const [dataDirDraft, setDataDirDraft] = useState<string>(env?.dataDir || '');
   const [savingDir, setSavingDir] = useState<boolean>(false);
 
+  // SEC EDGAR contact: the user's own name and email, required before any US filing download.
+  const { t } = useI18n();
+  const [secNameDraft, setSecNameDraft] = useState<string>(env?.config?.secContactName || '');
+  const [secEmailDraft, setSecEmailDraft] = useState<string>(env?.config?.secContactEmail || '');
+  const [savingSec, setSavingSec] = useState<boolean>(false);
+
   // 硬件加速配置（CPU 多核 + Numba JIT + GPU CUDA 自动切换 + 常驻内存面板缓存）
   const [accelMode, setAccelMode] = useState<QuantAccelMode>(env?.config?.accelMode || 'auto');
   const [accelWorkers, setAccelWorkers] = useState<number>(env?.config?.accelWorkers ?? 0);
@@ -544,6 +551,23 @@ export const QuantDataManagerPanel: React.FC<QuantDataManagerPanelProps> = ({
     }
   };
 
+  const handleSaveSecContact = async () => {
+    setSavingSec(true);
+    try {
+      const next = await api.saveQuantConfig({ secContactName: secNameDraft.trim(), secContactEmail: secEmailDraft.trim() });
+      onDataDirSaved(next);
+      onToast(
+        secEmailDraft.trim()
+          ? t('已保存 SEC EDGAR 联系人', 'SEC EDGAR contact saved')
+          : t('已清除 SEC EDGAR 联系人，美股财报下载将暂停', 'SEC EDGAR contact cleared; US filing downloads are paused')
+      );
+    } catch (err: any) {
+      onToast(`${t('保存 SEC 联系人失败', 'Could not save the SEC contact')}：${err.message || err}`);
+    } finally {
+      setSavingSec(false);
+    }
+  };
+
   const handleCsvFileUpload = async (file: File) => {
     if (!csvSymbol.trim()) {
       onToast('请先填写目标标的代码（例如 300308.SZ 或 NVDA.US）再上传 CSV');
@@ -674,6 +698,40 @@ export const QuantDataManagerPanel: React.FC<QuantDataManagerPanelProps> = ({
               剩余磁盘 {env.diskFreeGb} GB
             </span>
           )}
+        </div>
+
+        {/* SEC EDGAR contact (needed for US fundamentals) */}
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 10, flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 12, color: 'var(--text-secondary)', fontWeight: 600 }}>
+            {t('SEC EDGAR 联系人：', 'SEC EDGAR contact:')}
+          </span>
+          <input
+            type="text"
+            className="input"
+            style={{ flex: '0 1 180px', fontSize: 12 }}
+            value={secNameDraft}
+            onChange={(e) => setSecNameDraft(e.target.value)}
+            placeholder={t('您的姓名或机构', 'Your name or organization')}
+            maxLength={80}
+          />
+          <input
+            type="email"
+            className="input mono"
+            style={{ flex: '1 1 220px', fontSize: 12 }}
+            value={secEmailDraft}
+            onChange={(e) => setSecEmailDraft(e.target.value)}
+            placeholder={t('您本人的联系邮箱', 'Your own contact email')}
+            maxLength={254}
+          />
+          <button type="button" className="btn btn-sm" onClick={handleSaveSecContact} disabled={savingSec}>
+            {savingSec ? <Loader2 size={12} className="spin" /> : null} {t('保存联系人', 'Save contact')}
+          </button>
+          <span style={{ fontSize: 11.5, color: 'var(--text-muted)', flexBasis: '100%' }}>
+            {t(
+              '美股财报来自 SEC EDGAR，SEC 要求每个自动请求附带真实联系人。仅保存在本机，只随发往 sec.gov 的请求发送。',
+              'US fundamentals come from SEC EDGAR, which asks every automated client to identify itself with a real contact. It stays on this computer and is only sent with requests to sec.gov.'
+            )}
+          </span>
         </div>
       </div>
 

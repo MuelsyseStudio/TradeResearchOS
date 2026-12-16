@@ -24,7 +24,36 @@ export interface I18nContextValue {
 
 const I18nContext = createContext<I18nContextValue | null>(null);
 
-export function currencyPrefixStatic(currency?: string): string {
+// Language used by currencyPrefixStatic when a caller has no i18n context.
+// The provider keeps it in step with the UI language.
+let staticCurrencyLang: AppLang = 'zh';
+
+/**
+ * Pick the UI language for a first run.
+ * A saved choice always wins; otherwise any zh* browser locale means Chinese and everything else means English.
+ */
+export function detectInitialLang(saved: string | null | undefined, browserLangs?: readonly string[] | null): AppLang {
+  if (saved === 'en' || saved === 'zh') return saved;
+  const langs = (browserLangs || []).filter((l): l is string => typeof l === 'string' && l.length > 0);
+  if (langs.length === 0) return 'zh';
+  return /^zh\b/i.test(langs[0]) ? 'zh' : 'en';
+}
+
+function browserLanguages(): string[] {
+  try {
+    if (typeof navigator === 'undefined') return [];
+    if (Array.isArray(navigator.languages) && navigator.languages.length > 0) return [...navigator.languages];
+    return navigator.language ? [navigator.language] : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Currency prefix. Yen and yuan share the ¥ sign, so the Japanese yen is always JP¥,
+ * and an explicit CNY reads CN¥ in English (plain ¥ stays for Chinese users and for unknown currencies).
+ */
+export function currencyPrefixStatic(currency?: string, lang: AppLang = staticCurrencyLang): string {
   if (CRYPTO_ENABLED && currency === 'USDT') return '$';
   switch (currency) {
     case 'USD':
@@ -42,10 +71,11 @@ export function currencyPrefixStatic(currency?: string): string {
     case 'GBp':
       return 'p ';
     case 'JPY':
-      return '¥';
+      return 'JP¥';
     case 'PTS':
       return '';
     case 'CNY':
+      return lang === 'en' ? 'CN¥' : '¥';
     default:
       return '¥';
   }
@@ -71,17 +101,19 @@ function safeStorageSet(key: string, value: string): void {
 
 export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [lang, setLangState] = useState<AppLang>(() => {
-    const saved = safeStorageGet('srw-lang');
-    return saved === 'en' ? 'en' : 'zh';
+    const initial = detectInitialLang(safeStorageGet('srw-lang'), browserLanguages());
+    staticCurrencyLang = initial;
+    return initial;
   });
 
   const [colorConvention, setColorConventionState] = useState<ColorConvention>(() => {
     const saved = safeStorageGet('srw-color-convention');
     if (saved === 'global_green_up' || saved === 'cn_red_up') return saved;
-    return safeStorageGet('srw-lang') === 'en' ? 'global_green_up' : 'cn_red_up';
+    return detectInitialLang(safeStorageGet('srw-lang'), browserLanguages()) === 'en' ? 'global_green_up' : 'cn_red_up';
   });
 
   const setLang = useCallback((next: AppLang) => {
+    staticCurrencyLang = next;
     setLangState(next);
     safeStorageSet('srw-lang', next);
     // 自动联动涨跌颜色惯例：中文默认红涨绿跌，英文默认国际绿涨红跌（用户仍可手动覆盖）
@@ -107,6 +139,7 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const downColor = colorConvention === 'global_green_up' ? '#dc2626' : '#16a34a';
 
   useEffect(() => {
+    staticCurrencyLang = lang;
     document.documentElement.setAttribute('lang', lang === 'en' ? 'en' : 'zh-CN');
     document.documentElement.style.setProperty('--up-color', upColor);
     document.documentElement.style.setProperty('--down-color', downColor);
@@ -120,7 +153,7 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (v < 0) return downColor;
       return 'var(--text-secondary)';
     };
-    const currencySymbol = (currency?: string) => currencyPrefixStatic(currency);
+    const currencySymbol = (currency?: string) => currencyPrefixStatic(currency, lang);
     const marketBadgeLabel = (mk?: string) => {
       const zhMap: Record<string, string> = {
         CN: 'A股',
@@ -154,7 +187,7 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const formatPrice = (v: number | null | undefined, currency?: string) => {
       if (v == null || !Number.isFinite(v)) return '--';
       const decimals = Math.abs(v) >= 1000 ? 2 : Math.abs(v) >= 1 ? 2 : 4;
-      const sym = currencyPrefixStatic(currency);
+      const sym = currencyPrefixStatic(currency, lang);
       if (currency === 'GBp') return `${v.toFixed(1)}p`;
       if (currency === 'KRW' || currency === 'JPY') return `${sym}${Math.round(v).toLocaleString()}`;
       return `${sym}${v.toFixed(decimals)}`;

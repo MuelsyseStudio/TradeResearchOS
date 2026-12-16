@@ -18,6 +18,7 @@ export const AI_PROVIDER_OPTIONS: {
   { id: 'qwen', label: '阿里通义千问 Qwen API', labelEn: 'Alibaba Qwen API', shortLabel: 'QWEN', shortLabelEn: 'QWEN', group: 'cn' },
   { id: 'moonshot', label: 'Kimi / Moonshot API', labelEn: 'Kimi / Moonshot API', shortLabel: 'KIMI', shortLabelEn: 'KIMI', group: 'cn' },
   { id: 'zhipu', label: '智谱 GLM API', labelEn: 'Zhipu GLM API', shortLabel: 'GLM', shortLabelEn: 'GLM', group: 'cn' },
+  { id: 'anthropic', label: 'Anthropic Claude API', labelEn: 'Anthropic Claude API', shortLabel: 'CLAUDE API', shortLabelEn: 'CLAUDE API', group: 'intl' },
   { id: 'gemini', label: 'Google Gemini API', labelEn: 'Google Gemini API', shortLabel: 'GEMINI', shortLabelEn: 'GEMINI', group: 'intl' },
   { id: 'openai', label: 'OpenAI / GPT API', labelEn: 'OpenAI / GPT API', shortLabel: 'GPT API', shortLabelEn: 'GPT API', group: 'intl' },
   { id: 'custom', label: '自定义 OpenAI 兼容接口（硅基流动/OpenRouter/豆包/Ollama）', labelEn: 'Custom OpenAI-Compatible API (OpenRouter / Ollama)', shortLabel: 'CUSTOM API', shortLabelEn: 'CUSTOM API', group: 'intl' },
@@ -101,12 +102,18 @@ export const AiProviderPicker: React.FC<AiProviderPickerProps> = ({
         <optgroup label={t('本机官方套餐 CLI（免 API Key）', 'Local CLI (No API Key)')}>
           {AI_PROVIDER_OPTIONS.filter((x) => x.group === 'cli').map(renderOpt)}
         </optgroup>
-        <optgroup label={t('国内主流大模型 API', 'CN Model APIs')}>
-          {AI_PROVIDER_OPTIONS.filter((x) => x.group === 'cn').map(renderOpt)}
-        </optgroup>
-        <optgroup label={t('海外与自定义 OpenAI 兼容 API', 'Global & Custom OpenAI-Compatible APIs')}>
-          {AI_PROVIDER_OPTIONS.filter((x) => x.group === 'intl').map(renderOpt)}
-        </optgroup>
+        {/* English users see the global providers first; Chinese users see the China-hosted ones first. */}
+        {(lang === 'en' ? (['intl', 'cn'] as const) : (['cn', 'intl'] as const)).map((group) =>
+          group === 'cn' ? (
+            <optgroup key="cn" label={t('国内主流大模型 API', 'China-Hosted Model APIs')}>
+              {AI_PROVIDER_OPTIONS.filter((x) => x.group === 'cn').map(renderOpt)}
+            </optgroup>
+          ) : (
+            <optgroup key="intl" label={t('海外与自定义兼容 API', 'Global & Custom APIs')}>
+              {AI_PROVIDER_OPTIONS.filter((x) => x.group === 'intl').map(renderOpt)}
+            </optgroup>
+          )
+        )}
       </select>
       <button type="button" className="btn btn-sm" onClick={onOpenSettings} title={modelInfo}>
         <Settings2 size={13} />

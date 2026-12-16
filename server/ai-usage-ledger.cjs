@@ -65,6 +65,10 @@ const MODEL_PRICING_USD_PER_1M = Object.freeze({
   // Anthropic Claude
   'claude-3-7-sonnet': { inputPer1M: 3.0, outputPer1M: 15.0, cachedInputPer1M: 0.3 },
   'claude-sonnet-4': { inputPer1M: 3.0, outputPer1M: 15.0, cachedInputPer1M: 0.3 },
+  // Anthropic list prices as of Nov 2026 (claude-haiku-5-5: prompts up to 100K tokens)
+  'claude-opus-5-5': { inputPer1M: 4.0, outputPer1M: 20.0, cachedInputPer1M: 0.2 },
+  'claude-sonnet-5-5': { inputPer1M: 2.0, outputPer1M: 10.0, cachedInputPer1M: 0.1 },
+  'claude-haiku-5-5': { inputPer1M: 0.1, outputPer1M: 0.5 },
 });
 
 const SUBSCRIPTION_CLI_PROVIDERS = new Set(['codex_cli', 'agy_cli', 'gemini_cli', 'claude_cli']);

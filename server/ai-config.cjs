@@ -9,7 +9,9 @@ const { encryptSecret, decryptSecret } = require('./secret-vault.cjs');
 const CONFIG_PATH = stateFile('ai-config.local.json');
 
 const OPENAI_COMPAT_PROVIDERS = ['deepseek', 'qwen', 'moonshot', 'zhipu', 'openai', 'custom'];
-const VALID_PROVIDERS = ['codex_cli', 'agy_cli', 'gemini_cli', 'deepseek', 'qwen', 'moonshot', 'zhipu', 'gemini', 'openai', 'custom'];
+const VALID_PROVIDERS = ['codex_cli', 'agy_cli', 'gemini_cli', 'deepseek', 'qwen', 'moonshot', 'zhipu', 'anthropic', 'gemini', 'openai', 'custom'];
+// Providers whose API keys are stored (encrypted) in ai-config.local.json
+const API_KEY_PROVIDERS = ['deepseek', 'qwen', 'moonshot', 'zhipu', 'anthropic', 'gemini', 'openai', 'custom'];
 
 // 旧版本在仅保存 AI 引擎时曾自动写入过固定的 6 只示例观察股，升级后按来源字段识别并待一次性确认
 const LEGACY_HARDCODED_WATCH_STOCKS = ['300308', '002384', '300502', '300394', '601398', '600519'];
@@ -29,6 +31,7 @@ const PROVIDER_META = {
   qwen: { label: '通义千问 Qwen', group: 'cn_api' },
   moonshot: { label: 'Kimi (Moonshot)', group: 'cn_api' },
   zhipu: { label: '智谱 GLM', group: 'cn_api' },
+  anthropic: { label: 'Anthropic Claude API', group: 'intl_api' },
   gemini: { label: 'Google Gemini API', group: 'intl_api' },
   openai: { label: 'OpenAI / GPT API', group: 'intl_api' },
   custom: { label: '自定义兼容 API', group: 'intl_api' },
@@ -69,6 +72,11 @@ const DEFAULT_CONFIG = {
     apiKey: '',
     baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
     model: 'glm-4-plus',
+  },
+  anthropic: {
+    apiKey: '',
+    baseUrl: 'https://api.anthropic.com',
+    model: 'claude-opus-5-5',
   },
   gemini: {
     apiKey: '',
@@ -281,6 +289,7 @@ function loadRawConfig() {
     qwen: process.env.DASHSCOPE_API_KEY || process.env.QWEN_API_KEY || '',
     moonshot: process.env.MOONSHOT_API_KEY || process.env.KIMI_API_KEY || '',
     zhipu: process.env.ZHIPU_API_KEY || process.env.GLM_API_KEY || '',
+    anthropic: process.env.ANTHROPIC_API_KEY || '',
     gemini: process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '',
     openai: process.env.OPENAI_API_KEY || '',
     custom: process.env.CUSTOM_AI_API_KEY || '',
@@ -355,6 +364,7 @@ function loadRawConfig() {
     qwen: mergeApi('qwen'),
     moonshot: mergeApi('moonshot'),
     zhipu: mergeApi('zhipu'),
+    anthropic: mergeApi('anthropic'),
     gemini: {
       ...mergeApi('gemini'),
       enableGoogleSearch:
@@ -378,6 +388,7 @@ function getSafeConfigForClient(forceCliRefresh = false) {
     if (cfg.deepseek.apiKey) effectiveProvider = 'deepseek';
     else if (cfg.qwen.apiKey) effectiveProvider = 'qwen';
     else if (cfg.moonshot.apiKey) effectiveProvider = 'moonshot';
+    else if (cfg.anthropic.apiKey) effectiveProvider = 'anthropic';
     else if (cfg.gemini.apiKey) effectiveProvider = 'gemini';
     else if (cfg.openai.apiKey) effectiveProvider = 'openai';
     else if (cfg.zhipu.apiKey) effectiveProvider = 'zhipu';
@@ -419,6 +430,7 @@ function getSafeConfigForClient(forceCliRefresh = false) {
     qwen: safeApi('qwen'),
     moonshot: safeApi('moonshot'),
     zhipu: safeApi('zhipu'),
+    anthropic: safeApi('anthropic'),
     gemini: {
       ...safeApi('gemini'),
       enableGoogleSearch: cfg.gemini.enableGoogleSearch,
@@ -509,6 +521,7 @@ function buildConfigPatch(patch, current) {
     qwen: patchApi('qwen'),
     moonshot: patchApi('moonshot'),
     zhipu: patchApi('zhipu'),
+    anthropic: patchApi('anthropic'),
     gemini: {
       ...patchApi('gemini'),
       enableGoogleSearch:
@@ -546,7 +559,7 @@ async function testAndSaveConfig(patch, testConnection) {
 
 function persistConfig(next) {
   const encryptedNext = { ...next };
-  for (const k of ['deepseek', 'qwen', 'moonshot', 'zhipu', 'gemini', 'openai', 'custom']) {
+  for (const k of API_KEY_PROVIDERS) {
     if (encryptedNext[k] && encryptedNext[k].apiKey) {
       encryptedNext[k] = { ...encryptedNext[k], apiKey: encryptSecret(encryptedNext[k].apiKey) };
     }
@@ -558,6 +571,7 @@ function persistConfig(next) {
 module.exports = {
   CONFIG_PATH,
   VALID_PROVIDERS,
+  API_KEY_PROVIDERS,
   OPENAI_COMPAT_PROVIDERS,
   PROVIDER_META,
   detectLocalClis,

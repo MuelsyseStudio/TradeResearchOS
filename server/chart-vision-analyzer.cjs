@@ -22,6 +22,10 @@ function detectVisionCapability(provider, cfg) {
   if (provider === 'codex_cli') {
     return { supportsVision: true, model: cfg.codex_cli?.model || 'Codex CLI', reason: 'Codex CLI 原生支持 --image 多模态识图' };
   }
+  if (provider === 'anthropic') {
+    const m = String(cfg.anthropic?.model || 'claude-opus-5-5');
+    return { supportsVision: true, model: m, reason: `${m} 原生支持多模态识图` };
+  }
   if (provider === 'gemini') {
     const m = String(cfg.gemini?.model || 'gemini-2.5-pro');
     return { supportsVision: true, model: m, reason: `${m} 原生支持多模态识图` };
