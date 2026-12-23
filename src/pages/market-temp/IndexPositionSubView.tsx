@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useState, useSyncExternalStore } from 'react';
 import {
   AlertTriangle,
   ArrowDownRight,
@@ -16,6 +16,7 @@ import {
   History,
   Info,
   Loader2,
+  Lock,
   Minus,
   RotateCcw,
   ShieldAlert,
@@ -128,7 +129,7 @@ export const IndexPositionSubView: React.FC<IndexPositionSubViewProps> = ({
   allAnalysisBars,
   latestPoint,
   lockedPoint,
-  displayPoint,
+  displayPoint: baseDisplayPoint,
   chartTriggerKey,
   onSelectIndex,
   onSetTf,
@@ -156,11 +157,20 @@ export const IndexPositionSubView: React.FC<IndexPositionSubViewProps> = ({
   const [formulaExpanded, setFormulaExpanded] = useState<boolean>(false);
   const fullChartTriggerKey = `${chartTriggerKey}-${barZoom}`;
 
+  const hoveredDate = useSyncExternalStore(hoverBus.subscribe, hoverBus.get);
+  const hoveredPoint = useMemo(
+    () => (!lockedDate && hoveredDate ? allAnalysisBars.find((b) => b.date === hoveredDate) || null : null),
+    [lockedDate, hoveredDate, allAnalysisBars]
+  );
+  const displayPoint = hoveredPoint || baseDisplayPoint;
+  const isHoveringUnpinned = Boolean(!lockedDate && hoveredPoint);
+
   const trendSignalRoles = useMemo(() => classifyTrendSignals(allAnalysisBars), [allAnalysisBars]);
   const visibleAnalysisBars = useMemo(
     () => sliceVisibleAnalysisBars(allAnalysisBars, barZoom, lockedDate),
     [allAnalysisBars, barZoom, lockedDate]
   );
+  const visibleDates = useMemo(() => visibleAnalysisBars.map((b) => b.date), [visibleAnalysisBars]);
   const { effectiveNearResistance, effectiveRangeFloor } = useMemo(
     () => computeEffectiveChannelBounds(lockedDate, allAnalysisBars, analysis?.nearResistance, analysis?.rangeFloor),
     [lockedDate, allAnalysisBars, analysis?.nearResistance, analysis?.rangeFloor]
@@ -174,7 +184,7 @@ export const IndexPositionSubView: React.FC<IndexPositionSubViewProps> = ({
     [visibleAnalysisBars, analysis?.series.length, analysis?.comparisonStats]
   );
   const isViewingHistory = Boolean(displayPoint && latestPoint && displayPoint.date !== latestPoint.date);
-  const isLockedHistory = Boolean(lockedDate && latestPoint && lockedDate !== latestPoint.date);
+  const isLockedHistory = Boolean(lockedDate);
 
   const confirmedView =
     analysisMarket === 'CN' && tf === 'day' && !isViewingHistory && Boolean(analysis?.confirmedPositionDate);
@@ -234,8 +244,8 @@ export const IndexPositionSubView: React.FC<IndexPositionSubViewProps> = ({
     t('大盘指数', 'Benchmark Index');
 
   // Lightweight "Existing Holdings vs Addable Quota" real-time calculator
-  // Strictly bound to lockedPoint (when locked) or latestPoint (never jitters on mouse hover)
-  const calcPoint = lockedPoint || latestPoint;
+  // Follows hovered cursor when unlocked; freezes on lockedPoint when locked
+  const calcPoint = displayPoint || lockedPoint || latestPoint;
   const calcPos = calcPoint?.position;
   const calcExecPosPct = getExecutedPosPct(calcPos);
   const calcTheoreticalPosPct = calcPos?.theoreticalPosPct ?? calcExecPosPct;
@@ -496,7 +506,7 @@ export const IndexPositionSubView: React.FC<IndexPositionSubViewProps> = ({
                   onClearHoveredDate();
                 }}
               >
-                <RotateCcw size={12} /> {t('回到最新日', 'Back to Latest')}
+                <RotateCcw size={12} /> {t('解锁并回到最新', 'Unlock & Reset')}
               </button>
             )}
 
@@ -565,6 +575,7 @@ export const IndexPositionSubView: React.FC<IndexPositionSubViewProps> = ({
                 <HoveredOhlcStrip
                   bars={allAnalysisBars}
                   fallbackPoint={displayPoint}
+                  lockedDate={lockedDate}
                   hoverBus={hoverBus}
                   pctColor={pctColor}
                   formatPct={formatPct}
@@ -572,9 +583,24 @@ export const IndexPositionSubView: React.FC<IndexPositionSubViewProps> = ({
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 {analysisLoading && <Loader2 size={13} className="spin" color="var(--text-muted)" />}
-                <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  {t('悬停预览 · 点击锁定回放', 'Hover to inspect · Click to lock')}
-                </span>
+                {lockedDate ? (
+                  <button
+                    type="button"
+                    className="badge badge-amber"
+                    style={{ border: 'none', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11 }}
+                    onClick={() => {
+                      onSetLockedDate(null);
+                      onClearHoveredDate();
+                    }}
+                    title={t('已固定当前日期，移动光标不受影响；再次点击图表或此处即可解锁', 'Locked on this date; click chart or here to unlock')}
+                  >
+                    <Lock size={10} /> {t(`已固定 ${lockedDate} · 再次点击解锁`, `Locked ${lockedDate} · Click to unlock`)}
+                  </button>
+                ) : (
+                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    {t('光标移动同步全页数据 · 点击固定', 'Hover syncs all panels · Click to lock')}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -687,6 +713,7 @@ export const IndexPositionSubView: React.FC<IndexPositionSubViewProps> = ({
               <HoveredSubChartStrip
                 bars={allAnalysisBars}
                 fallbackPoint={displayPoint}
+                lockedDate={lockedDate}
                 hoverBus={hoverBus}
                 subChartMode={subChartMode}
                 showLegacyV1={showLegacyV1}
@@ -761,7 +788,7 @@ export const IndexPositionSubView: React.FC<IndexPositionSubViewProps> = ({
                 </span>
               </div>
 
-              {isViewingHistory ? (
+              {lockedDate ? (
                 <button
                   type="button"
                   className="badge badge-amber"
@@ -770,10 +797,17 @@ export const IndexPositionSubView: React.FC<IndexPositionSubViewProps> = ({
                     onSetLockedDate(null);
                     onClearHoveredDate();
                   }}
-                  title={t('点击回到最新交易日', 'Click to jump back to latest trading day')}
+                  title={t('点击解锁并恢复跟随光标', 'Click to unlock and resume hover tracking')}
                 >
-                  <History size={11} /> {t('历史回放中 · 回到最新', 'Replaying · Back to Latest')}
+                  <Lock size={11} /> {t('已固定 · 点击解锁', 'Locked · Click to Unlock')}
                 </button>
+              ) : isHoveringUnpinned && isViewingHistory ? (
+                <span
+                  className="badge badge-navy"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11 }}
+                >
+                  <History size={11} /> {t('跟随光标 · 点击图表固定', 'Following Cursor · Click to Lock')}
+                </span>
               ) : (
                 <span className="cockpit-status cockpit-status-emerald" style={{ fontSize: 11 }}>
                   <span className="cockpit-dot cockpit-dot-emerald" />{' '}
@@ -1801,7 +1835,7 @@ export const IndexPositionSubView: React.FC<IndexPositionSubViewProps> = ({
               lang
             ) || analysisIndexId
           }
-          visibleDates={visibleAnalysisBars.map((b) => b.date)}
+          visibleDates={visibleDates}
           onJumpReplayDate={(d) => onSetLockedDate(d)}
         />
       </div>

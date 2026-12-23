@@ -245,6 +245,7 @@ const {
   runPostMarketCapture,
   runDelayedBackfill,
   runPostMarketAnchorScan,
+  runGlobalMarketConstituentSync,
   startBackgroundScheduler,
 } = require('./scheduler-service.cjs');
 const {
@@ -5815,6 +5816,26 @@ ${JSON.stringify(memberCards, null, 2)}
       if (denied) return sendJson(res, 402, denied, req);
       const result = await runPostMarketCapture('manual');
       return sendJson(res, 200, result);
+    }
+
+    if (pathname === '/api/scheduler/run-global-sync' && req.method === 'POST') {
+      const denied = checkFeatureEntitlement('quant_backtest');
+      if (denied) return sendJson(res, 402, denied, req);
+      const body = await readJsonBody(req);
+      const market = String(body?.market || 'ALL').trim().toUpperCase();
+      const lookbackDays = body?.lookbackDays ? Number(body.lookbackDays) : 14;
+      const job = startJob({
+        kind: 'global_market_sync',
+        title: `港美成分股增量同步 (${market})`,
+        meta: { market, lookbackDays },
+        runner: async (ctx) => {
+          ctx?.setProgress?.(10, `正在执行 ${market} 成分股近 ${lookbackDays} 日增量同步...`);
+          const result = await runGlobalMarketConstituentSync(market, 'manual', { lookbackDays });
+          ctx?.setProgress?.(100, result?.ok ? '港美成分股增量同步完成' : '港美成分股增量同步部分完成');
+          return result;
+        },
+      });
+      return sendJson(res, 202, { ok: true, job, market, lookbackDays });
     }
 
     if (pathname === '/api/scheduler/run-delayed-backfill' && req.method === 'POST') {

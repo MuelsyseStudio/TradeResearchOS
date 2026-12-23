@@ -1421,8 +1421,10 @@ async function invokePythonBreadthTemperature(poolId, days = 260, timeoutMs = 80
     if (warmFrame?.data && warmFrame.data.ok) {
       return warmFrame.data;
     }
-  } catch {
-    // fall through to one-shot CLI
+  } catch (err) {
+    if (/timeout|timed out|abort/i.test(String(err?.message || ''))) {
+      // fall through to one-shot CLI with remaining budget
+    }
   }
 
   return new Promise((resolve) => {
@@ -1449,7 +1451,7 @@ async function invokePythonBreadthTemperature(poolId, days = 260, timeoutMs = 80
         { cwd: ENGINE_ROOT, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
       );
     } catch {
-      return finish(null);
+      return finish({ ok: false, basis: 'insufficient', error: 'spawn_failed' });
     }
 
     const chunks = [];
@@ -1464,16 +1466,16 @@ async function invokePythonBreadthTemperature(poolId, days = 260, timeoutMs = 80
       } catch {
         // ignore
       }
-      finish(null);
+      finish({ ok: false, basis: 'insufficient', timedOut: true, error: 'breadth_timeout' });
     }, timeoutMs);
 
     child.stdout?.on('data', (c) => {
       bytes += c.length;
       if (bytes <= 8 * 1024 * 1024) chunks.push(c);
     });
-    child.on('error', () => finish(null));
+    child.on('error', () => finish({ ok: false, basis: 'insufficient', error: 'process_error' }));
     child.on('close', (code) => {
-      if (code !== 0) return finish(null);
+      if (code !== 0) return finish({ ok: false, basis: 'insufficient', error: `exit_${code}` });
       try {
         const text = Buffer.concat(chunks).toString('utf8').trim();
         const lastLine = text.split(/\r?\n/).filter(Boolean).at(-1) || '';
@@ -1482,9 +1484,164 @@ async function invokePythonBreadthTemperature(poolId, days = 260, timeoutMs = 80
       } catch {
         // ignore parse failure
       }
-      finish(null);
+      finish({ ok: false, basis: 'insufficient', error: 'parse_failed' });
     });
   });
+}
+
+async function invokePythonBreadthBatch(poolIds, days = 260, timeoutMs = 45000, asOfDate = null) {
+  const uniquePools = [...new Set((poolIds || []).map((p) => canonicalizePoolId(p)).filter(Boolean))];
+  if (!uniquePools.length) return null;
+  const pyBin = resolvePythonBin();
+  if (!pyBin) return null;
+  const dataDir = getQuantDataDir();
+  const env = {
+    ...process.env,
+    PYTHONPATH: process.env.PYTHONPATH ? `${ENGINE_ROOT}${path.delimiter}${process.env.PYTHONPATH}` : ENGINE_ROOT,
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONUTF8: '1',
+    PYTHONDONTWRITEBYTECODE: '1',
+  };
+
+  try {
+    const { trySendWarmRequest } = require('./quant-worker-client.cjs');
+    const warmFrame = await trySendWarmRequest(
+      'breadth-temperature-batch',
+      { dataDir, pools: uniquePools, days: Number(days) || 260, ...(asOfDate ? { asOfDate } : {}) },
+      { executable: pyBin, cwd: ENGINE_ROOT, env, timeoutMs }
+    );
+    if (warmFrame?.data && warmFrame.data.ok && warmFrame.data.results) {
+      return warmFrame.data;
+    }
+  } catch {
+    // fall through to single-process CLI batch
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      resolve(val);
+    };
+
+    const args = ['-B', '-m', 'quant_engine', 'breadth-temperature', '--pools', uniquePools.join(','), '--days', String(days), '--data-dir', dataDir];
+    if (asOfDate) args.push('--as-of', asOfDate);
+
+    let child;
+    try {
+      child = spawn(pyBin, args, { cwd: ENGINE_ROOT, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch {
+      return finish({ ok: false, error: 'spawn_failed' });
+    }
+
+    const chunks = [];
+    let bytes = 0;
+    timer = setTimeout(() => {
+      try {
+        if (IS_WIN && child.pid) {
+          spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).unref?.();
+        } else {
+          child.kill('SIGKILL');
+        }
+      } catch {
+        // ignore
+      }
+      finish({ ok: false, timedOut: true, error: 'breadth_batch_timeout' });
+    }, timeoutMs);
+
+    child.stdout?.on('data', (c) => {
+      bytes += c.length;
+      if (bytes <= 16 * 1024 * 1024) chunks.push(c);
+    });
+    child.on('error', () => finish({ ok: false, error: 'process_error' }));
+    child.on('close', (code) => {
+      if (code !== 0) return finish({ ok: false, error: `exit_${code}` });
+      try {
+        const text = Buffer.concat(chunks).toString('utf8').trim();
+        const lastLine = text.split(/\r?\n/).filter(Boolean).at(-1) || '';
+        const parsed = JSON.parse(lastLine);
+        if (parsed && parsed.ok && parsed.results) return finish(parsed);
+      } catch {
+        // ignore
+      }
+      finish({ ok: false, error: 'parse_failed' });
+    });
+  });
+}
+
+async function prefetchMarketBreadthPools(itemsWithBars, opts = {}) {
+  const prefetched = new Map();
+  if (typeof opts.breadthProvider === 'function' || opts?.signal?.aborted) return prefetched;
+  const asOfDate = normalizeOptAsOfDate(opts.asOfDate);
+  const customCutoff =
+    typeof opts.historicalCutoffDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(opts.historicalCutoffDate.trim())
+      ? opts.historicalCutoffDate.trim()
+      : null;
+  const cutoffDate = customCutoff || HISTORICAL_CUTOFF_DATE;
+  const byMarket = new Map();
+
+  for (const { def, bars } of itemsWithBars || []) {
+    if (!def?.syncPoolId || !Array.isArray(bars) || !bars.length) continue;
+    const cleanBars = normalizeBars(bars);
+    if (!cleanBars.length) continue;
+    const afterCutoffCount = cleanBars.filter((b) => b.date > cutoffDate).length;
+    const reqDays =
+      def.id === 'cn_all'
+        ? Math.max(400, cleanBars.length)
+        : afterCutoffCount > 0
+        ? Math.max(60, afterCutoffCount + 25)
+        : 0;
+    if (reqDays <= 0) continue;
+    const canonical = canonicalizePoolId(def.syncPoolId);
+    const cacheKey = `py_breadth::${canonical}::${reqDays}::${asOfDate || 'latest'}`;
+    if (!opts.force) {
+      const hit = pythonBreadthCache.get(cacheKey, 5 * 60 * 1000);
+      if (hit && hit.ok) {
+        prefetched.set(canonical, hit);
+        continue;
+      }
+    }
+    const mkt = def.market || 'CN';
+    if (!byMarket.has(mkt)) byMarket.set(mkt, { pools: [], reqDaysByPool: new Map(), maxDays: 60 });
+    const entry = byMarket.get(mkt);
+    if (!entry.reqDaysByPool.has(canonical)) {
+      entry.pools.push(canonical);
+      entry.reqDaysByPool.set(canonical, reqDays);
+      if (reqDays > entry.maxDays) entry.maxDays = reqDays;
+    }
+  }
+
+  await Promise.all(
+    [...byMarket.entries()].map(async ([mkt, entry]) => {
+      if (!entry.pools.length) return;
+      const timeoutMs = mkt === 'CN' ? 60000 : 45000;
+      const batch = await runWithPyBreadthSlot(() =>
+        invokePythonBreadthBatch(entry.pools, entry.maxDays, timeoutMs, asOfDate)
+      );
+      if (batch?.ok && batch.results) {
+        for (const [poolId, res] of Object.entries(batch.results)) {
+          const canonical = canonicalizePoolId(poolId);
+          const reqDays = entry.reqDaysByPool.get(canonical) || entry.maxDays;
+          const cacheKey = `py_breadth::${canonical}::${reqDays}::${asOfDate || 'latest'}`;
+          if (res && res.ok) {
+            pythonBreadthCache.set(cacheKey, res, 5 * 60 * 1000);
+          }
+          prefetched.set(canonical, res || { ok: false, basis: 'insufficient' });
+        }
+      } else if (batch?.timedOut) {
+        for (const canonical of entry.pools) {
+          prefetched.set(canonical, { ok: false, basis: 'insufficient', timedOut: true, error: batch.error || 'breadth_batch_timeout' });
+        }
+      }
+    })
+  );
+  return prefetched;
 }
 
 const MAX_PY_BREADTH_CONCURRENCY = 3;
@@ -1523,6 +1680,9 @@ async function fetchPoolBreadthTemperature(poolId, days = 260, opts = {}) {
     }
   }
   const canonical = canonicalizePoolId(poolId);
+  if (!asOfDate && opts._prefetchedBreadth instanceof Map && opts._prefetchedBreadth.has(canonical)) {
+    return opts._prefetchedBreadth.get(canonical);
+  }
   const key = `py_breadth::${canonical}::${days}::${asOfDate || 'latest'}`;
   const timeoutMs =
     canonical === 'cn_all' ? 60000 : canonical === 'sh' || canonical === 'iwm' ? 35000 : 20000;
@@ -1680,6 +1840,9 @@ async function fetchMarketStressEvidences(market = 'CN', days = 420, opts = {}) 
 const BASIS_LABELS = {
   historical_constituents: '历史成分广度',
   current_roster_breadth: '现行名册广度',
+  partial_breadth: '部分因子（P+B，F 待补）',
+  partial_flow: '部分因子（P+F，B 待补）',
+  intraday_live: '盘中实时三因子',
   price_proxy: '价格代理（B/F 待补）',
   constituent_breadth: '成分股广度',
   index_structure: '指数结构',
@@ -2194,6 +2357,230 @@ function extractValidPythonBreadthMap(pyRes, expectedPoolId = null, asOfDate = n
   return map;
 }
 
+function extractPartialPythonBreadthMap(pyRes, expectedPoolId = null, asOfDate = null) {
+  const map = new Map();
+  if (!pyRes || !pyRes.ok || !Array.isArray(pyRes.partialSeries) || !pyRes.partialSeries.length) return map;
+  const wantPool = expectedPoolId ? canonicalizePoolId(expectedPoolId) : null;
+  if (wantPool) {
+    const actualPool = canonicalizePoolId(pyRes.poolId);
+    if (!actualPool || actualPool !== wantPool) return map;
+  }
+  const cutoff = normalizeOptAsOfDate(asOfDate);
+  const expectedCount = Number(pyRes.expectedCount || 0);
+  const isPitCnAll = pyRes.basis === 'historical_constituents' && canonicalizePoolId(pyRes.poolId) === 'cn_all';
+  for (const row of pyRes.partialSeries) {
+    if (!row || !row.date) continue;
+    const date = String(row.date).slice(0, 10);
+    if (cutoff && date > cutoff) continue;
+    const b = parseStrictFinite(row.b);
+    const f = parseStrictFinite(row.f);
+    const cov = parseStrictFinite(row.coverageRatio);
+    const fCov = parseStrictFinite(row.flowCoverageRatio);
+    const rowMembers = parseStrictFinite(row.nMembers);
+    const partialType = row.partialFactor || (b !== null && f === null ? 'breadth_only' : f !== null && b === null ? 'flow_only' : null);
+    if (partialType === 'breadth_only' && b !== null && cov !== null && cov >= MIN_BREADTH_COVERAGE) {
+      map.set(date, {
+        date,
+        partialFactor: 'breadth_only',
+        isPit: isPitCnAll,
+        b: round2(clamp(b, 0, 100)),
+        f: null,
+        nBreadth: parseStrictFinite(row.nBreadth),
+        nFlow: parseStrictFinite(row.nFlow),
+        nMembers: rowMembers !== null && rowMembers > 0 ? Math.round(rowMembers) : expectedCount > 0 ? Math.round(expectedCount) : null,
+        coverageRatio: round4(cov),
+        flowCoverageRatio: fCov !== null ? round4(fCov) : 0,
+      });
+    } else if (partialType === 'flow_only' && f !== null && fCov !== null && fCov >= MIN_BREADTH_COVERAGE) {
+      map.set(date, {
+        date,
+        partialFactor: 'flow_only',
+        isPit: isPitCnAll,
+        b: null,
+        f: round2(clamp(f, 0, 100)),
+        nBreadth: parseStrictFinite(row.nBreadth),
+        nFlow: parseStrictFinite(row.nFlow),
+        nMembers: rowMembers !== null && rowMembers > 0 ? Math.round(rowMembers) : expectedCount > 0 ? Math.round(expectedCount) : null,
+        coverageRatio: cov !== null ? round4(cov) : 0,
+        flowCoverageRatio: round4(fCov),
+      });
+    }
+  }
+  return map;
+}
+
+function lookupWeeklyCausalFactor(factorMap, weekDate, prevWeekDate) {
+  if (!(factorMap instanceof Map) || !factorMap.size || !weekDate) return null;
+  if (factorMap.has(weekDate)) return factorMap.get(weekDate);
+  // Strictly causal: scan backwards at most 4 calendar days within the same weekly bar window
+  const baseMs = Date.parse(`${weekDate}T00:00:00Z`);
+  if (!Number.isFinite(baseMs)) return null;
+  for (let delta = 1; delta <= 4; delta++) {
+    const cand = new Date(baseMs - delta * 86400000).toISOString().slice(0, 10);
+    if (prevWeekDate && cand <= prevWeekDate) break;
+    if (factorMap.has(cand)) return factorMap.get(cand);
+  }
+  return null;
+}
+
+function withSoftTimeout(promise, ms, fallbackVal) {
+  let timer = null;
+  return Promise.race([
+    Promise.resolve(promise).finally(() => {
+      if (timer) clearTimeout(timer);
+    }),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallbackVal), ms);
+      if (typeof timer.unref === 'function') timer.unref();
+    }),
+  ]);
+}
+
+function readCachedIntradaySnapshotSafe(opts = {}) {
+  if (opts.intradaySnapshot && typeof opts.intradaySnapshot === 'object') {
+    return opts.intradaySnapshot;
+  }
+  if (typeof opts.breadthProvider === 'function' || typeof opts.fetchKlinesImpl === 'function') {
+    return null;
+  }
+  try {
+    const { getIntradayTemperature } = require('./intraday-temperature.cjs');
+    return getIntradayTemperature({ wait: false });
+  } catch {
+    return null;
+  }
+}
+
+function extractIntradayFactorForPool(intradaySnap, poolId, barDate) {
+  if (!intradaySnap || !poolId || !intradaySnap.pools) return null;
+  const pool = intradaySnap.pools[poolId];
+  if (!pool) return null;
+  if (barDate && intradaySnap.day && intradaySnap.day !== barDate) return null;
+  if (pool.p != null && pool.b != null && pool.f != null && pool.t != null) {
+    return {
+      day: intradaySnap.day,
+      asOf: pool.asOf || pool.indexAt || intradaySnap.completedAt || null,
+      status: pool.status,
+      phase: intradaySnap.phase || null,
+      temperature: round2(pool.t),
+      pScore: round2(pool.p),
+      bScore: round2(pool.b),
+      fScore: round2(pool.f),
+      nBreadth: pool.nBreadth ?? null,
+      members: pool.members ?? null,
+      amountCoverage: pool.amountCoverage ?? null,
+      reason: pool.reason || '',
+      stale: false,
+    };
+  }
+  const lv = pool.lastValid;
+  if (lv && lv.p != null && lv.b != null && lv.f != null && lv.t != null) {
+    return {
+      day: intradaySnap.day,
+      asOf: lv.at || lv.sourceEnd || null,
+      status: pool.status || 'delayed',
+      phase: intradaySnap.phase || null,
+      temperature: round2(lv.t),
+      pScore: round2(lv.p),
+      bScore: round2(lv.b),
+      fScore: round2(lv.f),
+      nBreadth: lv.nBreadth ?? null,
+      members: lv.members ?? pool.members ?? null,
+      amountCoverage: lv.amountCoverage ?? null,
+      reason: pool.reason || '沿用当日最近一次有效盘中估算',
+      stale: true,
+    };
+  }
+  return null;
+}
+
+function buildDisplayReading({ latest, lastFullFactor, intradayFactor, breadthStatus, breadthError }) {
+  if (latest && latest.bScore != null && latest.fScore != null && latest.basis !== 'price_proxy') {
+    return {
+      mode: 'daily_full',
+      date: latest.date,
+      temperature: round2(latest.temperature),
+      pScore: round2(latest.pScore ?? latest.temperature),
+      bScore: round2(latest.bScore),
+      fScore: round2(latest.fScore),
+      basis: latest.basis,
+      basisLabel: latest.basisLabel || getBasisLabel(latest.basis),
+      livePriceP: null,
+      liveDate: null,
+      stale: false,
+      breadthStatus: breadthStatus || 'ok',
+      breadthError: breadthError || null,
+    };
+  }
+  if (intradayFactor && intradayFactor.pScore != null && intradayFactor.bScore != null && intradayFactor.fScore != null) {
+    return {
+      mode: 'intraday_live',
+      date: intradayFactor.day || latest?.date || null,
+      asOf: intradayFactor.asOf || null,
+      temperature: intradayFactor.temperature,
+      pScore: intradayFactor.pScore,
+      bScore: intradayFactor.bScore,
+      fScore: intradayFactor.fScore,
+      basis: 'intraday_live',
+      basisLabel: intradayFactor.stale ? '盘中三因子（缓存）' : '盘中实时三因子',
+      livePriceP: latest ? round2(latest.pScore ?? latest.temperature) : null,
+      liveDate: latest?.date || null,
+      stale: Boolean(intradayFactor.stale),
+      breadthStatus: breadthStatus || 'ok',
+      breadthError: breadthError || null,
+    };
+  }
+  if (lastFullFactor) {
+    return {
+      mode: 'last_confirmed_close',
+      date: lastFullFactor.date,
+      temperature: lastFullFactor.temperature,
+      pScore: lastFullFactor.pScore,
+      bScore: lastFullFactor.bScore,
+      fScore: lastFullFactor.fScore,
+      basis: lastFullFactor.basis,
+      basisLabel: `最近三因子收盘 (${lastFullFactor.date})`,
+      livePriceP: latest ? round2(latest.pScore ?? latest.temperature) : null,
+      liveDate: latest?.date || null,
+      stale: true,
+      breadthStatus: breadthStatus || 'insufficient',
+      breadthError: breadthError || null,
+    };
+  }
+  if (latest && (latest.basis === 'partial_breadth' || latest.basis === 'partial_flow')) {
+    return {
+      mode: 'partial_factor',
+      date: latest.date,
+      temperature: round2(latest.temperature),
+      pScore: round2(latest.pScore ?? latest.temperature),
+      bScore: latest.bScore != null ? round2(latest.bScore) : null,
+      fScore: latest.fScore != null ? round2(latest.fScore) : null,
+      basis: latest.basis,
+      basisLabel: latest.basisLabel || getBasisLabel(latest.basis),
+      livePriceP: null,
+      liveDate: null,
+      stale: false,
+      breadthStatus: breadthStatus || 'partial',
+      breadthError: breadthError || null,
+    };
+  }
+  return {
+    mode: 'price_proxy',
+    date: latest?.date || null,
+    temperature: latest ? round2(latest.temperature) : null,
+    pScore: latest ? round2(latest.pScore ?? latest.temperature) : null,
+    bScore: null,
+    fScore: null,
+    basis: 'price_proxy',
+    basisLabel: breadthStatus === 'timeout' ? '广度查询超时（暂以 P 代理）' : getBasisLabel('price_proxy'),
+    livePriceP: null,
+    liveDate: null,
+    stale: false,
+    breadthStatus: breadthStatus || 'insufficient',
+    breadthError: breadthError || null,
+  };
+}
+
 /**
  * 正交三维温度自适应引擎 v2（零混接、零未来函数、零幸存者偏差、诚实降级）：
  * - hs300 与 zz500（且非周K / !forceStructureBasis）加载各自历史成分广度档案，固化分界日 HISTORICAL_CUTOFF_DATE='2026-11-20'：
@@ -2215,7 +2602,7 @@ async function computeIndexTemperatureAdaptive(def, bars, opts = {}) {
   }
 
   const tf = opts.tf === 'week' ? 'week' : 'day';
-  const usePriceProxyOnly = Boolean(opts.forceStructureBasis || tf === 'week');
+  const usePriceProxyOnly = Boolean(opts.forceStructureBasis);
   const priceSeries = computePriceStrengthSeries(cleanBars, { tf });
   const n = cleanBars.length;
 
@@ -2230,26 +2617,42 @@ async function computeIndexTemperatureAdaptive(def, bars, opts = {}) {
   let histCsv = null;
   let pyRes = null;
   let pyMap = new Map();
+  let partialMap = new Map();
   let poolCoverage = null;
 
   if (!usePriceProxyOnly) {
     if (hasHistoricalCsvArchive) histCsv = loadHistoricalIndexBreadth(def.id, opts);
     if (def.syncPoolId) {
       const afterCutoffCount = cleanBars.filter((b) => b.date > cutoffDate).length;
-      const reqDays = def.id === 'cn_all' ? Math.max(400, cleanBars.length)
-        : afterCutoffCount > 0 ? Math.max(60, afterCutoffCount + 25)
-          : !hasHistoricalCsvArchive && typeof opts.breadthProvider === 'function' ? Math.max(260, cleanBars.length) : 0;
+      const reqDays =
+        tf === 'week'
+          ? def.id === 'cn_all'
+            ? Math.min(1500, Math.max(400, cleanBars.length * 5 + 30))
+            : afterCutoffCount > 0
+            ? Math.min(1500, Math.max(60, afterCutoffCount * 5 + 30))
+            : !hasHistoricalCsvArchive && typeof opts.breadthProvider === 'function'
+            ? Math.min(1500, Math.max(260, cleanBars.length * 5))
+            : 0
+          : def.id === 'cn_all'
+          ? Math.max(400, cleanBars.length)
+          : afterCutoffCount > 0
+          ? Math.max(60, afterCutoffCount + 25)
+          : !hasHistoricalCsvArchive && typeof opts.breadthProvider === 'function'
+          ? Math.max(260, cleanBars.length)
+          : 0;
       if (reqDays > 0) {
         pyRes = await fetchPoolBreadthTemperature(def.syncPoolId, reqDays, { ...opts, asOfDate });
         pyMap = extractValidPythonBreadthMap(pyRes, def.syncPoolId, asOfDate);
+        partialMap = extractPartialPythonBreadthMap(pyRes, def.syncPoolId, asOfDate);
         const lastDate = cleanBars.at(-1).date;
-        if (!asOfDate && def.market === 'CN' && opts.verifiedCloseDate === lastDate && !pyMap.has(lastDate)) {
+        if (!asOfDate && tf === 'day' && def.market === 'CN' && opts.verifiedCloseDate === lastDate && !pyMap.has(lastDate)) {
           // A dated read bypasses the live in-memory panel, which can still be on the previous ingest.
           const dated = await fetchPoolBreadthTemperature(def.syncPoolId, reqDays, { ...opts, asOfDate: lastDate });
           const datedMap = extractValidPythonBreadthMap(dated, def.syncPoolId, lastDate);
           if (datedMap.has(lastDate)) {
             pyRes = dated;
             pyMap = datedMap;
+            partialMap = extractPartialPythonBreadthMap(dated, def.syncPoolId, lastDate);
           }
         }
       }
@@ -2289,9 +2692,11 @@ async function computeIndexTemperatureAdaptive(def, bars, opts = {}) {
     let rowCov = null;
 
     if (!usePriceProxyOnly) {
+      const prevBarDate = i > 0 ? cleanBars[i - 1].date : null;
+      const getRow = (m) => (tf === 'week' ? lookupWeeklyCausalFactor(m, date, prevBarDate) : m.get(date));
       if (hasHistoricalCsvArchive) {
         if (date <= cutoffDate) {
-          const hRow = histCsv?.available ? histCsv.byDate.get(date) : null;
+          const hRow = histCsv?.available ? getRow(histCsv.byDate) : null;
           if (hRow) {
             hitBasis = 'historical_constituents';
             bVal = hRow.b;
@@ -2302,7 +2707,7 @@ async function computeIndexTemperatureAdaptive(def, bars, opts = {}) {
               ratio: hRow.coverageRatio,
             };
           } else {
-            const rawRow = histCsv?.available ? histCsv.allByDate.get(date) : null;
+            const rawRow = histCsv?.available ? getRow(histCsv.allByDate) : null;
             if (rawRow && rawRow.nMembers > 0) {
               rowCov = {
                 covered: rawRow.nBreadth ?? Math.round(rawRow.coverageRatio * rawRow.nMembers),
@@ -2312,7 +2717,7 @@ async function computeIndexTemperatureAdaptive(def, bars, opts = {}) {
             }
           }
         } else {
-          const pRow = pyMap.get(date);
+          const pRow = getRow(pyMap);
           if (pRow) {
             hitBasis = 'current_roster_breadth';
             bVal = pRow.b;
@@ -2322,10 +2727,22 @@ async function computeIndexTemperatureAdaptive(def, bars, opts = {}) {
               expected: pRow.nMembers ?? poolCoverage?.expected ?? (def.id === 'zz500' ? 500 : 300),
               ratio: pRow.coverageRatio,
             };
+          } else {
+            const partRow = getRow(partialMap);
+            if (partRow) {
+              hitBasis = partRow.partialFactor === 'breadth_only' ? 'partial_breadth' : 'partial_flow';
+              bVal = partRow.b;
+              fVal = partRow.f;
+              rowCov = {
+                covered: (partRow.partialFactor === 'breadth_only' ? partRow.nBreadth : partRow.nFlow) ?? poolCoverage?.covered ?? 0,
+                expected: partRow.nMembers ?? poolCoverage?.expected ?? (def.id === 'zz500' ? 500 : 300),
+                ratio: partRow.partialFactor === 'breadth_only' ? partRow.coverageRatio : partRow.flowCoverageRatio,
+              };
+            }
           }
         }
       } else {
-        const pRow = pyMap.get(date);
+        const pRow = getRow(pyMap);
         // 无历史成分档案的现行名册严格仅用于 cutoffDate 之后，绝不回填历史引入幸存者偏差；
         // 仅全 A 无幸存者偏差逐日生命周期（historical_constituents）允许全历史区间直接生效。
         if (pRow && (pRow.basis === 'historical_constituents' || date > cutoffDate)) {
@@ -2337,6 +2754,18 @@ async function computeIndexTemperatureAdaptive(def, bars, opts = {}) {
             expected: pRow.nMembers ?? poolCoverage?.expected ?? 0,
             ratio: pRow.coverageRatio,
           };
+        } else {
+          const partRow = getRow(partialMap);
+          if (partRow && (partRow.isPit || date > cutoffDate)) {
+            hitBasis = partRow.partialFactor === 'breadth_only' ? 'partial_breadth' : 'partial_flow';
+            bVal = partRow.b;
+            fVal = partRow.f;
+            rowCov = {
+              covered: (partRow.partialFactor === 'breadth_only' ? partRow.nBreadth : partRow.nFlow) ?? poolCoverage?.covered ?? 0,
+              expected: partRow.nMembers ?? poolCoverage?.expected ?? 0,
+              ratio: partRow.partialFactor === 'breadth_only' ? partRow.coverageRatio : partRow.flowCoverageRatio,
+            };
+          }
         }
       }
     }
@@ -2352,6 +2781,20 @@ async function computeIndexTemperatureAdaptive(def, bars, opts = {}) {
       contribPs[i] = round2(0.45 * (p - 50));
       contribBs[i] = round2(0.35 * (bVal - 50));
       contribFs[i] = round2(0.2 * (fVal - 50));
+    } else if (bVal !== null && hitBasis === 'partial_breadth') {
+      bScores[i] = bVal;
+      fScores[i] = null;
+      temps[i] = round2(clamp((0.45 * p + 0.35 * bVal) / 0.8, 0, 100));
+      contribPs[i] = round2((0.45 / 0.8) * (p - 50));
+      contribBs[i] = round2((0.35 / 0.8) * (bVal - 50));
+      contribFs[i] = null;
+    } else if (fVal !== null && hitBasis === 'partial_flow') {
+      bScores[i] = null;
+      fScores[i] = fVal;
+      temps[i] = round2(clamp((0.45 * p + 0.2 * fVal) / 0.65, 0, 100));
+      contribPs[i] = round2((0.45 / 0.65) * (p - 50));
+      contribBs[i] = null;
+      contribFs[i] = round2((0.2 / 0.65) * (fVal - 50));
     } else {
       bScores[i] = null;
       fScores[i] = null;
@@ -2382,14 +2825,54 @@ async function computeIndexTemperatureAdaptive(def, bars, opts = {}) {
   const lastBasis = rowBasis[lastIdx];
   const lastBasisLabel = rowBasisLabels[lastIdx];
   const coverage = rowCoverages[lastIdx] || poolCoverage || null;
-  const lastFactorIndex = rowBasis.findLastIndex(basis => basis !== 'price_proxy');
+  const lastFullFactorIndex = rowBasis.findLastIndex(
+    (basis, idx) =>
+      basis !== 'price_proxy' &&
+      basis !== 'partial_breadth' &&
+      basis !== 'partial_flow' &&
+      bScores[idx] !== null &&
+      fScores[idx] !== null
+  );
+  const lastFullRow = lastFullFactorIndex >= 0 ? annotated[lastFullFactorIndex] : null;
+  const lastFullFactor = lastFullRow
+    ? {
+        date: lastFullRow.date,
+        temperature: round2(lastFullRow.temperature),
+        pScore: round2(lastFullRow.pScore ?? lastFullRow.temperature),
+        bScore: round2(lastFullRow.bScore),
+        fScore: round2(lastFullRow.fScore),
+        contribP: round2(lastFullRow.contribP ?? 0),
+        contribB: round2(lastFullRow.contribB ?? 0),
+        contribF: round2(lastFullRow.contribF ?? 0),
+        basis: lastFullRow.basis,
+        basisLabel: lastFullRow.basisLabel,
+        tempZone: lastFullRow.tempZone,
+        tempZoneLabel: lastFullRow.tempZoneLabel,
+        state: lastFullRow.state,
+        coverage: rowCoverages[lastFullFactorIndex] || null,
+      }
+    : null;
+  const breadthStatus =
+    lastBasis !== 'price_proxy' && lastBasis !== 'partial_breadth' && lastBasis !== 'partial_flow'
+      ? 'ok'
+      : lastBasis === 'partial_breadth' || lastBasis === 'partial_flow'
+      ? 'partial'
+      : pyRes?.timedOut
+      ? 'timeout'
+      : pyRes && pyRes.ok === false
+      ? 'unavailable'
+      : 'insufficient';
+  const breadthError = pyRes?.timedOut ? '广度引擎计算超时' : pyRes && pyRes.ok === false ? pyRes.error || null : null;
 
   return {
     basis: lastBasis,
     basisLabel: lastBasisLabel,
     coverage,
     factorCoverage: rowCoverages[lastIdx],
-    factorAsOfDate: cleanBars[lastFactorIndex]?.date ?? null,
+    factorAsOfDate: cleanBars[lastFullFactorIndex]?.date ?? null,
+    lastFullFactor,
+    breadthStatus,
+    breadthError,
     rosterCoverage: poolCoverage,
     annotated,
   };
@@ -5640,7 +6123,8 @@ function buildDailyBreadthMap(liveDist) {
 
 function dailyFactorsReady(def, row) {
   return Boolean(row && Number.isFinite(row.temperature) && Number.isFinite(row.pScore) &&
-    (!def.syncPoolId || (row.basis !== 'price_proxy' && Number.isFinite(row.bScore) && Number.isFinite(row.fScore))));
+    (!def.syncPoolId || (row.basis !== 'price_proxy' && row.basis !== 'partial_breadth' && row.basis !== 'partial_flow' &&
+      Number.isFinite(row.bScore) && Number.isFinite(row.fScore))));
 }
 
 function livePositionStateGate(def, freshness) {
@@ -5687,32 +6171,35 @@ async function getMarketTempOverview(params = {}, opts = {}) {
     market === 'CN'
       ? (typeof opts.breadthDistProvider === 'function'
           ? opts.breadthDistProvider()
-          : fetchAllABreadthDistribution({ force, signal })
+          : withSoftTimeout(fetchAllABreadthDistribution({ force, signal }).catch(() => null), 7000, null)
         ).catch(() => null)
       : Promise.resolve(null),
     market === 'CN' && !params.deferSector
       ? (typeof opts.sectorHeatProvider === 'function'
           ? opts.sectorHeatProvider()
-          : fetchCnSectorHeat({ force, signal })
+          : withSoftTimeout(fetchCnSectorHeat({ force, signal }).catch(() => []), 5000, [])
         ).catch(() => [])
       : Promise.resolve([]),
     market === 'CN'
       ? (typeof opts.volumeTrendProvider === 'function'
           ? opts.volumeTrendProvider()
-          : fetchCnTwoMarketVolumeTrend({ force, signal })
+          : withSoftTimeout(fetchCnTwoMarketVolumeTrend({ force, signal }).catch(() => null), 6000, null)
         ).catch(() => null)
       : Promise.resolve(null),
   ]);
   throwIfAborted(signal);
 
   const dailyBreadthMap = market === 'CN' ? buildDailyBreadthMap(breadthDist) : new Map();
+  const prefetchedBreadth = await prefetchMarketBreadthPools(indexKlinesList, { ...opts, force });
+  const intradaySnap = market === 'CN' ? readCachedIntradaySnapshotSafe(opts) : null;
 
-  // 2) 并发计算全部宽基正交温度 v2（零混接、零未来函数）
+  // 2) 并发计算全部宽基正交温度 v2（单批共享 MarketFabric，零混接、零未来函数）
   const computedList = await Promise.all(
     indexKlinesList.map(async ({ def, bars, freshness }) => {
       if (!bars.length || signal?.aborted) return { def, bars: [], computed: null };
       const computed = await computeIndexTemperatureAdaptive(def, bars, {
         ...opts,
+        _prefetchedBreadth: prefetchedBreadth,
         tf: 'day',
         force,
         verifiedCloseDate: freshness?.barCloseVerified ? freshness.barEvidence?.date : null,
@@ -5729,6 +6216,16 @@ async function getMarketTempOverview(params = {}, opts = {}) {
     const ann = item.computed?.annotated || [];
     if (!ann.length) continue;
     const last = ann[ann.length - 1];
+    const intradayFactor =
+      item.def.market === 'CN' ? extractIntradayFactorForPool(intradaySnap, item.def.id, last.date) : null;
+    const lastFullFactor = item.computed.lastFullFactor || null;
+    const displayReading = buildDisplayReading({
+      latest: last,
+      lastFullFactor,
+      intradayFactor,
+      breadthStatus: item.computed.breadthStatus,
+      breadthError: item.computed.breadthError,
+    });
     indices.push({
       ...item.freshness,
       date: last.date,
@@ -5758,6 +6255,11 @@ async function getMarketTempOverview(params = {}, opts = {}) {
       coverage: item.computed.coverage,
       factorCoverage: item.computed.factorCoverage,
       factorAsOfDate: item.computed.factorAsOfDate,
+      lastFullFactor,
+      intradayFactor,
+      displayReading,
+      breadthStatus: item.computed.breadthStatus,
+      breadthError: item.computed.breadthError,
       rosterCoverage: item.computed.rosterCoverage,
       syncPoolId: item.def.syncPoolId,
       sparkline: ann.slice(-30).map((p) => ({
@@ -6537,12 +7039,16 @@ async function getMarketTempSummary(params = {}, opts = {}) {
     US: filterStressMapAsOf(usStressRaw, asOfDate),
   };
 
-  // 2) 并发计算 15 只指数的正交温度 v2
+  const prefetchedBreadth = await prefetchMarketBreadthPools(truncatedIndexList, { ...opts, asOfDate, force });
+  const summaryIntradaySnap = !asOfDate ? readCachedIntradaySnapshotSafe(opts) : null;
+
+  // 2) 并发计算 15 只指数的正交温度 v2（按市场批量复用 MarketFabric）
   const computedList = await Promise.all(
     truncatedIndexList.map(async ({ def, bars, freshness }) => {
       if (!bars.length || signal?.aborted) return { def, bars: [], computed: null };
       const computed = await computeIndexTemperatureAdaptive(def, bars, {
         ...opts,
+        _prefetchedBreadth: prefetchedBreadth,
         asOfDate,
         tf: 'day',
         force,
@@ -6639,6 +7145,16 @@ async function getMarketTempSummary(params = {}, opts = {}) {
     const basisLabel = latestAnn.basisLabel || computed.basisLabel || getBasisLabel(basis);
     const positionBasis = confirmedPositionDate ? 'confirmed_close' : basis === 'price_proxy' ? 'price_proxy'
       : asOfDate ? 'historical_recalculation' : 'model';
+    const intradayFactor =
+      liveCn ? extractIntradayFactorForPool(summaryIntradaySnap, def.id, latestAnn.date) : null;
+    const lastFullFactor = computed.lastFullFactor || null;
+    const displayReading = buildDisplayReading({
+      latest: latestAnn,
+      lastFullFactor,
+      intradayFactor,
+      breadthStatus: computed.breadthStatus,
+      breadthError: computed.breadthError,
+    });
 
     const summaryItem = {
       ...freshness,
@@ -6660,6 +7176,11 @@ async function getMarketTempSummary(params = {}, opts = {}) {
       basisLabel,
       factorAsOfDate: computed.factorAsOfDate,
       factorCoverage: computed.factorCoverage,
+      lastFullFactor,
+      intradayFactor,
+      displayReading,
+      breadthStatus: computed.breadthStatus,
+      breadthError: computed.breadthError,
       rosterCoverage: computed.rosterCoverage,
       pScore: round2(latestAnn.pScore ?? latestAnn.temperature),
       bScore: latestAnn.bScore != null ? round2(latestAnn.bScore) : null,
@@ -6820,6 +7341,14 @@ module.exports = {
   loadHistoricalHs300Breadth,
   fetchMarketStressEvidences,
   extractValidPythonBreadthMap,
+  extractPartialPythonBreadthMap,
+  prefetchMarketBreadthPools,
+  buildDisplayReading,
+  invalidateBreadthCaches: () => {
+    pythonBreadthCache.clear();
+    summaryCache.clear();
+    cacheEpoch += 1;
+  },
   parseTencentKlineAmount,
   computePriceStrengthSeries,
   computeConstituentBreadthTemperature,

@@ -5563,6 +5563,7 @@ module.exports = {
   buildPaidSourceTempConfig,
   importCsvHistory,
   getQuantTemplatesAndFactors,
+  executeUniverseSync,
   startUniverseSyncJob,
   startFundamentalsSyncJob,
   screenFullMarketStocks,

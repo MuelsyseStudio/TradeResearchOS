@@ -1201,7 +1201,19 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                       {t('市场温度 & 大盘仓位', 'Market Temp & Position')}
                     </span>
 
-                    {idxCard && (
+                    {idxCard && (() => {
+                      const dr = idxCard.displayReading;
+                      const useDr = Boolean(dr && (dr.mode === 'intraday_live' || dr.mode === 'last_confirmed_close') && dr.temperature != null);
+                      const shownTemp = useDr ? (dr!.temperature as number) : idxCard.temperature;
+                      const pVal = useDr ? dr!.pScore : idxCard.pScore;
+                      const bVal = useDr ? dr!.bScore : idxCard.bScore;
+                      const fVal = useDr ? dr!.fScore : idxCard.fScore;
+                      const bfText = bVal != null && fVal != null
+                        ? `P${Math.round(pVal ?? shownTemp)}/B${Math.round(bVal)}/F${Math.round(fVal)}`
+                        : bVal != null
+                        ? `P${Math.round(pVal ?? shownTemp)}/B${Math.round(bVal)}`
+                        : null;
+                      return (
                       <>
                         <span className="cockpit-meta-sep" aria-hidden="true" />
                         <span
@@ -1214,17 +1226,18 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                             color: 'var(--text)',
                             fontVariantNumeric: 'tabular-nums',
                           }}
-                          title={`${idxCard.name} · ${idxCard.basisLabel} · ${idxCard.state}`}
+                          title={`${idxCard.name} · ${useDr ? dr!.basisLabel : idxCard.basisLabel} · ${idxCard.state}`}
                         >
-                          <span className={`cockpit-dot ${tempDotClass(idxCard.temperature)}`} />
+                          <span className={`cockpit-dot ${tempDotClass(shownTemp)}`} />
                           <span style={{ color: 'var(--text-muted)' }}>{t('整体温度', 'Market')}</span>
-                          <strong>{idxCard.temperature.toFixed(1)}°</strong>
+                          <strong>{shownTemp.toFixed(1)}°</strong>
                           <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                            ({idxCard.name} · {idxCard.state})
+                            ({idxCard.name}{bfText ? ` · ${bfText}` : ''} · {useDr && dr!.mode === 'intraday_live' ? t('盘中三因子', 'Intraday 3F') : useDr && dr!.mode === 'last_confirmed_close' ? `${dr!.date}` : idxCard.state})
                           </span>
                         </span>
                       </>
-                    )}
+                      );
+                    })()}
 
                     {stSent && (
                       <>

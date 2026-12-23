@@ -326,19 +326,31 @@ export const TemperatureSubView: React.FC<TemperatureSubViewProps> = ({
                 );
               }
               const isSelected = (overview?.selectedIndexId || selectedIndexId) === card.id;
-              const tColor = getTempColor(card.temperature);
+              const dr = card.displayReading;
+              const hasAnchored3F = Boolean(
+                dr && (dr.mode === 'last_confirmed_close' || dr.mode === 'intraday_live') && dr.temperature != null && dr.bScore != null && dr.fScore != null
+              );
+              const displayTemp = hasAnchored3F ? (dr!.temperature as number) : card.temperature;
+              const tColor = getTempColor(displayTemp);
               const stateMeta = getStateMeta(card.state, t, lang);
-              const bMeta = getBasisBadgeMeta(card.basis, card.basisLabel, t, lang);
-              const canUpgrade = bMeta.isProxy && Boolean(card.syncPoolId) && Boolean(onNavigateBacktestData);
-              const factorCoverage = card.factorCoverage;
+              const bMeta = getBasisBadgeMeta(
+                hasAnchored3F ? dr!.basis : card.basis,
+                hasAnchored3F ? dr!.basisLabel : card.basisLabel,
+                t,
+                lang
+              );
+              const canUpgrade = (bMeta.isProxy || dr?.mode === 'last_confirmed_close') && Boolean(card.syncPoolId) && Boolean(onNavigateBacktestData);
+              const factorCoverage = hasAnchored3F ? card.lastFullFactor?.coverage || card.factorCoverage : card.factorCoverage;
               const covTip =
-                factorCoverage && !bMeta.isProxy
+                card.breadthStatus === 'timeout'
+                  ? t('广度计算超时，请点击刷新重试', 'Breadth query timed out; retry refresh')
+                  : factorCoverage && !bMeta.isProxy
                   ? t(
-                      `当日因子覆盖 ${factorCoverage.covered}/${factorCoverage.expected} (${Math.round(factorCoverage.ratio * 100)}%)`,
-                      `Daily factor coverage ${factorCoverage.covered}/${factorCoverage.expected} (${Math.round(factorCoverage.ratio * 100)}%)`
+                      `因子覆盖 ${factorCoverage.covered}/${factorCoverage.expected} (${Math.round(factorCoverage.ratio * 100)}%)`,
+                      `Factor coverage ${factorCoverage.covered}/${factorCoverage.expected} (${Math.round(factorCoverage.ratio * 100)}%)`
                     )
                   : bMeta.label;
-              const deltaBroken = Boolean(card.basisSwitched || card.tempDelta == null);
+              const deltaBroken = Boolean(hasAnchored3F || card.basisSwitched || card.tempDelta == null);
 
               return (
                 <div
@@ -391,7 +403,7 @@ export const TemperatureSubView: React.FC<TemperatureSubViewProps> = ({
                     <div style={{ minWidth: 0 }}>
                       <div style={{ display: 'flex', alignItems: 'baseline', gap: 5 }}>
                         <span className="mono num" style={{ fontSize: 24, fontWeight: 800, color: tColor, lineHeight: 1.05 }}>
-                          {card.temperature != null ? fmtNum(card.temperature, 1) : '--'}
+                          {displayTemp != null ? fmtNum(displayTemp, 1) : '--'}
                         </span>
                         <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>°</span>
                         {deltaBroken ? (
@@ -449,10 +461,20 @@ export const TemperatureSubView: React.FC<TemperatureSubViewProps> = ({
                     </span>
                   </div>
 
-                  {bMeta.isProxy && (
+                  {hasAnchored3F && dr && (
+                    <small className="shadow-meta mono" style={{ display: 'block', marginTop: 4 }}>
+                      P {fmtNum(dr.pScore, 0)} · B {fmtNum(dr.bScore, 0)} · F {fmtNum(dr.fScore, 0)}
+                      {dr.mode === 'last_confirmed_close' && dr.livePriceP != null
+                        ? ` · ${t('收盘', 'Close')} ${dr.date} (${t('实时P', 'Live P')} ${fmtNum(dr.livePriceP, 0)})`
+                        : ''}
+                    </small>
+                  )}
+
+                  {!hasAnchored3F && bMeta.isProxy && (
                     <small className="shadow-meta">
-                      {t('最近 B/F', 'Last B/F')} {card.factorAsOfDate || '—'}
-                      {card.rosterCoverage && ` · ${t('名册覆盖', 'Roster coverage')} ${card.rosterCoverage.covered}/${card.rosterCoverage.expected}`}
+                      {card.breadthStatus === 'timeout'
+                        ? t('广度计算超时（点击刷新重试）', 'Breadth query timed out (refresh to retry)')
+                        : `${t('最近 B/F', 'Last B/F')} ${card.factorAsOfDate || '—'}${card.rosterCoverage ? ` · ${t('名册覆盖', 'Roster coverage')} ${card.rosterCoverage.covered}/${card.rosterCoverage.expected}` : ''}`}
                     </small>
                   )}
                   {canUpgrade && (

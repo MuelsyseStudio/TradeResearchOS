@@ -1651,7 +1651,17 @@ export const TechnicalLabPage: React.FC<TechnicalLabPageProps> = ({
                     {t('市场温度 & 大盘仓位', 'Market Temp & Position')}
                   </span>
 
-                  {idxCard && (
+                  {idxCard && (() => {
+                    const dr = idxCard.displayReading;
+                    const useDr = Boolean(dr && (dr.mode === 'intraday_live' || dr.mode === 'last_confirmed_close') && dr.temperature != null);
+                    const shownTemp = useDr ? (dr!.temperature as number) : idxCard.temperature;
+                    const bVal = useDr ? dr!.bScore : idxCard.bScore;
+                    const fVal = useDr ? dr!.fScore : idxCard.fScore;
+                    const pVal = useDr ? dr!.pScore : idxCard.pScore;
+                    const bfText = bVal != null && fVal != null
+                      ? `P${Math.round(pVal ?? shownTemp)}/B${Math.round(bVal)}/F${Math.round(fVal)}`
+                      : null;
+                    return (
                     <>
                       <span className="cockpit-meta-sep" aria-hidden="true" />
                       <span
@@ -1664,17 +1674,18 @@ export const TechnicalLabPage: React.FC<TechnicalLabPageProps> = ({
                           color: 'var(--text)',
                           fontVariantNumeric: 'tabular-nums',
                         }}
-                        title={`${idxCard.name} · ${idxCard.basisLabel} · ${idxCard.state}`}
+                        title={`${idxCard.name} · ${useDr ? dr!.basisLabel : idxCard.basisLabel} · ${idxCard.state}`}
                       >
-                        <span className={`cockpit-dot ${tempDotClass(idxCard.temperature)}`} />
+                        <span className={`cockpit-dot ${tempDotClass(shownTemp)}`} />
                         <span style={{ color: 'var(--text-muted)' }}>{t('整体温度', 'Market')}</span>
-                        <strong>{idxCard.temperature.toFixed(1)}°</strong>
+                        <strong>{shownTemp.toFixed(1)}°</strong>
                         <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                          ({idxCard.name} · {idxCard.state})
+                          ({idxCard.name}{bfText ? ` · ${bfText}` : ''} · {idxCard.state})
                         </span>
                       </span>
                     </>
-                  )}
+                    );
+                  })()}
 
                   {stSent && (
                     <>

@@ -64,11 +64,17 @@ export const DualCoreStrip: React.FC<DualCoreStripProps> = ({
   const pos = overview?.todayPositionSummary;
   const activeSeries = overview?.series || [];
   const lastSeriesPt = activeSeries.length ? activeSeries[activeSeries.length - 1] : null;
-  const mktTemp = activeCard?.temperature ?? null;
-  const mktDelta = activeCard?.tempDelta ?? null;
-  const mktDeltaBroken = Boolean(activeCard?.basisSwitched || mktDelta == null);
+  const dr = activeCard?.displayReading;
+  const useAnchoredClose = Boolean(
+    dr && (dr.mode === 'last_confirmed_close' || dr.mode === 'intraday_live') && dr.bScore != null && dr.fScore != null
+  );
+  const mktTemp = (useAnchoredClose ? dr?.temperature : null) ?? activeCard?.temperature ?? null;
+  const mktDelta = useAnchoredClose ? null : activeCard?.tempDelta ?? null;
+  const mktDeltaBroken = Boolean(useAnchoredClose || activeCard?.basisSwitched || mktDelta == null);
   const mktStateMeta = getStateMeta(activeCard?.state, t, lang);
-  const basisMeta = getBasisBadgeMeta(activeCard?.basis, activeCard?.basisLabel, t, lang);
+  const effectiveBasis = useAnchoredClose ? dr?.basis : activeCard?.basis;
+  const effectiveBasisLabel = useAnchoredClose ? dr?.basisLabel : activeCard?.basisLabel;
+  const basisMeta = getBasisBadgeMeta(effectiveBasis, effectiveBasisLabel, t, lang);
   const tempZoneMeta = getTempZoneMeta(
     mktTemp,
     activeCard?.tempZone ?? lastSeriesPt?.tempZone,
@@ -77,35 +83,46 @@ export const DualCoreStrip: React.FC<DualCoreStripProps> = ({
     lang
   );
 
-  const pScore = activeCard?.pScore ?? lastSeriesPt?.pScore ?? (basisMeta.isProxy ? mktTemp : null);
-  const bScore = activeCard?.bScore !== undefined ? activeCard.bScore : lastSeriesPt?.bScore ?? null;
-  const fScore = activeCard?.fScore !== undefined ? activeCard.fScore : lastSeriesPt?.fScore ?? null;
+  const pScore =
+    (useAnchoredClose ? dr?.pScore : null) ?? activeCard?.pScore ?? lastSeriesPt?.pScore ?? (basisMeta.isProxy ? mktTemp : null);
+  const bScore =
+    (useAnchoredClose ? dr?.bScore : null) ??
+    (activeCard?.bScore !== undefined ? activeCard.bScore : lastSeriesPt?.bScore ?? null);
+  const fScore =
+    (useAnchoredClose ? dr?.fScore : null) ??
+    (activeCard?.fScore !== undefined ? activeCard.fScore : lastSeriesPt?.fScore ?? null);
   const hasFullBF = !basisMeta.isProxy && bScore != null && fScore != null;
-  const tempSensitivityBand = computeTemperatureSensitivityBand(pScore, bScore, fScore, activeCard?.basis, t);
+  const isPartialB = !hasFullBF && effectiveBasis === 'partial_breadth' && bScore != null;
+  const isPartialF = !hasFullBF && effectiveBasis === 'partial_flow' && fScore != null;
+  const tempSensitivityBand = computeTemperatureSensitivityBand(pScore, bScore, fScore, effectiveBasis, t);
 
-  const contribP =
-    activeCard?.contribP ??
-    lastSeriesPt?.contribP ??
-    (pScore != null ? (hasFullBF ? 0.45 * (pScore - 50) : pScore - 50) : null);
-  const contribB =
-    activeCard?.contribB !== undefined
-      ? activeCard.contribB
-      : lastSeriesPt?.contribB !== undefined
-      ? lastSeriesPt.contribB
-      : hasFullBF && bScore != null
-      ? 0.35 * (bScore - 50)
-      : null;
-  const contribF =
-    activeCard?.contribF !== undefined
-      ? activeCard.contribF
-      : lastSeriesPt?.contribF !== undefined
-      ? lastSeriesPt.contribF
-      : hasFullBF && fScore != null
-      ? 0.2 * (fScore - 50)
-      : null;
+  const contribP = useAnchoredClose && pScore != null
+    ? 0.45 * (pScore - 50)
+    : activeCard?.contribP ??
+      lastSeriesPt?.contribP ??
+      (pScore != null ? (hasFullBF ? 0.45 * (pScore - 50) : isPartialB ? (0.45 / 0.8) * (pScore - 50) : pScore - 50) : null);
+  const contribB = useAnchoredClose && bScore != null
+    ? 0.35 * (bScore - 50)
+    : activeCard?.contribB !== undefined
+    ? activeCard.contribB
+    : lastSeriesPt?.contribB !== undefined
+    ? lastSeriesPt.contribB
+    : (hasFullBF || isPartialB) && bScore != null
+    ? (hasFullBF ? 0.35 : 0.35 / 0.8) * (bScore - 50)
+    : null;
+  const contribF = useAnchoredClose && fScore != null
+    ? 0.2 * (fScore - 50)
+    : activeCard?.contribF !== undefined
+    ? activeCard.contribF
+    : lastSeriesPt?.contribF !== undefined
+    ? lastSeriesPt.contribF
+    : (hasFullBF || isPartialF) && fScore != null
+    ? (hasFullBF ? 0.2 : 0.2 / 0.65) * (fScore - 50)
+    : null;
   const netContribVs50 = mktTemp != null ? mktTemp - 50 : null;
-  const coverageText = !basisMeta.isProxy && activeCard?.factorCoverage
-    ? `${activeCard.factorCoverage.covered}/${activeCard.factorCoverage.expected}`
+  const effCoverage = useAnchoredClose ? activeCard?.lastFullFactor?.coverage : activeCard?.factorCoverage;
+  const coverageText = !basisMeta.isProxy && effCoverage
+    ? `${effCoverage.covered}/${effCoverage.expected}`
     : null;
 
   const posExecPct = pos ? (pos.executedPosPct ?? pos.totalPosPct) : null;
@@ -308,7 +325,7 @@ export const DualCoreStrip: React.FC<DualCoreStripProps> = ({
               {renderFactorBarRow(
                 'P',
                 t('价格强度', 'Price Strength'),
-                hasFullBF ? '45%' : t('100%代理', '100% Proxy'),
+                hasFullBF ? '45%' : isPartialB ? '56.3%' : isPartialF ? '69.2%' : t('100%代理', '100% Proxy'),
                 pScore,
                 contribP,
                 'var(--navy)'
@@ -316,11 +333,13 @@ export const DualCoreStrip: React.FC<DualCoreStripProps> = ({
               {renderFactorBarRow(
                 'B',
                 t('个股广度', 'Breadth'),
-                '35%',
-                hasFullBF ? bScore : null,
-                hasFullBF ? contribB : null,
+                isPartialB ? '43.8%' : '35%',
+                hasFullBF || isPartialB ? bScore : null,
+                hasFullBF || isPartialB ? contribB : null,
                 'var(--teal)',
-                coverageText
+                activeCard?.breadthStatus === 'timeout'
+                  ? t('广度引擎本次计算超时，请点击刷新重试', 'Breadth computation timed out; retry refresh')
+                  : coverageText
                   ? t(
                       `当前有效成分覆盖 ${coverageText}，未达 85% 覆盖门禁，保留待补不造假数`,
                       `Current coverage ${coverageText} is below the 85% threshold; left pending without fabrication`
@@ -330,11 +349,13 @@ export const DualCoreStrip: React.FC<DualCoreStripProps> = ({
               {renderFactorBarRow(
                 'F',
                 t('成交参与', 'Participation'),
-                '20%',
-                hasFullBF ? fScore : null,
-                hasFullBF ? contribF : null,
+                isPartialF ? '30.8%' : '20%',
+                hasFullBF || isPartialF ? fScore : null,
+                hasFullBF || isPartialF ? contribF : null,
                 'var(--amber)',
-                t('缺少高覆盖率个股成交数据，保留待补不造假数', 'Missing high-coverage constituent turnover data; left pending without fabrication')
+                activeCard?.breadthStatus === 'timeout'
+                  ? t('广度/成交参与计算超时，请点击刷新重试', 'Participation computation timed out; retry refresh')
+                  : t('缺少高覆盖率个股成交数据，保留待补不造假数', 'Missing high-coverage constituent turnover data; left pending without fabrication')
               )}
             </div>
           </div>
@@ -355,10 +376,33 @@ export const DualCoreStrip: React.FC<DualCoreStripProps> = ({
           >
             {hasFullBF ? (
               <span>
+                {useAnchoredClose && dr?.mode === 'last_confirmed_close'
+                  ? t(
+                      `主读数锚定最近三因子收盘（${dr.date}）；最新价格代理 P=${fmtNum(dr.livePriceP, 1)}（${dr.liveDate || ''} 待成分同步）`,
+                      `Anchored to last full 3-factor close (${dr.date}); latest price-only P=${fmtNum(dr.livePriceP, 1)} (${dr.liveDate || ''} awaiting constituent sync)`
+                    )
+                  : t(
+                      '正交合成：T = 0.45P + 0.35B + 0.20F（三项贡献之和 = T − 50）',
+                      'Orthogonal Composite: T = 0.45P + 0.35B + 0.20F (Sum of contributions = T − 50)'
+                    )}
+              </span>
+            ) : isPartialB ? (
+              <span>
                 {t(
-                  '正交合成：T = 0.45P + 0.35B + 0.20F（三项贡献之和 = T − 50）',
-                  'Orthogonal Composite: T = 0.45P + 0.35B + 0.20F (Sum of contributions = T − 50)'
+                  '部分因子展示（P+B 归一化，F 待补）：广度 B 已达 85% 覆盖，仓位模型仍要求三因子全齐',
+                  'Partial factors (P+B renormalized, F pending): breadth B ≥85%; formal sizing still requires all 3 factors'
                 )}
+              </span>
+            ) : isPartialF ? (
+              <span>
+                {t(
+                  '部分因子展示（P+F 归一化，B 待补）：成交参与 F 已达 85% 覆盖，仓位模型仍要求三因子全齐',
+                  'Partial factors (P+F renormalized, B pending): flow F ≥85%; formal sizing still requires all 3 factors'
+                )}
+              </span>
+            ) : activeCard?.breadthStatus === 'timeout' ? (
+              <span style={{ color: 'var(--amber)', fontWeight: 600 }}>
+                {t('广度计算本次超时（非缺库），已暂降级为价格代理 P，建议点击右上角「刷新数据」重试', 'Breadth query timed out (not missing DB); showing price proxy P, please refresh')}
               </span>
             ) : (
               <span>

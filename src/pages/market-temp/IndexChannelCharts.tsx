@@ -22,22 +22,24 @@ import {
 export const HoveredOhlcStrip: React.FC<{
   bars: IndexAnalysisDayPoint[];
   fallbackPoint: IndexAnalysisDayPoint | null;
+  lockedDate?: string | null;
   hoverBus: HoverDateBus;
   pctColor?: (v: number | null | undefined) => string;
   formatPct?: (v: number | null | undefined) => string;
-}> = React.memo(({ bars, fallbackPoint, hoverBus, pctColor: propPctColor, formatPct: propFormatPct }) => {
+}> = React.memo(({ bars, fallbackPoint, lockedDate, hoverBus, pctColor: propPctColor, formatPct: propFormatPct }) => {
   const { t, pctColor: ctxPctColor, formatPct: ctxFormatPct } = useI18n();
   const pctColor = propPctColor || ctxPctColor;
   const formatPct = propFormatPct || ctxFormatPct;
 
   const hoveredDate = useSyncExternalStore(hoverBus.subscribe, hoverBus.get);
+  const effectiveDate = lockedDate || hoveredDate;
   const pt = useMemo(() => {
-    if (hoveredDate) {
-      const hit = bars.find((b) => b.date === hoveredDate);
+    if (effectiveDate) {
+      const hit = bars.find((b) => b.date === effectiveDate);
       if (hit) return hit;
     }
     return fallbackPoint;
-  }, [bars, hoveredDate, fallbackPoint]);
+  }, [bars, effectiveDate, fallbackPoint]);
   if (!pt) return null;
   return (
     <span className="mono num" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
@@ -52,23 +54,25 @@ export const HoveredOhlcStrip: React.FC<{
 export const HoveredSubChartStrip: React.FC<{
   bars: IndexAnalysisDayPoint[];
   fallbackPoint: IndexAnalysisDayPoint | null;
+  lockedDate?: string | null;
   hoverBus: HoverDateBus;
   subChartMode: SubChartMode;
   showLegacyV1: boolean;
   confirmedPosition?: IndexAnalysisDayPoint['position'] | null;
   isConfirmedDefault: boolean;
-}> = React.memo(({ bars, fallbackPoint, hoverBus, subChartMode, showLegacyV1, confirmedPosition, isConfirmedDefault }) => {
+}> = React.memo(({ bars, fallbackPoint, lockedDate, hoverBus, subChartMode, showLegacyV1, confirmedPosition, isConfirmedDefault }) => {
   const { t, lang } = useI18n();
   const hoveredDate = useSyncExternalStore(hoverBus.subscribe, hoverBus.get);
+  const effectiveDate = lockedDate || hoveredDate;
   const pt = useMemo(() => {
-    if (hoveredDate) {
-      const hit = bars.find((b) => b.date === hoveredDate);
+    if (effectiveDate) {
+      const hit = bars.find((b) => b.date === effectiveDate);
       if (hit) return hit;
     }
     return fallbackPoint;
-  }, [bars, hoveredDate, fallbackPoint]);
+  }, [bars, effectiveDate, fallbackPoint]);
   if (!pt) return null;
-  const pos = !hoveredDate && isConfirmedDefault ? confirmedPosition : pt.position;
+  const pos = !effectiveDate && isConfirmedDefault ? confirmedPosition : pt.position;
   const execPosPct = getExecutedPosPct(pos);
   const tierMeta = getPositionTierMeta(execPosPct, pos?.positionTier, lang);
   return (
@@ -215,7 +219,8 @@ export const IndexChannelKlineChart: React.FC<{
   }
 
   const candleW = Math.max(2, Math.min(11, stepX * 0.66));
-  const activeIdx = bars.findIndex((b) => b.date === (hoveredDate || lockedDate));
+  const activeDate = lockedDate || hoveredDate;
+  const activeIdx = activeDate ? bars.findIndex((b) => b.date === activeDate) : -1;
   const lockedIdx = lockedDate ? bars.findIndex((b) => b.date === lockedDate) : -1;
   const focusBar = activeIdx >= 0 ? bars[activeIdx] : bars[bars.length - 1];
   const focusPosPct = getExecutedPosPct(focusBar?.position);
@@ -544,12 +549,16 @@ export const IndexChannelKlineChart: React.FC<{
           width={plotW}
           height={plotH + ribbonGap + ribbonH}
           fill="transparent"
-          style={{ cursor: 'crosshair' }}
+          style={{ cursor: lockedDate ? 'pointer' : 'crosshair' }}
           onMouseMove={(e) => {
+            if (lockedDate) return;
             const idx = idxFromClientX(e);
             if (bars[idx]) onHoverDate(bars[idx].date);
           }}
-          onMouseLeave={() => onHoverDate(null)}
+          onMouseLeave={() => {
+            if (lockedDate) return;
+            onHoverDate(null);
+          }}
           onClick={(e) => {
             const idx = idxFromClientX(e);
             if (bars[idx]) onLockDate(bars[idx].date);
@@ -696,7 +705,8 @@ export const IndexSubTrendChart: React.FC<{
 
   if (!bars.length) return null;
 
-  const activeIdx = bars.findIndex((b) => b.date === (hoveredDate || lockedDate));
+  const activeDate = lockedDate || hoveredDate;
+  const activeIdx = activeDate ? bars.findIndex((b) => b.date === activeDate) : -1;
   const lockedIdx = lockedDate ? bars.findIndex((b) => b.date === lockedDate) : -1;
   const maxBarW = Math.max(0.5, stepX * 0.9);
   const barW = Math.min(12, maxBarW, Math.max(Math.min(1.8, maxBarW), stepX * 0.68));
@@ -884,12 +894,16 @@ export const IndexSubTrendChart: React.FC<{
           width={plotW}
           height={plotH}
           fill="transparent"
-          style={{ cursor: 'crosshair' }}
+          style={{ cursor: lockedDate ? 'pointer' : 'crosshair' }}
           onMouseMove={(e) => {
+            if (lockedDate) return;
             const idx = idxFromClientX(e);
             if (bars[idx]) onHoverDate(bars[idx].date);
           }}
-          onMouseLeave={() => onHoverDate(null)}
+          onMouseLeave={() => {
+            if (lockedDate) return;
+            onHoverDate(null);
+          }}
           onClick={(e) => {
             const idx = idxFromClientX(e);
             if (bars[idx]) onLockDate(bars[idx].date);

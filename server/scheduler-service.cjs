@@ -18,7 +18,7 @@ const { PATHS, stateFile, getActiveProjectRootReadOnly } = require('./app-paths.
 const { atomicWriteFileSync } = require('./lru-cache.cjs');
 const { encryptSecret, decryptSecret } = require('./secret-vault.cjs');
 const { getVerifiedIngestDay } = require('./post-close-progress.cjs');
-const { evaluateMarketSession, getLocalClockParts } = require('./equity-session-calendar.cjs');
+const { evaluateMarketSession, getLocalClockParts, getPreviousTradingDay } = require('./equity-session-calendar.cjs');
 const CONFIG_PATH = stateFile('scheduler-config.local.json');
 const LOGS_PATH = stateFile('scheduler-logs.local.json');
 
@@ -29,6 +29,7 @@ const DEFAULT_CONFIG = {
   postMarketSnapshotEnabled: true,
   postMarketHour: 15,
   postMarketMinute: 12,
+  globalMarketSyncEnabled: true,
   delayedBackfillEnabled: true,
   eveningBackfillHour: 17,
   eveningBackfillMinute: 45,
@@ -47,6 +48,7 @@ const DEFAULT_CONFIG = {
   lastIntradayScanAt: null,
   lastPostMarketDate: null,
   postMarketByWorkspace: {},
+  globalMarketSyncByMarket: {},
   lastEveningBackfillDate: null,
   lastMorningBackfillDate: null,
   backfillByWorkspace: {},
@@ -217,6 +219,10 @@ function saveSchedulerConfig(patch, anchorScanUpdate = null, backfillUpdate = nu
     postMarketHour: Math.max(15, Math.min(23, Number(patch?.postMarketHour ?? cur.postMarketHour) || 15)),
     postMarketMinute: Math.max(0, Math.min(59, Number(patch?.postMarketMinute ?? cur.postMarketMinute) || 12)),
     anchorScanEnabled: patch?.anchorScanEnabled !== undefined ? Boolean(patch.anchorScanEnabled) : cur.anchorScanEnabled !== false,
+    globalMarketSyncEnabled: patch?.globalMarketSyncEnabled !== undefined ? Boolean(patch.globalMarketSyncEnabled) : cur.globalMarketSyncEnabled !== false,
+    globalMarketSyncByMarket: patch?.globalMarketSyncByMarket
+      ? { ...(cur.globalMarketSyncByMarket || {}), ...patch.globalMarketSyncByMarket }
+      : { ...(cur.globalMarketSyncByMarket || {}) },
     anchorScanMaxPerDay: Math.max(1, Math.min(10, Number(patch?.anchorScanMaxPerDay ?? cur.anchorScanMaxPerDay) || 5)),
     webhooks: {
       feishu: mergeHook('feishu'),
@@ -251,11 +257,13 @@ function getSanitizedSchedulerConfig(cfgInput = null, workspaceRoot = require('.
   const key = anchorScanWorkspaceKey(workspaceRoot);
   const scoped = cfg.backfillByWorkspace?.[key] || {};
   const migrated = Object.keys(cfg.backfillByWorkspace || {}).length > 0;
-  const { backfillByWorkspace, postMarketByWorkspace, ...publicConfig } = cfg;
+  const { backfillByWorkspace, postMarketByWorkspace, globalMarketSyncByMarket, ...publicConfig } = cfg;
   return { ...publicConfig, lastAnchorScanDate: ledger?.complete ? ledger.date : null, webhooks,
     lastPostMarketDate: Object.keys(postMarketByWorkspace || {}).length ? postMarketByWorkspace[key]?.lastSuccessDate || null : cfg.lastPostMarketDate,
     lastMorningBackfillDate: migrated ? scoped.next_morning?.lastSuccessDate || null : cfg.lastMorningBackfillDate,
     lastEveningBackfillDate: migrated ? scoped.evening?.lastSuccessDate || null : cfg.lastEveningBackfillDate,
+    lastHkSyncDate: globalMarketSyncByMarket?.HK?.lastSuccessDate || null,
+    lastUsSyncDate: globalMarketSyncByMarket?.US?.lastSuccessDate || null,
   };
 }
 
@@ -998,6 +1006,184 @@ async function dispatchIntelWebhookSummary(batch) {
 let schedulerTimer = null;
 let tickBusy = false;
 let lastSignalRealtimeScanAt = 0;
+let lastIntradayPreheatAt = 0;
+const globalMarketSyncRuns = new Map();
+
+const GLOBAL_MARKET_SYNC_POOLS = Object.freeze({
+  HK: Object.freeze(['hk_hsi', 'hk_hstech', 'hk_hscei']),
+  US: Object.freeze(['us_sp500', 'us_ndx100', 'us_dji', 'us_sox', 'us_iwm']),
+});
+
+function subtractCalendarDaysIso(isoDate, days) {
+  const ms = Date.parse(`${String(isoDate || '').slice(0, 10)}T00:00:00Z`);
+  if (!Number.isFinite(ms)) return isoDate;
+  return new Date(ms - Math.max(1, Number(days) || 14) * 86400_000).toISOString().slice(0, 10);
+}
+
+function resolveLatestCompletedTradingDay(market, now = new Date()) {
+  const mkt = String(market || '').trim().toUpperCase();
+  const targetMin = 16 * 60 + 25;
+  const session = evaluateMarketSession({
+    market: mkt,
+    now,
+    taskCategory: 'trading_day_post_close',
+    jobType: 'global_constituent_sync',
+    targetMinuteOfDay: targetMin,
+  });
+  if (session.status === 'unknown_calendar') {
+    return { allowed: false, targetDate: null, reason: 'unknown_calendar', session };
+  }
+  if (session.allowed && session.localDate) {
+    return { allowed: true, targetDate: session.localDate, reason: 'post_close_today', session };
+  }
+  const prev = getPreviousTradingDay({ market: mkt, date: session.localDate });
+  if (prev?.ok && prev.date) {
+    return { allowed: true, targetDate: prev.date, reason: 'previous_completed_session', session };
+  }
+  return { allowed: false, targetDate: null, reason: prev?.reason || session.reason || 'no_trading_day', session };
+}
+
+async function runGlobalMarketConstituentSync(market = 'ALL', triggerSource = 'scheduler', opts = {}) {
+  const rawMkt = String(market || 'ALL').trim().toUpperCase();
+  const targetMarkets = rawMkt === 'ALL' ? ['HK', 'US'] : ['HK', 'US'].includes(rawMkt) ? [rawMkt] : [];
+  if (!targetMarkets.length) {
+    return { ok: false, error: `不支持的海外同步市场: ${market}` };
+  }
+  const deps = opts.deps || {};
+  const nowDate = opts.now instanceof Date ? opts.now : new Date(Number(opts.now) || Date.now());
+  const nowMs = nowDate.getTime();
+  const lookbackDays = Math.max(5, Math.min(60, Math.trunc(Number(opts.lookbackDays) || 14)));
+  const results = [];
+
+  for (const mkt of targetMarkets) {
+    const runKey = `global_sync::${mkt}`;
+    if (globalMarketSyncRuns.has(runKey)) {
+      results.push({ market: mkt, skipped: 'in_flight' });
+      continue;
+    }
+
+    const readinessCheck = deps.readiness || (() => require('./intraday-temperature.cjs').inspectLocalMarketDbReadiness());
+    const notReady = readinessCheck();
+    if (notReady) {
+      results.push({ market: mkt, skipped: notReady.code, reason: notReady.reason });
+      continue;
+    }
+
+    const gate = deps.gate ? deps.gate(mkt, nowDate) : resolveLatestCompletedTradingDay(mkt, nowDate);
+    const targetDate = opts.targetDate || gate.targetDate;
+    if (!targetDate) {
+      results.push({ market: mkt, skipped: gate.reason || 'no_target_date' });
+      continue;
+    }
+
+    const cfg = loadSchedulerConfig();
+    const prev = cfg.globalMarketSyncByMarket?.[mkt] || {};
+    if (triggerSource === 'scheduler') {
+      if (prev.lastSuccessDate && prev.lastSuccessDate >= targetDate) {
+        results.push({ market: mkt, targetDate, skipped: 'already_synced' });
+        continue;
+      }
+      if (prev.date === targetDate && Number(prev.nextAttemptAt) > nowMs) {
+        results.push({ market: mkt, targetDate, skipped: 'backoff' });
+        continue;
+      }
+    }
+
+    const start = subtractCalendarDaysIso(targetDate, lookbackDays);
+    const pools = Array.isArray(opts.pools) && opts.pools.length ? opts.pools : GLOBAL_MARKET_SYNC_POOLS[mkt];
+    const attempts = prev.date === targetDate ? (Number(prev.attempts) || 0) + 1 : 1;
+    const retryDelayMs = Math.min(240, 20 * 2 ** Math.min(attempts - 1, 3)) * 60_000;
+    const entry = {
+      date: targetDate,
+      lastSuccessDate: prev.lastSuccessDate || null,
+      attempts,
+      nextAttemptAt: nowMs + retryDelayMs,
+      syncedPools: [],
+      failedPools: [],
+    };
+    await saveSchedulerConfigQueued({ globalMarketSyncByMarket: { [mkt]: entry } });
+
+    const jobPromise = (async () => {
+      const syncPool =
+        deps.syncPool ||
+        (async (universeId) => {
+          const { executeUniverseSync } = require('./quant-bridge.cjs');
+          const fakeCtx = {
+            jobId: `sched-${mkt.toLowerCase()}-${universeId}-${Date.now()}`,
+            isCancelled: () => false,
+            setProgress: () => {},
+            appendLog: () => {},
+          };
+          return await executeUniverseSync(
+            { universeId, start, end: targetDate, resume: true, batchSize: 50, dataDir: opts.dataDir },
+            fakeCtx
+          );
+        });
+
+      const syncedPools = [];
+      const failedPools = [];
+      for (const poolId of pools) {
+        try {
+          const res = await syncPool(poolId, { start, end: targetDate, market: mkt });
+          const st = res?.summary?.status || res?.status;
+          if (res?.ok !== false && st !== 'failed') {
+            syncedPools.push(poolId);
+          } else {
+            failedPools.push({ poolId, error: res?.error || res?.summary?.benchmarkError || 'sync_partial_or_failed' });
+          }
+        } catch (err) {
+          failedPools.push({ poolId, error: String(err?.message || err).slice(0, 200) });
+        }
+      }
+
+      if (syncedPools.length > 0) {
+        try {
+          const { invalidateBreadthCaches } = require('./market-temperature-engine.cjs');
+          if (typeof invalidateBreadthCaches === 'function') invalidateBreadthCaches();
+        } catch {
+          // non-fatal
+        }
+      }
+
+      const allOk = syncedPools.length === pools.length && failedPools.length === 0;
+      entry.syncedPools = syncedPools;
+      entry.failedPools = failedPools;
+      if (allOk) {
+        entry.lastSuccessDate = targetDate;
+        entry.nextAttemptAt = null;
+      }
+      await saveSchedulerConfigQueued({ globalMarketSyncByMarket: { [mkt]: entry } });
+
+      appendSchedulerLog({
+        type: 'global_market_sync',
+        source: triggerSource,
+        status: allOk ? 'ok' : syncedPools.length > 0 ? 'partial' : 'failed',
+        summary: `${mkt} 成分股增量同步 (${start}~${targetDate})：成功 ${syncedPools.length}/${pools.length} 池${
+          failedPools.length ? `（待补：${failedPools.map((x) => x.poolId).join('、')}）` : ''
+        }`,
+      });
+
+      return {
+        ok: allOk,
+        market: mkt,
+        start,
+        targetDate,
+        syncedPools,
+        failedPools,
+      };
+    })().finally(() => {
+      globalMarketSyncRuns.delete(runKey);
+    });
+
+    globalMarketSyncRuns.set(runKey, jobPromise);
+    results.push(await jobPromise);
+  }
+
+  return {
+    ok: results.every((r) => r.ok !== false),
+    results,
+  };
+}
 
 async function runDueBackfillStage(stage, today, workspaceRoot, { now = Date.now, run = runDelayedBackfill } = {}) {
   const cfg = loadSchedulerConfig();
@@ -1047,13 +1233,34 @@ async function schedulerTick() {
   if (tickBusy) return;
   const cfg = loadSchedulerConfig();
   const intelCfg = loadIntelConfig();
-  if (!cfg.enabled && !cfg.postMarketSnapshotEnabled && !intelCfg.schedule?.enabled && cfg.delayedBackfillEnabled === false) return;
+  if (
+    !cfg.enabled &&
+    !cfg.postMarketSnapshotEnabled &&
+    !intelCfg.schedule?.enabled &&
+    cfg.delayedBackfillEnabled === false &&
+    cfg.globalMarketSyncEnabled === false
+  ) {
+    return;
+  }
   tickBusy = true;
   try {
     const now = new Date();
     const gates = evaluateSchedulerGates(cfg, now);
     const today = gates.today;
     const hm = gates.hm;
+
+    // 0) A 股开盘前/盘中自动预热实时三因子基线（非阻塞、每 5 分钟节流，消除首访「正在准备当日数据」）
+    if (process.env.SRW_DISABLE_INTRADAY_PREHEAT !== '1' && Date.now() - lastIntradayPreheatAt >= 5 * 60_000) {
+      lastIntradayPreheatAt = Date.now();
+      try {
+        const { preheatIntradayTemperature } = require('./intraday-temperature.cjs');
+        if (typeof preheatIntradayTemperature === 'function') {
+          preheatIntradayTemperature();
+        }
+      } catch {
+        // non-fatal
+      }
+    }
 
     // 1) 盘中交易时段巡检（CN trading_session，法定休市及 unknown_calendar 自动阻断）
     if (cfg.enabled && cfg.intradayScanEnabled && gates.intraday.allowed) {
@@ -1097,6 +1304,13 @@ async function schedulerTick() {
       const workspaceRoot = path.resolve(getActiveProjectRootReadOnly() || PATHS.projectRoot);
       if (gates.morningBackfill.allowed) await runDueBackfillStage('next_morning', today, workspaceRoot);
       if (gates.eveningBackfill.allowed) await runDueBackfillStage('evening', today, workspaceRoot);
+    }
+
+    // 2c) 港美股收盘后自动增量补数（仅补近 14 日缺口并同步更新 trade_calendar，维持 HK/US B/F 三因子）
+    if (cfg.globalMarketSyncEnabled !== false && process.env.SRW_DISABLE_GLOBAL_MARKET_SYNC !== '1') {
+      void runGlobalMarketConstituentSync('ALL', 'scheduler', { now }).catch((err) => {
+        appendSchedulerLog({ type: 'global_market_sync', source: 'scheduler', status: 'failed', summary: err.message });
+      });
     }
 
     // 2b) 盘后观察锚到期巡检与 AI 提案生成（仅生成 pending 提案，绝不自动写入三库/KB！）
@@ -1221,6 +1435,9 @@ module.exports = {
   runDelayedBackfill,
   runDueBackfillStage,
   runPostMarketAnchorScan,
+  runGlobalMarketConstituentSync,
+  resolveLatestCompletedTradingDay,
+  GLOBAL_MARKET_SYNC_POOLS,
   startBackgroundScheduler,
   runBackgroundSchedulerTick,
   runDueSessionAlertCloses,

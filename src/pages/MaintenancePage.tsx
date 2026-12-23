@@ -469,6 +469,23 @@ export const MaintenancePage: React.FC<MaintenancePageProps> = ({
     }
   };
 
+  const handleRunGlobalSyncNow = async () => {
+    setRunningSchedTask('global_sync');
+    try {
+      const res = await api.runGlobalMarketSyncNow('ALL', 14);
+      onToast?.(
+        res.ok
+          ? `已启动港美股成分增量同步后台任务（近 ${res.lookbackDays} 日），完成后港美三因子 B/F 自动生效`
+          : '港美股增量同步启动失败'
+      );
+      await loadScheduler();
+    } catch (err: any) {
+      onToast?.(`港美股增量同步启动失败：${sanitizeDisplayText(err.message)}`);
+    } finally {
+      setRunningSchedTask(null);
+    }
+  };
+
   const handleEnableBrowserNotif = async () => {
     if (typeof Notification === 'undefined') {
       onToast?.('当前浏览器不支持桌面系统通知');
@@ -1369,6 +1386,9 @@ export const MaintenancePage: React.FC<MaintenancePageProps> = ({
                   <button type="button" className="cockpit-seg-btn" disabled={runningSchedTask === 'post'} onClick={handleRunPostMarketNow}>
                     <Clock size={12} /> {runningSchedTask === 'post' ? '抓数中...' : '立即跑盘后快照落盘'}
                   </button>
+                  <button type="button" className="cockpit-seg-btn" disabled={runningSchedTask === 'global_sync'} onClick={handleRunGlobalSyncNow}>
+                    <RefreshCw size={12} className={runningSchedTask === 'global_sync' ? 'spin' : ''} /> {runningSchedTask === 'global_sync' ? '启动中...' : '立即增量补港美成分'}
+                  </button>
                 </div>
                 <button type="button" className="btn btn-primary btn-sm" disabled={savingSched} onClick={handleSaveScheduler}>
                   {savingSched ? '保存中...' : '保存调度与推送配置'}
@@ -1411,6 +1431,18 @@ export const MaintenancePage: React.FC<MaintenancePageProps> = ({
                     onChange={(e) => setSchedCfg({ ...schedCfg, postMarketSnapshotEnabled: e.target.checked })}
                   />
                   盘后自动落盘情绪链+1m实盘包（含休眠补跑，15:12）
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={schedCfg.globalMarketSyncEnabled !== false}
+                    onChange={(e) => setSchedCfg({ ...schedCfg, globalMarketSyncEnabled: e.target.checked })}
+                  />
+                  港美股收盘后自动增量补成分（维持 HK/US B/F 三因子
+                  {schedCfg.lastHkSyncDate || schedCfg.lastUsSyncDate
+                    ? ` · HK ${schedCfg.lastHkSyncDate || '—'} / US ${schedCfg.lastUsSyncDate || '—'}`
+                    : ''}
+                  ）
                 </label>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                   <input

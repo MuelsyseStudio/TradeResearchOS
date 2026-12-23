@@ -1378,6 +1378,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({}),
     }),
+  runGlobalMarketSyncNow: (market: 'HK' | 'US' | 'ALL' = 'ALL', lookbackDays = 14) =>
+    requestJson<{ ok: boolean; job?: BackgroundJobSummary; market: string; lookbackDays: number }>('/api/scheduler/run-global-sync', {
+      method: 'POST',
+      body: JSON.stringify({ market, lookbackDays }),
+    }),
   // P2-2：周报/月报聚合复盘与 HTML 导出
   getPeriodicSummary: (payload: { periodType: 'week' | 'month'; startDate?: string; endDate?: string }) =>
     requestJson<PeriodicSummary>('/api/periodic-review/summary', {

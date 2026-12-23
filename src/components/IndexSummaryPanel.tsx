@@ -709,24 +709,39 @@ export const IndexSummaryPanel: React.FC<IndexSummaryPanelProps> = ({
                                 {formatPct(item.pct)}
                               </td>
                               <td style={{ textAlign: 'right' }}>
-                                <span
-                                  className="mono"
-                                  style={{ fontWeight: 800, fontSize: 13, color: getTempColor(item.temperature) }}
-                                >
-                                  {fmtNum(item.temperature, 1)}
-                                </span>
-                                {item.tempDelta != null && (
-                                  <span
-                                    className="mono"
-                                    style={{
-                                      marginLeft: 4,
-                                      fontSize: 10.5,
-                                      color: item.tempDelta >= 0 ? 'var(--crimson)' : 'var(--teal)',
-                                    }}
-                                  >
-                                    {fmtSigned(item.tempDelta, 1)}
-                                  </span>
-                                )}
+                                {(() => {
+                                  const dr = item.displayReading;
+                                  const useDr = Boolean(dr && (dr.mode === 'intraday_live' || dr.mode === 'last_confirmed_close') && dr.temperature != null);
+                                  const shownT = useDr ? (dr!.temperature as number) : item.temperature;
+                                  return (
+                                    <>
+                                      <span
+                                        className="mono"
+                                        style={{ fontWeight: 800, fontSize: 13, color: getTempColor(shownT) }}
+                                        title={useDr ? dr!.basisLabel : item.basisLabel}
+                                      >
+                                        {fmtNum(shownT, 1)}
+                                      </span>
+                                      {!useDr && item.tempDelta != null && (
+                                        <span
+                                          className="mono"
+                                          style={{
+                                            marginLeft: 4,
+                                            fontSize: 10.5,
+                                            color: item.tempDelta >= 0 ? 'var(--crimson)' : 'var(--teal)',
+                                          }}
+                                        >
+                                          {fmtSigned(item.tempDelta, 1)}
+                                        </span>
+                                      )}
+                                      {useDr && (
+                                        <small style={{ display: 'block', fontSize: 10, color: 'var(--text-muted)' }}>
+                                          {dr!.mode === 'intraday_live' ? '盘中三因子' : `收盘 ${dr!.date}`}
+                                        </small>
+                                      )}
+                                    </>
+                                  );
+                                })()}
                               </td>
                               <td>
                                 <span
@@ -745,12 +760,33 @@ export const IndexSummaryPanel: React.FC<IndexSummaryPanelProps> = ({
                                 </div>
                               </td>
                               <td className="mono" style={{ fontSize: 11 }}>
-                                <span>P {fmtNum(item.pScore, 0)}</span>
-                                <span style={{ margin: '0 4px', color: 'var(--text-muted)' }}>/</span>
-                                <span>B {item.bScore != null ? fmtNum(item.bScore, 0) : '—'}</span>
-                                <span style={{ margin: '0 4px', color: 'var(--text-muted)' }}>/</span>
-                                <span>F {item.fScore != null ? fmtNum(item.fScore, 0) : '—'}</span>
-                                {item.bScore == null && item.factorAsOfDate && <small style={{ display: 'block' }}>最近 B/F {item.factorAsOfDate}</small>}
+                                {(() => {
+                                  const dr = item.displayReading;
+                                  const useDr = Boolean(dr && (dr.mode === 'intraday_live' || dr.mode === 'last_confirmed_close') && dr.bScore != null && dr.fScore != null);
+                                  const pVal = useDr ? dr!.pScore : item.pScore;
+                                  const bVal = useDr ? dr!.bScore : item.bScore;
+                                  const fVal = useDr ? dr!.fScore : item.fScore;
+                                  return (
+                                    <>
+                                      <span>P {fmtNum(pVal, 0)}</span>
+                                      <span style={{ margin: '0 4px', color: 'var(--text-muted)' }}>/</span>
+                                      <span>B {bVal != null ? fmtNum(bVal, 0) : '—'}</span>
+                                      <span style={{ margin: '0 4px', color: 'var(--text-muted)' }}>/</span>
+                                      <span>F {fVal != null ? fmtNum(fVal, 0) : '—'}</span>
+                                      {useDr && dr!.mode === 'last_confirmed_close' && dr!.livePriceP != null && (
+                                        <small style={{ display: 'block', color: 'var(--text-muted)' }}>
+                                          实时 P {fmtNum(dr!.livePriceP, 0)} ({dr!.liveDate || item.date})
+                                        </small>
+                                      )}
+                                      {!useDr && item.breadthStatus === 'timeout' && (
+                                        <small style={{ display: 'block', color: 'var(--amber)' }}>广度超时，请刷新</small>
+                                      )}
+                                      {!useDr && item.breadthStatus !== 'timeout' && item.bScore == null && item.factorAsOfDate && (
+                                        <small style={{ display: 'block' }}>最近 B/F {item.factorAsOfDate}</small>
+                                      )}
+                                    </>
+                                  );
+                                })()}
                               </td>
                               <td>
                                 {item.position && tier ? <span

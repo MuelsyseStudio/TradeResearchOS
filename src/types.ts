@@ -2112,6 +2112,9 @@ export interface SchedulerConfig {
   postMarketSnapshotEnabled: boolean;
   postMarketHour: number;
   postMarketMinute: number;
+  globalMarketSyncEnabled?: boolean;
+  lastHkSyncDate?: string | null;
+  lastUsSyncDate?: string | null;
   onlyHighSeverityPush: boolean;
   webhooks: {
     feishu: { enabled: boolean; url: string };
@@ -4501,6 +4504,9 @@ export type MarketTempSubView = 'temperature' | 'index_position' | 'index_summar
 export type MarketTempBasis =
   | 'historical_constituents'
   | 'current_roster_breadth'
+  | 'partial_breadth'
+  | 'partial_flow'
+  | 'intraday_live'
   | 'price_proxy'
   | 'constituent_breadth'
   | 'index_structure';
@@ -4560,10 +4566,65 @@ export interface MarketTempCoverage {
   ratio: number;
 }
 
+export interface MarketTempLastFullFactor {
+  date: string;
+  temperature: number;
+  pScore: number;
+  bScore: number;
+  fScore: number;
+  contribP: number;
+  contribB: number;
+  contribF: number;
+  basis: MarketTempBasis;
+  basisLabel: string;
+  tempZone?: 'hot' | 'cold' | 'neutral';
+  tempZoneLabel?: string;
+  state?: string;
+  coverage?: MarketTempCoverage | null;
+}
+
+export interface MarketTempIntradayFactor {
+  day: string;
+  asOf?: string | null;
+  status: string;
+  phase?: string | null;
+  temperature: number;
+  pScore: number;
+  bScore: number;
+  fScore: number;
+  nBreadth?: number | null;
+  members?: number | null;
+  amountCoverage?: number | null;
+  reason?: string;
+  stale?: boolean;
+}
+
+export interface MarketTempDisplayReading {
+  mode: 'daily_full' | 'intraday_live' | 'last_confirmed_close' | 'partial_factor' | 'price_proxy';
+  date: string | null;
+  asOf?: string | null;
+  temperature: number | null;
+  pScore: number | null;
+  bScore: number | null;
+  fScore: number | null;
+  basis: MarketTempBasis;
+  basisLabel: string;
+  livePriceP: number | null;
+  liveDate: string | null;
+  stale?: boolean;
+  breadthStatus?: 'ok' | 'partial' | 'timeout' | 'insufficient' | 'unavailable';
+  breadthError?: string | null;
+}
+
 export interface MarketTempFactorMeta {
   factorAsOfDate?: string | null;
   factorCoverage?: MarketTempCoverage | null;
   rosterCoverage?: MarketTempCoverage | null;
+  lastFullFactor?: MarketTempLastFullFactor | null;
+  intradayFactor?: MarketTempIntradayFactor | null;
+  displayReading?: MarketTempDisplayReading | null;
+  breadthStatus?: 'ok' | 'partial' | 'timeout' | 'insufficient' | 'unavailable';
+  breadthError?: string | null;
 }
 
 export interface MarketTempCloseValues {

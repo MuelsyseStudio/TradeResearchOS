@@ -984,14 +984,35 @@ async function runCli(argv = process.argv.slice(2)) {
         for (const row of flatIndices) {
           const code = row.code || row.indexCode || row.symbol || '-';
           const name = row.name || '';
-          const temp = row.temperature ?? row.temp ?? row.score ?? '-';
+          const dr = row.displayReading && typeof row.displayReading === 'object' ? row.displayReading : null;
+          const useDr = Boolean(dr && (dr.mode === 'intraday_live' || dr.mode === 'last_confirmed_close') && dr.temperature != null);
+          const temp = useDr ? dr.temperature : (row.temperature ?? row.temp ?? row.score ?? '-');
+          const pVal = useDr ? dr.pScore : row.pScore;
+          const bVal = useDr ? dr.bScore : row.bScore;
+          const fVal = useDr ? dr.fScore : row.fScore;
+          const bfStr =
+            bVal != null && fVal != null
+              ? ` [P=${pVal}/B=${bVal}/F=${fVal}]`
+              : bVal != null
+              ? ` [P=${pVal}/B=${bVal}/F=待补]`
+              : pVal != null
+              ? ` [P=${pVal}]`
+              : '';
+          const modeNote =
+            useDr && dr.mode === 'intraday_live'
+              ? ' · 盘中实时三因子'
+              : useDr && dr.mode === 'last_confirmed_close'
+              ? ` · 收盘${dr.date}${dr.livePriceP != null ? `/实时P=${dr.livePriceP}` : ''}`
+              : row.breadthStatus === 'timeout'
+              ? ' · 广度超时'
+              : '';
           const zone = row.tempZoneLabel || row.zone || row.regime || row.band || '';
           const state = row.state ? ` · ${row.state}` : '';
           const pos =
             row.position && Number.isFinite(Number(row.position.executedPosPct))
               ? ` | 参考仓位 ${row.position.executedPosPct}%`
               : '';
-          lines.push(`- ${code} ${name}: T=${temp}${zone ? ` (${zone}${state})` : ''}${pos}`);
+          lines.push(`- ${code} ${name}: T=${temp}${bfStr}${zone ? ` (${zone}${state}${modeNote})` : modeNote}${pos}`);
         }
       }
       return lines.join('\n');

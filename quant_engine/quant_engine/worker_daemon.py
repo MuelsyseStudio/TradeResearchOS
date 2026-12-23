@@ -1221,6 +1221,26 @@ class QuantDaemonEngine:
             )
             return {"reqId": req_id, "type": "done", "ok": True, "data": out}
 
+        if op == "breadth-temperature-batch":
+            from .core.breadth_temperature import compute_market_breadth_batch
+
+            db_path = _resolve_breadth_db_path(req.get("dataDir"))
+            raw_pools = req.get("pools")
+            if isinstance(raw_pools, str):
+                pools_list = [p.strip() for p in raw_pools.split(",") if p.strip()]
+            elif isinstance(raw_pools, list):
+                pools_list = [str(p).strip() for p in raw_pools if str(p).strip()]
+            else:
+                pools_list = None
+            out = compute_market_breadth_batch(
+                db_path,
+                pools=pools_list,
+                market=req.get("market"),
+                days=int(req.get("days") or 250),
+                as_of_date=req.get("asOfDate") or req.get("asOf"),
+            )
+            return {"reqId": req_id, "type": "done", "ok": True, "data": out}
+
         if op == "market-stress":
             from .core.market_stress import compute_market_stress_series
 

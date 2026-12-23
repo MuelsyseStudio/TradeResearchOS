@@ -107,9 +107,27 @@ export const MarketTemperaturePage: React.FC<MarketTemperaturePageProps> = ({
   if (!hoverBusRef.current) hoverBusRef.current = createHoverDateBus();
   const hoverBus = hoverBusRef.current;
   const clearHoveredDate = useCallback(() => hoverBus.set(null), [hoverBus]);
-  const handleToggleLockDate = useCallback((d: string) => {
-    setLockedDate((prev) => (prev === d ? null : d));
-  }, []);
+  const handleSetLockedDate = useCallback(
+    (next: string | null) => {
+      setLockedDate(next);
+      hoverBus.set(next);
+    },
+    [hoverBus]
+  );
+  const handleToggleLockDate = useCallback(
+    (d: string) => {
+      if (lockedDate) {
+        // 已固定状态下再次点击图表任意位置 → 解锁，并立即跟随当前光标日期
+        setLockedDate(null);
+        hoverBus.set(d);
+      } else {
+        // 未固定状态下点击 → 固定在当前光标日期
+        setLockedDate(d);
+        hoverBus.set(d);
+      }
+    },
+    [lockedDate, hoverBus]
+  );
 
   const [analysisRequest, setAnalysisRequest] = useState<MarketQuery<MarketTempIndexAnalysisResponse> | null>(null);
   const [refreshing, setRefreshing] = useState<boolean>(false);
@@ -368,7 +386,7 @@ export const MarketTemperaturePage: React.FC<MarketTemperaturePageProps> = ({
     if (curIdx < 0) return;
     const nextIdx = Math.max(0, Math.min(allAnalysisBars.length - 1, curIdx + delta));
     const nextDate = allAnalysisBars[nextIdx].date;
-    setLockedDate(nextDate === latestPoint?.date ? null : nextDate);
+    handleSetLockedDate(nextDate === latestPoint?.date ? null : nextDate);
   };
 
   const chartTriggerKey = `${isActive}-${subView}-${market}-${days}-${analysisMarket}-${analysisIndexId}-${tf}-${targetVolPct}-${regimeOverride}`;
@@ -664,7 +682,7 @@ export const MarketTemperaturePage: React.FC<MarketTemperaturePageProps> = ({
               onSetRegimeOverride={setRegimeOverride}
               onSetDrawdownGuardOn={setDrawdownGuardOn}
               onSetDrawdownTierId={setDrawdownTierId}
-              onSetLockedDate={setLockedDate}
+              onSetLockedDate={handleSetLockedDate}
               onToggleLockDate={handleToggleLockDate}
               onStepLockedDate={stepLockedDate}
               onClearHoveredDate={clearHoveredDate}

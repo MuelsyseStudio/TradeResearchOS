@@ -449,6 +449,7 @@ export function getBasisBadgeMeta(
   bg: string;
   isFullBreadth: boolean;
   isProxy: boolean;
+  isPartial?: boolean;
 } {
   if (basis === 'historical_constituents') {
     const label = lang === 'en' ? 'Historical Constituents' : basisLabel || t('历史成分广度', 'Historical Constituents');
@@ -470,6 +471,41 @@ export function getBasisBadgeMeta(
       bg: 'color-mix(in srgb, var(--navy) 12%, transparent)',
       isFullBreadth: true,
       isProxy: false,
+    };
+  }
+  if (basis === 'intraday_live') {
+    const label = lang === 'en' ? 'Intraday 3-Factor' : basisLabel || t('盘中实时三因子', 'Intraday 3-Factor');
+    return {
+      label,
+      shortLabel: t('盘中三因子', 'Intraday 3F'),
+      color: 'var(--teal)',
+      bg: 'color-mix(in srgb, var(--teal) 13%, transparent)',
+      isFullBreadth: true,
+      isProxy: false,
+    };
+  }
+  if (basis === 'partial_breadth') {
+    const label = lang === 'en' ? 'Partial Factors (P+B, F Pending)' : basisLabel || t('部分因子（P+B，F 待补）', 'Partial (P+B)');
+    return {
+      label,
+      shortLabel: t('部分因子 P+B', 'Partial P+B'),
+      color: 'var(--teal)',
+      bg: 'color-mix(in srgb, var(--teal) 10%, var(--bg-soft))',
+      isFullBreadth: false,
+      isProxy: false,
+      isPartial: true,
+    };
+  }
+  if (basis === 'partial_flow') {
+    const label = lang === 'en' ? 'Partial Factors (P+F, B Pending)' : basisLabel || t('部分因子（P+F，B 待补）', 'Partial (P+F)');
+    return {
+      label,
+      shortLabel: t('部分因子 P+F', 'Partial P+F'),
+      color: 'var(--amber)',
+      bg: 'color-mix(in srgb, var(--amber) 11%, var(--bg-soft))',
+      isFullBreadth: false,
+      isProxy: false,
+      isPartial: true,
     };
   }
   const label = lang === 'en' ? 'Price Proxy · B/F Pending' : basisLabel || t('价格代理 · B/F 待补', 'Price Proxy · B/F Pending');

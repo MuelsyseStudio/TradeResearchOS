@@ -538,9 +538,21 @@ def _resolve_default_breadth_db_path(data_dir: str | None) -> Path:
 
 
 def cmd_breadth_temperature(args: argparse.Namespace) -> int:
-    from .core.breadth_temperature import compute_pool_breadth_temperature
+    from .core.breadth_temperature import compute_market_breadth_batch, compute_pool_breadth_temperature
 
     db_path = _resolve_default_breadth_db_path(args.data_dir)
+    if getattr(args, "pools", None) or getattr(args, "market", None):
+        pools = [p.strip() for p in str(args.pools or "").split(",") if p.strip()] or None
+        result = compute_market_breadth_batch(
+            db_path,
+            pools=pools,
+            market=getattr(args, "market", None),
+            days=args.days,
+            as_of_date=args.as_of,
+        )
+        return _print_json(result)
+    if not getattr(args, "pool", None):
+        raise SystemExit("breadth-temperature requires --pool, --pools, or --market")
     result = compute_pool_breadth_temperature(db_path, args.pool, days=args.days, as_of_date=args.as_of)
     return _print_json(result)
 
@@ -1032,7 +1044,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("templates").set_defaults(func=cmd_templates)
 
     p_bt_temp = sub.add_parser("breadth-temperature")
-    p_bt_temp.add_argument("--pool", required=True)
+    p_bt_temp.add_argument("--pool", default=None)
+    p_bt_temp.add_argument("--pools", default=None, help="Comma-separated pool IDs for single-pass batch mode")
+    p_bt_temp.add_argument("--market", default=None, help="Market code (CN/HK/US) for single-pass batch mode")
     p_bt_temp.add_argument("--days", type=int, default=250)
     p_bt_temp.add_argument("--data-dir", default=None)
     p_bt_temp.add_argument("--as-of", dest="as_of", default=None)

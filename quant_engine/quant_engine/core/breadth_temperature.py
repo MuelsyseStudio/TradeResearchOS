@@ -203,9 +203,10 @@ def _insufficient(
     expected_count: int,
     *,
     roster_traceable: bool = False,
+    partial_series: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     ratio = _round_clean(covered_count / expected_count, 4) if expected_count > 0 else 0.0
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "poolId": pool_id,
         "basis": "insufficient",
@@ -216,6 +217,9 @@ def _insufficient(
         "rosterTraceable": bool(roster_traceable),
         "series": [],
     }
+    if partial_series:
+        out["partialSeries"] = partial_series
+    return out
 
 
 def _resolve_existing_db_file(db_path: str | Path) -> Path | None:
@@ -801,38 +805,85 @@ def _try_fused_fabric_breadth(
     f_score = _rolling_mean_1d(f_raw, FLOW_SMOOTH_WINDOW)
 
     series: list[dict[str, Any]] = []
+    partial_series: list[dict[str, Any]] = []
     last_valid_idx = -1
     for i in range(MA_LONG_WINDOW - 1, n_dates):
-        if daily_coverage_b[i] < MIN_COVERAGE_RATIO or flow_coverage[i] < MIN_COVERAGE_RATIO:
-            continue
         bs = b_score[i]
         fs = f_score[i]
         fr = f_raw[i]
         b50 = b50_pct[i]
         b200 = b200_pct[i]
         mdr = median_daily_ret[i]
-        if not (np.isfinite(bs) and np.isfinite(fs) and np.isfinite(fr) and np.isfinite(b50) and np.isfinite(b200) and np.isfinite(mdr)):
-            continue
-        last_valid_idx = i
-        item: dict[str, Any] = {
-            "date": dates[i],
-            "b": _round_clean(bs, 2),
-            "f": _round_clean(fs, 2),
-            "fRaw": _round_clean(fr, 2),
-            "b50Pct": _round_clean(b50, 2),
-            "b200Pct": _round_clean(b200, 2),
-            "medianDailyRetPct": _round_clean(mdr, 2),
-            "nBreadth": int(n_breadth[i]),
-            "nFlow": int(n_flow[i]),
-            "coverageRatio": _round_clean(daily_coverage_b[i], 4),
-            "flowCoverageRatio": _round_clean(flow_coverage[i], 4),
-        }
-        if is_pit:
-            item["nMembers"] = int(expected_on_day[i])
-        series.append(item)
+        b_ok = (
+            daily_coverage_b[i] >= MIN_COVERAGE_RATIO
+            and np.isfinite(bs)
+            and np.isfinite(b50)
+            and np.isfinite(b200)
+        )
+        f_ok = flow_coverage[i] >= MIN_COVERAGE_RATIO and np.isfinite(fs) and np.isfinite(fr)
+        if b_ok and f_ok and np.isfinite(mdr):
+            last_valid_idx = i
+            item: dict[str, Any] = {
+                "date": dates[i],
+                "b": _round_clean(bs, 2),
+                "f": _round_clean(fs, 2),
+                "fRaw": _round_clean(fr, 2),
+                "b50Pct": _round_clean(b50, 2),
+                "b200Pct": _round_clean(b200, 2),
+                "medianDailyRetPct": _round_clean(mdr, 2),
+                "nBreadth": int(n_breadth[i]),
+                "nFlow": int(n_flow[i]),
+                "coverageRatio": _round_clean(daily_coverage_b[i], 4),
+                "flowCoverageRatio": _round_clean(flow_coverage[i], 4),
+            }
+            if is_pit:
+                item["nMembers"] = int(expected_on_day[i])
+            series.append(item)
+        elif b_ok:
+            p_item: dict[str, Any] = {
+                "date": dates[i],
+                "b": _round_clean(bs, 2),
+                "f": None,
+                "fRaw": None,
+                "b50Pct": _round_clean(b50, 2),
+                "b200Pct": _round_clean(b200, 2),
+                "medianDailyRetPct": _round_clean(mdr, 2) if np.isfinite(mdr) else None,
+                "nBreadth": int(n_breadth[i]),
+                "nFlow": int(n_flow[i]),
+                "coverageRatio": _round_clean(daily_coverage_b[i], 4),
+                "flowCoverageRatio": _round_clean(flow_coverage[i], 4),
+                "partialFactor": "breadth_only",
+            }
+            if is_pit:
+                p_item["nMembers"] = int(expected_on_day[i])
+            partial_series.append(p_item)
+        elif f_ok:
+            p_item = {
+                "date": dates[i],
+                "b": None,
+                "f": _round_clean(fs, 2),
+                "fRaw": _round_clean(fr, 2),
+                "b50Pct": None,
+                "b200Pct": None,
+                "medianDailyRetPct": _round_clean(mdr, 2) if np.isfinite(mdr) else None,
+                "nBreadth": int(n_breadth[i]),
+                "nFlow": int(n_flow[i]),
+                "coverageRatio": _round_clean(daily_coverage_b[i], 4),
+                "flowCoverageRatio": _round_clean(flow_coverage[i], 4),
+                "partialFactor": "flow_only",
+            }
+            if is_pit:
+                p_item["nMembers"] = int(expected_on_day[i])
+            partial_series.append(p_item)
 
     if not series:
-        return _insufficient(canonical, covered_count, expected_count, roster_traceable=roster_traceable)
+        return _insufficient(
+            canonical,
+            covered_count,
+            expected_count,
+            roster_traceable=roster_traceable,
+            partial_series=partial_series[-target_days:] if partial_series else None,
+        )
 
     if is_pit and last_valid_idx >= 0:
         out_expected = int(expected_on_day[last_valid_idx])
@@ -855,6 +906,7 @@ def _try_fused_fabric_breadth(
         "coverageRatio": float(out_ratio),
         "rosterTraceable": roster_traceable,
         "series": series[-target_days:],
+        "partialSeries": partial_series[-target_days:],
     }
 
 
@@ -1421,42 +1473,85 @@ def compute_pool_breadth_temperature(
     median_daily_ret = _nanmedian_axis1(daily_ret_pct)
 
     series: list[dict[str, Any]] = []
+    partial_series: list[dict[str, Any]] = []
     last_valid_idx = -1
     for i in range(n_dates):
         if has_snapshot_mask is not None and not has_snapshot_mask[i]:
             continue
-        if daily_coverage_b[i] < MIN_COVERAGE_RATIO or flow_coverage[i] < MIN_COVERAGE_RATIO:
-            continue
-        vals = (
-            b_score[i],
-            f_score[i],
-            f_raw[i],
-            b50_pct[i],
-            b200_pct[i],
-            median_daily_ret[i],
+        b_ok = (
+            daily_coverage_b[i] >= MIN_COVERAGE_RATIO
+            and np.isfinite(b_score[i])
+            and np.isfinite(b50_pct[i])
+            and np.isfinite(b200_pct[i])
         )
-        if not all(np.isfinite(v) for v in vals):
-            continue
-        last_valid_idx = i
-        item: dict[str, Any] = {
-            "date": dates[i],
-            "b": _round_clean(b_score[i], 2),
-            "f": _round_clean(f_score[i], 2),
-            "fRaw": _round_clean(f_raw[i], 2),
-            "b50Pct": _round_clean(b50_pct[i], 2),
-            "b200Pct": _round_clean(b200_pct[i], 2),
-            "medianDailyRetPct": _round_clean(median_daily_ret[i], 2),
-            "nBreadth": int(n_breadth[i]),
-            "nFlow": int(n_flow[i]),
-            "coverageRatio": _round_clean(daily_coverage_b[i], 4),
-            "flowCoverageRatio": _round_clean(flow_coverage[i], 4),
-        }
-        if is_pit:
-            item["nMembers"] = int(expected_on_day[i])
-        series.append(item)
+        f_ok = (
+            flow_coverage[i] >= MIN_COVERAGE_RATIO
+            and np.isfinite(f_score[i])
+            and np.isfinite(f_raw[i])
+        )
+        if b_ok and f_ok and np.isfinite(median_daily_ret[i]):
+            last_valid_idx = i
+            item: dict[str, Any] = {
+                "date": dates[i],
+                "b": _round_clean(b_score[i], 2),
+                "f": _round_clean(f_score[i], 2),
+                "fRaw": _round_clean(f_raw[i], 2),
+                "b50Pct": _round_clean(b50_pct[i], 2),
+                "b200Pct": _round_clean(b200_pct[i], 2),
+                "medianDailyRetPct": _round_clean(median_daily_ret[i], 2),
+                "nBreadth": int(n_breadth[i]),
+                "nFlow": int(n_flow[i]),
+                "coverageRatio": _round_clean(daily_coverage_b[i], 4),
+                "flowCoverageRatio": _round_clean(flow_coverage[i], 4),
+            }
+            if is_pit:
+                item["nMembers"] = int(expected_on_day[i])
+            series.append(item)
+        elif b_ok:
+            p_item: dict[str, Any] = {
+                "date": dates[i],
+                "b": _round_clean(b_score[i], 2),
+                "f": None,
+                "fRaw": None,
+                "b50Pct": _round_clean(b50_pct[i], 2),
+                "b200Pct": _round_clean(b200_pct[i], 2),
+                "medianDailyRetPct": _round_clean(median_daily_ret[i], 2) if np.isfinite(median_daily_ret[i]) else None,
+                "nBreadth": int(n_breadth[i]),
+                "nFlow": int(n_flow[i]),
+                "coverageRatio": _round_clean(daily_coverage_b[i], 4),
+                "flowCoverageRatio": _round_clean(flow_coverage[i], 4),
+                "partialFactor": "breadth_only",
+            }
+            if is_pit:
+                p_item["nMembers"] = int(expected_on_day[i])
+            partial_series.append(p_item)
+        elif f_ok:
+            p_item = {
+                "date": dates[i],
+                "b": None,
+                "f": _round_clean(f_score[i], 2),
+                "fRaw": _round_clean(f_raw[i], 2),
+                "b50Pct": None,
+                "b200Pct": None,
+                "medianDailyRetPct": _round_clean(median_daily_ret[i], 2) if np.isfinite(median_daily_ret[i]) else None,
+                "nBreadth": int(n_breadth[i]),
+                "nFlow": int(n_flow[i]),
+                "coverageRatio": _round_clean(daily_coverage_b[i], 4),
+                "flowCoverageRatio": _round_clean(flow_coverage[i], 4),
+                "partialFactor": "flow_only",
+            }
+            if is_pit:
+                p_item["nMembers"] = int(expected_on_day[i])
+            partial_series.append(p_item)
 
     if not series:
-        return _insufficient(canonical, covered_count, expected_count, roster_traceable=roster_traceable)
+        return _insufficient(
+            canonical,
+            covered_count,
+            expected_count,
+            roster_traceable=roster_traceable,
+            partial_series=partial_series[-target_days:] if partial_series else None,
+        )
 
     if is_pit and last_valid_idx >= 0:
         out_expected = int(expected_on_day[last_valid_idx])
@@ -1484,4 +1579,53 @@ def compute_pool_breadth_temperature(
         "coverageRatio": float(out_ratio),
         "rosterTraceable": roster_traceable,
         "series": series[-target_days:],
+        "partialSeries": partial_series[-target_days:],
+    }
+
+
+def compute_market_breadth_batch(
+    db_path: str | Path,
+    pools: list[str] | tuple[str, ...] | None = None,
+    *,
+    market: str | None = None,
+    days: int = 250,
+    as_of_date: str | None = None,
+) -> dict[str, Any]:
+    """Compute breadth/flow temperature for multiple pools in one shared-fabric pass."""
+    import time
+
+    t0 = time.perf_counter()
+    target_pools: list[str] = []
+    seen: set[str] = set()
+    if pools:
+        for raw in pools:
+            s = str(raw or "").strip().lower()
+            if not s:
+                continue
+            canon = POOL_ALIASES.get(s, s)
+            if canon not in seen:
+                seen.add(canon)
+                target_pools.append(canon)
+    elif market:
+        mkt = str(market).strip().upper()
+        for pool_key, pool_mkt in POOL_MARKETS.items():
+            if pool_mkt == mkt and pool_key not in seen:
+                seen.add(pool_key)
+                target_pools.append(pool_key)
+
+    results: dict[str, Any] = {}
+    for pool_id in target_pools:
+        results[pool_id] = compute_pool_breadth_temperature(
+            db_path,
+            pool_id,
+            days=days,
+            as_of_date=as_of_date,
+        )
+
+    return {
+        "ok": True,
+        "market": str(market).strip().upper() if market else None,
+        "pools": target_pools,
+        "results": results,
+        "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 2),
     }

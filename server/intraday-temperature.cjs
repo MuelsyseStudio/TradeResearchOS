@@ -355,7 +355,23 @@ function createIntradayTemperatureService(deps = {}) {
     for (const def of definitions) {
       const latest = result.pools[def.id] || emptyPool('partial','正在准备当日数据');
       const good = s.good[def.id];
-      let item = {...latest, lastValid:good ? {t:good.t,at:good.asOf || good.indexAt,sourceStart:good.sourceStart,sourceEnd:good.sourceEnd} : null};
+      let item = {
+        ...latest,
+        lastValid: good
+          ? {
+              t: good.t,
+              p: good.p ?? null,
+              b: good.b ?? null,
+              f: good.f ?? null,
+              at: good.asOf || good.indexAt,
+              sourceStart: good.sourceStart,
+              sourceEnd: good.sourceEnd,
+              nBreadth: good.nBreadth ?? null,
+              members: good.members ?? null,
+              amountCoverage: good.amountCoverage ?? null,
+            }
+          : null,
+      };
       if (readiness && !good) {
         item = {
           ...emptyPool('partial', readiness.reason),
@@ -524,4 +540,14 @@ function getIntradayTemperature(options) {
   service ||= createIntradayTemperatureService();
   return service.get(options);
 }
-module.exports = {getIntradayTemperature,createIntradayTemperatureService,computePool,parseQuoteTime,clock,symbolFor,INTRADAY_POOL_IDS,inspectLocalMarketDbReadiness,formatBaselineReason};
+function preheatIntradayTemperature() {
+  const readiness = inspectLocalMarketDbReadiness();
+  if (readiness) return { ok: false, skipped: readiness.code };
+  const session = clock(Date.now());
+  if (!['preopen', 'trading', 'lunch'].includes(session.phase)) {
+    return { ok: true, skipped: session.phase };
+  }
+  const snap = getIntradayTemperature({ wait: false });
+  return { ok: true, phase: session.phase, collecting: Boolean(snap?.collecting) };
+}
+module.exports = {getIntradayTemperature,preheatIntradayTemperature,createIntradayTemperatureService,computePool,parseQuoteTime,clock,symbolFor,INTRADAY_POOL_IDS,inspectLocalMarketDbReadiness,formatBaselineReason};
